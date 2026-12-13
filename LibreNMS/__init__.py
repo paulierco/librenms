@@ -613,6 +613,14 @@ class RedisLock(Lock):
             kwargs = {k: v for k, v in redis_kwargs.items() if "sentinel" not in k}
             self._redis = redis.Redis(**kwargs)
         self._redis.ping()
+        try:
+            self._redis.eval("return 1", 0)
+        except redis.exceptions.ResponseError as e:
+            logger.critical(
+                "Redis EVAL permission is required for atomic distributed locks: %s",
+                repr(e),
+            )
+            raise
         self._namespace = namespace
         socket_timeout = redis_kwargs.get("socket_timeout")
         logger.debug(
@@ -786,7 +794,15 @@ class RedisUniqueQueue(object):
         )
 
         # Atomically clean up legacy non-zset keys without deleting missing/concurrently created queues
-        self._redis.eval(_REDIS_QUEUE_CLEANUP_SCRIPT, 1, self.key)
+        try:
+            self._redis.eval(_REDIS_QUEUE_CLEANUP_SCRIPT, 1, self.key)
+        except redis.exceptions.ResponseError as e:
+            logger.critical(
+                "Redis EVAL permission is required for distributed queue initialization (%s): %s",
+                self.key,
+                repr(e),
+            )
+            raise
 
     def qsize(self):
         import redis  # pylint: disable=import-error
@@ -822,13 +838,13 @@ class RedisUniqueQueue(object):
         if not items:
             return
 
+        base_time = time()
         for i in range(0, len(items), batch_size):
             chunk = items[i : i + batch_size]
-            now = time()
-            # Offset scores slightly to preserve input priority order under BZPOPMIN
+            # Preserve global input priority order across all chunks under BZPOPMIN
             mapping = {}
             for offset, item in enumerate(chunk):
-                mapping.setdefault(item, now + offset * 1e-5)
+                mapping.setdefault(item, base_time + (i + offset) * 1e-6)
             try:
                 self._redis.zadd(self.key, mapping, nx=True)
             except (
@@ -908,16 +924,25 @@ class PerformanceCounter(object):
     def __init__(self):
         self._count = 0
         self._jobs = 0
+        self._outcomes = {}
         self._lock = threading.Lock()
 
-    def add(self, n):
+    def add(self, n, outcome=None):
         """
         Add n to the counter and increment the number of jobs by 1
         :param n: Number to increment by
+        :param outcome: Optional outcome label (e.g. 'success', 'unreachable', 'failed')
         """
         with self._lock:
             self._count += n
             self._jobs += 1
+            if outcome is not None:
+                self._outcomes[outcome] = self._outcomes.get(outcome, 0) + 1
+
+    def outcomes(self):
+        """Return a snapshot of per-outcome job counts since the last reset."""
+        with self._lock:
+            return dict(self._outcomes)
 
     def split(self, precise=False):
         """
@@ -925,7 +950,8 @@ class PerformanceCounter(object):
         :param precise: Whether floating point precision is desired
         :return: ((INT or FLOAT), INT)
         """
-        return (self._count if precise else int(self._count)), self._jobs
+        with self._lock:
+            return (self._count if precise else int(self._count)), self._jobs
 
     def reset(self, precise=False):
         """
@@ -938,6 +964,7 @@ class PerformanceCounter(object):
             j = self._jobs
             self._count = 0
             self._jobs = 0
+            self._outcomes.clear()
 
             return (c if precise else int(c)), j
 

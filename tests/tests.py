@@ -530,7 +530,9 @@ class _DummyQueueConfig:
         self.logdir = "/tmp"
         self.log_output = LibreNMS.LogOutput.NONE
         self.down_retry = 60
+        self.master_timeout = 10
         self.memory_pressure_percent = None
+        self.poller_renew_locks = True
 
         self.poller = LibreNMS.ServiceConfig.PollerConfig(1, 300)
         self.poller.enabled = enabled
@@ -625,9 +627,9 @@ class TestAtomicRedisLockAndQueueManagerBugs(unittest.TestCase):
         with mock.patch("LibreNMS.DB"):
             mgr = LibreNMS.DiscoveryQueueManager(cfg, lm)
 
-        with mock.patch.object(
-            mgr, "lock", wraps=mgr.lock
-        ) as lock_spy, mock.patch("LibreNMS.call_script", return_value=(0, "ok")):
+        with mock.patch.object(mgr, "lock", wraps=mgr.lock) as lock_spy, mock.patch(
+            "LibreNMS.call_script", return_value=(0, "ok")
+        ):
             mgr.do_work(30, 0)
         lock_spy.assert_called_once_with(30, timeout=cfg.discovery.frequency)
         self.assertFalse(mgr.is_locked(30))
@@ -816,6 +818,155 @@ class TestBatchedMasterDispatch(unittest.TestCase):
         poller_q0.put_many.assert_called_once_with([1, 3])
         poller_q1.put_many.assert_called_once_with([4])
         disc_q0.put_many.assert_called_once_with([2])
+
+    def test_put_many_preserves_monotonic_order_across_multiple_batches(self):
+        rq = LibreNMS.RedisUniqueQueue.__new__(LibreNMS.RedisUniqueQueue)
+        rq.key = "librenms.queue:poller:0"
+        rq._redis = mock.MagicMock()
+
+        items = list(range(1, 501))
+        rq.put_many(items, batch_size=250)
+        self.assertEqual(2, rq._redis.zadd.call_count)
+
+        batch0 = rq._redis.zadd.call_args_list[0].args[1]
+        batch1 = rq._redis.zadd.call_args_list[1].args[1]
+        self.assertLess(max(batch0.values()), min(batch1.values()))
+
+        all_scores = [batch0[i] for i in range(1, 251)] + [
+            batch1[i] for i in range(251, 501)
+        ]
+        self.assertEqual(all_scores, sorted(all_scores))
+        self.assertEqual(500, len(set(all_scores)))
+
+    def test_master_dispatch_aborts_when_master_lease_is_lost_mid_dispatch(self):
+        svc = LibreNMS.Service.__new__(LibreNMS.Service)
+        svc.config = _DummyQueueConfig(enabled=False)
+        svc.config.master_timeout = 10
+        svc.last_poll = {}
+        svc._acquire_master = mock.MagicMock(return_value=False)
+
+        lm = LibreNMS.ThreadingLock()
+        svc.poller_manager = LibreNMS.PollerQueueManager(svc.config, lm)
+        with mock.patch("LibreNMS.DB"):
+            svc.discovery_manager = LibreNMS.DiscoveryQueueManager(svc.config, lm)
+
+        poller_q0 = mock.MagicMock()
+        poller_q1 = mock.MagicMock()
+        svc.poller_manager._queues["poller:0"] = poller_q0
+        svc.poller_manager._queues["poller:1"] = poller_q1
+
+        # Simulate elapsed monotonic time > master_timeout / 2 before group 1 batch
+        clock = iter([100.0, 100.1, 100.2, 106.0])
+        with mock.patch("LibreNMS.service.time.monotonic", side_effect=clock):
+            svc.dispatch_immediate_devices([(1, 0, 1, 0), (2, 1, 1, 0)])
+
+        poller_q0.put_many.assert_called_once_with([1])
+        poller_q1.put_many.assert_not_called()
+        svc._acquire_master.assert_called_once()
+
+
+class TestRedisAclRetryLockAndWorkResult(unittest.TestCase):
+    """Verify EVAL ACL check, failed down_retry handling, WorkResult, and Sentinel TLS."""
+
+    def test_redis_lock_init_fails_fast_when_eval_denied_by_acl(self):
+        import redis as redis_mod
+
+        fake_client = mock.MagicMock()
+        fake_client.eval.side_effect = redis_mod.exceptions.ResponseError(
+            "NOPERM this user has no permissions to run the 'eval' command"
+        )
+        with mock.patch("redis.Redis", return_value=fake_client):
+            with self.assertRaises(redis_mod.exceptions.ResponseError):
+                LibreNMS.RedisLock(namespace="librenms.lock")
+
+    def test_failed_down_retry_relock_logs_warning_and_unlocks(self):
+        cfg = _DummyQueueConfig(enabled=False)
+        lm = LibreNMS.ThreadingLock()
+        mgr = LibreNMS.PollerQueueManager(cfg, lm)
+
+        orig_lock = mgr.lock
+
+        def fail_relock(context, context_name="device", allow_relock=False, timeout=0):
+            if allow_relock:
+                return False
+            return orig_lock(context, context_name, allow_relock, timeout)
+
+        with mock.patch.object(mgr, "lock", side_effect=fail_relock), mock.patch(
+            "LibreNMS.call_script", return_value=(6, "unreachable")
+        ):
+            result = mgr.do_work(90, 0)
+
+        from LibreNMS.queuemanager import WorkResult
+
+        self.assertEqual(WorkResult.UNREACHABLE, result)
+        self.assertFalse(mgr.is_locked(90))
+
+    def test_work_result_outcomes_recorded_on_performance_counter(self):
+        from LibreNMS.queuemanager import WorkResult
+
+        cfg = _DummyQueueConfig(enabled=False)
+        lm = LibreNMS.ThreadingLock()
+        mgr = LibreNMS.PollerQueueManager(cfg, lm)
+        lm.lock("poller.device.10", "other", 300)
+
+        fake_queue = mock.MagicMock()
+        items = iter([10, 11, 12, 13])
+
+        def next_item(*_args, **_kwargs):
+            try:
+                return next(items)
+            except StopIteration:
+                mgr.stop()
+                return None
+
+        fake_queue.get.side_effect = next_item
+        mgr._queues["poller:0"] = fake_queue
+
+        outcomes = iter([(0, "ok"), (6, "down"), (1, "err")])
+        with mock.patch("LibreNMS.call_script", side_effect=lambda *a, **k: next(outcomes)):
+            mgr._service_worker(0)
+
+        recorded = mgr.performance.outcomes()
+        self.assertEqual(
+            {
+                WorkResult.SUCCESS.value: 1,
+                WorkResult.UNREACHABLE.value: 1,
+                WorkResult.FAILED.value: 1,
+            },
+            recorded,
+        )
+        _runtime, devices = mgr.performance.reset()
+        self.assertEqual(3, devices)
+        self.assertEqual({}, mgr.performance.outcomes())
+
+    def test_sentinel_scheme_controls_sentinel_kwargs_ssl(self):
+        cfg = _DummyQueueConfig(enabled=False)
+        cfg.redis_host = "localhost"
+        cfg.redis_port = 6379
+        cfg.redis_db = 0
+        cfg.redis_user = None
+        cfg.redis_pass = None
+        cfg.redis_socket = None
+        cfg.redis_scheme = "tls"
+        cfg.redis_timeout = 10
+        cfg.redis_sentinel = "127.0.0.1:26379"
+        cfg.redis_sentinel_user = None
+        cfg.redis_sentinel_pass = None
+        cfg.redis_sentinel_service = "mymaster"
+        cfg.redis_sentinel_scheme = "tls"
+
+        svc = LibreNMS.Service.__new__(LibreNMS.Service)
+        svc.config = cfg
+        with mock.patch("LibreNMS.RedisLock") as rl_cls:
+            svc.create_lock_manager()
+            self.assertTrue(rl_cls.call_args.kwargs["ssl"])
+            self.assertTrue(rl_cls.call_args.kwargs["sentinel_kwargs"]["ssl"])
+
+        cfg.redis_sentinel_scheme = None
+        with mock.patch("LibreNMS.RedisLock") as rl_cls:
+            svc.create_lock_manager()
+            self.assertTrue(rl_cls.call_args.kwargs["ssl"])
+            self.assertNotIn("ssl", rl_cls.call_args.kwargs["sentinel_kwargs"])
 
 
 if __name__ == "__main__":

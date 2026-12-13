@@ -112,6 +112,7 @@ class ServiceConfig(DBConfig):
     redis_sentinel_user = None
     redis_sentinel_pass = None
     redis_sentinel_service = None
+    redis_sentinel_scheme = None
     redis_timeout = 60
 
     log_output = LogOutput.NONE
@@ -247,6 +248,10 @@ class ServiceConfig(DBConfig):
         self.redis_sentinel_service = os.getenv(
             "REDIS_SENTINEL_SERVICE",
             config.get("redis_sentinel_service", ServiceConfig.redis_sentinel_service),
+        )
+        self.redis_sentinel_scheme = os.getenv(
+            "REDIS_SENTINEL_SCHEME",
+            config.get("redis_sentinel_scheme", ServiceConfig.redis_sentinel_scheme),
         )
         self.redis_timeout = int(
             os.getenv(
@@ -611,7 +616,26 @@ class Service:
     def _release_master(self):
         self._lm.unlock("dispatch.master", self.config.unique_name)
 
+    def _confirm_master_lease(self, lease_checked_at):
+        """Re-confirm master ownership if half of master_timeout has elapsed.
+
+        Returns (still_master, updated_lease_checked_at).
+        """
+        now = time.monotonic()
+        master_timeout = getattr(
+            self.config, "master_timeout", ServiceConfig.master_timeout
+        )
+        if now - lease_checked_at < (master_timeout / 2.0):
+            return True, lease_checked_at
+        if self._acquire_master():
+            return True, now
+        logger.warning(
+            "Lost master dispatcher lock mid-dispatch; aborting remaining batches"
+        )
+        return False, now
+
     def dispatch_immediate_devices(self, devices):
+        lease_checked_at = time.monotonic()
         poll_devices = []
         discover_devices = []
         for device in devices:
@@ -623,6 +647,11 @@ class Service:
                 discover_devices.append((device_id, group))
 
         if poll_devices:
+            still_master, lease_checked_at = self._confirm_master_lease(
+                lease_checked_at
+            )
+            if not still_master:
+                return
             unlocked_ids = set(
                 self.poller_manager.get_unlocked(d[0] for d in poll_devices)
             )
@@ -633,12 +662,15 @@ class Service:
                     by_group.setdefault(group, []).append(device_id)
                     dispatched_ids.append(device_id)
             for group, device_ids in by_group.items():
+                still_master, lease_checked_at = self._confirm_master_lease(
+                    lease_checked_at
+                )
+                if not still_master:
+                    return
                 self.poller_manager.post_work_batch(device_ids, group)
             if self.config.debug and dispatched_ids:
                 cur_time = time.time()
-                threshold = (
-                    self.config.poller.frequency - self.config.master_resolution
-                )
+                threshold = self.config.poller.frequency - self.config.master_resolution
                 for device_id in dispatched_ids:
                     elapsed = cur_time - self.last_poll.get(device_id, cur_time)
                     self.last_poll[device_id] = cur_time
@@ -650,6 +682,11 @@ class Service:
                         )
 
         if discover_devices:
+            still_master, lease_checked_at = self._confirm_master_lease(
+                lease_checked_at
+            )
+            if not still_master:
+                return
             unlocked_ids = set(
                 self.discovery_manager.get_unlocked(d[0] for d in discover_devices)
             )
@@ -658,6 +695,11 @@ class Service:
                 if device_id in unlocked_ids:
                     by_group.setdefault(group, []).append(device_id)
             for group, device_ids in by_group.items():
+                still_master, lease_checked_at = self._confirm_master_lease(
+                    lease_checked_at
+                )
+                if not still_master:
+                    return
                 self.discovery_manager.post_work_batch(device_ids, group)
 
     # ------------ Discovery ------------
@@ -747,13 +789,16 @@ class Service:
         :return: Instance of LockManager
         """
         try:
+            sentinel_kwargs = {
+                "username": self.config.redis_sentinel_user,
+                "password": self.config.redis_sentinel_pass,
+                "socket_timeout": self.config.redis_timeout,
+                "unix_socket_path": self.config.redis_socket,
+            }
+            if self.config.redis_sentinel_scheme is not None:
+                sentinel_kwargs["ssl"] = self.config.redis_sentinel_scheme == "tls"
             return LibreNMS.RedisLock(
-                sentinel_kwargs={
-                    "username": self.config.redis_sentinel_user,
-                    "password": self.config.redis_sentinel_pass,
-                    "socket_timeout": self.config.redis_timeout,
-                    "unix_socket_path": self.config.redis_socket,
-                },
+                sentinel_kwargs=sentinel_kwargs,
                 namespace="librenms.lock",
                 host=self.config.redis_host,
                 port=self.config.redis_port,

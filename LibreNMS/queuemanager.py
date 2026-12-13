@@ -2,6 +2,7 @@ import logging
 import os
 import threading
 import time
+from enum import Enum
 from queue import Empty
 from subprocess import CalledProcessError
 
@@ -10,6 +11,15 @@ import pymysql
 import LibreNMS
 
 logger = logging.getLogger(__name__)
+
+
+class WorkResult(Enum):
+    """Structured outcome returned by QueueManager.do_work() implementations."""
+
+    SUCCESS = "success"
+    LOCKED = "locked"
+    UNREACHABLE = "unreachable"
+    FAILED = "failed"
 
 
 class MemoryPressureGate:
@@ -262,7 +272,8 @@ class QueueManager:
                             if queue_id
                             else device_id
                         )
-                        if self.do_work(device_id, queue_id) is not False:
+                        result = self.do_work(device_id, queue_id)
+                        if result is not False and result is not WorkResult.LOCKED:
                             runtime = t.delta()
                             logger.info(
                                 "Completed %s run for %s in %.2fs",
@@ -270,7 +281,10 @@ class QueueManager:
                                 target_desc,
                                 runtime,
                             )
-                            self.performance.add(runtime)
+                            outcome = (
+                                result.value if isinstance(result, WorkResult) else None
+                            )
+                            self.performance.add(runtime, outcome=outcome)
             except Empty:
                 pass  # ignore empty queue exception from subprocess.Queue
             except CalledProcessError as e:
@@ -409,14 +423,18 @@ class QueueManager:
         """
         logger.debug("Creating queue {}".format(self.queue_name(queue_type, group)))
         try:
+            sentinel_kwargs = {
+                "username": self.config.redis_sentinel_user,
+                "password": self.config.redis_sentinel_pass,
+                "socket_timeout": self.config.redis_timeout,
+                "unix_socket_path": self.config.redis_socket,
+            }
+            sentinel_scheme = getattr(self.config, "redis_sentinel_scheme", None)
+            if sentinel_scheme is not None:
+                sentinel_kwargs["ssl"] = sentinel_scheme == "tls"
             return LibreNMS.RedisUniqueQueue(
                 self.queue_name(queue_type, group),
-                sentinel_kwargs={
-                    "username": self.config.redis_sentinel_user,
-                    "password": self.config.redis_sentinel_pass,
-                    "socket_timeout": self.config.redis_timeout,
-                    "unix_socket_path": self.config.redis_socket,
-                },
+                sentinel_kwargs=sentinel_kwargs,
                 namespace="librenms.queue",
                 host=self.config.redis_host,
                 port=self.config.redis_port,
@@ -636,10 +654,11 @@ class PingQueueManager(TimedQueueManager):
                             group, exit_code, output
                         )
                     )
+                    return WorkResult.FAILED
             finally:
                 self.unlock(group, "group")
-            return True
-        return False
+            return WorkResult.SUCCESS
+        return WorkResult.LOCKED
 
 
 class ServicesQueueManager(TimedQueueManager):
@@ -672,6 +691,7 @@ class ServicesQueueManager(TimedQueueManager):
     def do_work(self, device_id, group):
         if self.lock(device_id, timeout=self.config.services.frequency):
             keep_lock = False
+            result = WorkResult.SUCCESS
             try:
                 logger.info("Checking services on device %s", device_id)
 
@@ -684,25 +704,29 @@ class ServicesQueueManager(TimedQueueManager):
                 )
 
                 args = (
-                    ("-d", "-h", device_id)
-                    if self.config.debug
-                    else ("-h", device_id)
+                    ("-d", "-h", device_id) if self.config.debug else ("-h", device_id)
                 )
                 exit_code, output = LibreNMS.call_script(
                     "check-services.php", args, output
                 )
 
                 if exit_code == 5:
+                    result = WorkResult.UNREACHABLE
                     logger.info(
                         "Device %s is down, cannot poll service, waiting %ss for retry",
                         device_id,
                         self.config.down_retry,
                     )
-                    self.lock(
+                    if self.lock(
                         device_id, allow_relock=True, timeout=self.config.down_retry
-                    )
-                    keep_lock = True
+                    ):
+                        keep_lock = True
+                    else:
+                        logger.warning(
+                            "Unable to update retry lock for device %s", device_id
+                        )
                 elif exit_code != 0:
+                    result = WorkResult.FAILED
                     logger.warning(
                         "Unknown error while checking services on device %s with exit code %s: %s",
                         device_id,
@@ -712,9 +736,9 @@ class ServicesQueueManager(TimedQueueManager):
             finally:
                 if not keep_lock:
                     self.unlock(device_id)
-            return True
+            return result
         logger.debug("Tried to check services on %s, but it is locked", device_id)
-        return False
+        return WorkResult.LOCKED
 
 
 class AlertQueueManager(TimedQueueManager):
@@ -766,6 +790,7 @@ class PollerQueueManager(QueueManager):
     def do_work(self, device_id, group):
         if self.lock(device_id, timeout=self.config.poller.frequency):
             keep_lock = False
+            result = WorkResult.SUCCESS
             try:
                 logger.info("Polling device %s", device_id)
 
@@ -787,17 +812,23 @@ class PollerQueueManager(QueueManager):
                 exit_code, output = LibreNMS.call_script("lnms", args, output)
 
                 if exit_code == 6:
+                    result = WorkResult.UNREACHABLE
                     logger.warning(
                         "Polling device %s unreachable, waiting %ss for retry",
                         device_id,
                         self.config.down_retry,
                     )
                     # re-lock to set retry timer
-                    self.lock(
+                    if self.lock(
                         device_id, allow_relock=True, timeout=self.config.down_retry
-                    )
-                    keep_lock = True
+                    ):
+                        keep_lock = True
+                    else:
+                        logger.warning(
+                            "Unable to update retry lock for device %s", device_id
+                        )
                 elif exit_code != 0:
+                    result = WorkResult.FAILED
                     logger.error(
                         "Polling device %s failed with exit code %s: %s",
                         device_id,
@@ -807,9 +838,9 @@ class PollerQueueManager(QueueManager):
             finally:
                 if not keep_lock:
                     self.unlock(device_id)
-            return True
+            return result
         logger.debug("Tried to poll %s, but it is locked", device_id)
-        return False
+        return WorkResult.LOCKED
 
 
 class DiscoveryQueueManager(TimedQueueManager):
@@ -841,6 +872,7 @@ class DiscoveryQueueManager(TimedQueueManager):
     def do_work(self, device_id, group):
         if self.lock(device_id, timeout=self.config.discovery.frequency):
             keep_lock = False
+            result = WorkResult.SUCCESS
             try:
                 logger.info("Discovering device %s", device_id)
 
@@ -862,16 +894,22 @@ class DiscoveryQueueManager(TimedQueueManager):
                 exit_code, output = LibreNMS.call_script("lnms", args, output)
 
                 if exit_code == 6:
+                    result = WorkResult.UNREACHABLE
                     logger.info(
                         "Device %s is down, cannot discover, waiting %ss for retry",
                         device_id,
                         self.config.down_retry,
                     )
-                    self.lock(
+                    if self.lock(
                         device_id, allow_relock=True, timeout=self.config.down_retry
-                    )
-                    keep_lock = True
+                    ):
+                        keep_lock = True
+                    else:
+                        logger.warning(
+                            "Unable to update retry lock for device %s", device_id
+                        )
                 elif exit_code != 0:
+                    result = WorkResult.FAILED
                     logger.error(
                         "Discovering device %s failed with exit code %s: %s",
                         device_id,
@@ -881,6 +919,6 @@ class DiscoveryQueueManager(TimedQueueManager):
             finally:
                 if not keep_lock:
                     self.unlock(device_id)
-            return True
+            return result
         logger.debug("Tried to discover %s, but it is locked", device_id)
-        return False
+        return WorkResult.LOCKED
