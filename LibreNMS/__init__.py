@@ -492,6 +492,17 @@ class Lock:
             return True
         return False
 
+    def renew_lock(self, name, owner, expiration):
+        """
+        Extend the named lock ONLY if it is currently active and owned by owner.
+        Never recreates an expired or deleted lock.
+        """
+        lock = self._locks.get(name)
+        if lock and lock[0] == owner and lock[1] > time():
+            self._locks[name] = (owner, expiration + time())
+            return True
+        return False
+
     def check_lock(self, name):
         lock = self._locks.get(name, None)
         if lock:
@@ -532,6 +543,10 @@ class ThreadingLock(Lock):
         with self._lock:
             return Lock.unlock(self, name, owner)
 
+    def renew_lock(self, name, owner, expiration):
+        with self._lock:
+            return Lock.renew_lock(self, name, owner, expiration)
+
     def check_lock(self, name):
         return Lock.check_lock(self, name)
 
@@ -548,6 +563,13 @@ local cur = redis.call('GET', KEYS[1])
 if not cur or cur == ARGV[1] then
     redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2]))
     return 1
+end
+return 0
+"""
+
+_REDIS_LOCK_RENEW_SCRIPT = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
 end
 return 0
 """
@@ -689,6 +711,37 @@ class RedisLock(Lock):
                 "Unable to release lock because of a redis timeout/connection error, local state: name: %s, owner: %s. %s",
                 name,
                 owner,
+                repr(e),
+            )
+        return False
+
+    def renew_lock(self, name, owner, expiration=1):
+        """
+        Atomically extend the TTL of an existing lock held by owner.
+        Refuses to recreate expired or missing locks.
+        """
+        import redis  # pylint: disable=import-error
+
+        try:
+            if int(expiration) < 1:
+                expiration = 1
+
+            key = self.__key(name)
+            return bool(
+                self._redis.eval(
+                    _REDIS_LOCK_RENEW_SCRIPT, 1, key, owner, int(expiration)
+                )
+            )
+        except (
+            redis.exceptions.ResponseError,
+            redis.exceptions.TimeoutError,
+            redis.exceptions.ConnectionError,
+        ) as e:
+            logger.critical(
+                "Unable to renew lock because of a redis timeout/connection error, local state: name: %s, owner: %s, expiration: %s. %s",
+                name,
+                owner,
+                expiration,
                 repr(e),
             )
         return False

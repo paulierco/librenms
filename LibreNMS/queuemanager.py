@@ -2,6 +2,7 @@ import logging
 import os
 import threading
 import time
+from contextlib import contextmanager
 from enum import Enum
 from queue import Empty
 from subprocess import CalledProcessError
@@ -192,6 +193,163 @@ class MemoryPressureGate:
         if frac is not None:
             return frac
         return cls._frac_meminfo(proc_meminfo)
+
+
+class _LeaseEntry:
+    __slots__ = ("owner", "ttl", "next_due", "deadline", "active", "lock")
+
+    def __init__(self, owner, ttl, next_due, deadline):
+        self.owner = owner
+        self.ttl = ttl
+        self.next_due = next_due
+        self.deadline = deadline
+        self.active = True
+        self.lock = threading.Lock()
+
+
+class LockRenewer:
+    """Extends active device locks on a single shared background thread while
+    their subprocesses are running, preventing overlapping polls on slow devices.
+
+    Uses strict ownership-checked renewal (renew_lock) so expired/deleted locks
+    are never resurrected, per-entry locking so slow Redis I/O never stalls
+    other workers, and a bounded maximum duration so wedged processes cannot
+    hold locks indefinitely.
+    """
+
+    _TICK_DIVISOR = 3
+    _RESOLUTION = 1.0
+    _MIN_MAX_DURATION = 900.0
+
+    def __init__(self, lock_manager, enabled=True, type_desc="poller"):
+        self._lm = lock_manager
+        self._enabled = bool(enabled)
+        self._type = type_desc
+        self._held = {}  # lock_name -> _LeaseEntry
+        self._mutex = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread = None
+
+    @classmethod
+    def from_config(cls, config, lock_manager, type_desc="poller"):
+        """Build a renewer from a ServiceConfig-like object.
+
+        Enabled by default unless poller_renew_locks is explicitly falsey.
+        """
+        raw = getattr(config, "poller_renew_locks", True)
+        if isinstance(raw, str):
+            enabled = raw.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            enabled = bool(raw)
+        return cls(lock_manager, enabled, type_desc)
+
+    @property
+    def enabled(self):
+        return self._enabled
+
+    def start(self):
+        """Start the shared renewal thread. No-op when disabled or already running."""
+        if not self._enabled:
+            return
+        with self._mutex:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._loop, name="{}-lock-renewer".format(self._type)
+            )
+            self._thread.daemon = True
+            self._thread.start()
+        logger.info("Lock renewal enabled for %s", self._type)
+
+    def stop(self):
+        """Stop the renewal thread cleanly."""
+        self._stop_event.set()
+        with self._mutex:
+            thread = self._thread
+            self._thread = None
+        if thread is not None:
+            thread.join()
+
+    @contextmanager
+    def keep(self, lock_name, owner, ttl, max_duration=None):
+        """Renew lock_name (held by owner) for the duration of the with-block."""
+        if not self._enabled:
+            yield
+            return
+        interval = max(float(ttl) / self._TICK_DIVISOR, self._RESOLUTION)
+        now = time.monotonic()
+        cap = (
+            float(max_duration)
+            if max_duration is not None
+            else max(float(ttl) * 3.0, self._MIN_MAX_DURATION)
+        )
+        entry = _LeaseEntry(owner, ttl, now + interval, now + cap)
+        with self._mutex:
+            self._held[lock_name] = entry
+        try:
+            yield
+        finally:
+            # Wait for any in-flight renewal on THIS lock before returning so
+            # subsequent down_retry relocks or unlocks cannot be overwritten.
+            with entry.lock:
+                entry.active = False
+            with self._mutex:
+                if self._held.get(lock_name) is entry:
+                    del self._held[lock_name]
+
+    def _renew_once(self):
+        now = time.monotonic()
+        with self._mutex:
+            due = [
+                (name, entry)
+                for name, entry in self._held.items()
+                if entry.active and entry.next_due <= now
+            ]
+
+        for lock_name, entry in due:
+            with entry.lock:
+                if not entry.active:
+                    continue
+                now = time.monotonic()
+                if now >= entry.deadline:
+                    entry.active = False
+                    logger.warning(
+                        "Lock %s for %s reached max renewal duration; stopping renewal",
+                        lock_name,
+                        entry.owner,
+                    )
+                    continue
+                try:
+                    renewed = self._lm.renew_lock(lock_name, entry.owner, entry.ttl)
+                except Exception:
+                    logger.exception("Lock renewal error for %s", lock_name)
+                    entry.next_due = time.monotonic() + max(
+                        float(entry.ttl) / self._TICK_DIVISOR, self._RESOLUTION
+                    )
+                    continue
+
+                if renewed:
+                    entry.next_due = time.monotonic() + max(
+                        float(entry.ttl) / self._TICK_DIVISOR, self._RESOLUTION
+                    )
+                else:
+                    entry.active = False
+                    logger.warning(
+                        "Failed to renew lock %s for %s; stopping renewal (a concurrent poll is now possible)",
+                        lock_name,
+                        entry.owner,
+                    )
+
+    def _loop(self):
+        while not self._stop_event.is_set():
+            self._stop_event.wait(self._RESOLUTION)
+            if self._stop_event.is_set():
+                break
+            try:
+                self._renew_once()
+            except Exception:
+                logger.exception("Lock renewal tick failed")
 
 
 class QueueManager:
@@ -497,6 +655,13 @@ class QueueManager:
             self._gen_lock_name(context, context_name), self._gen_lock_owner()
         )
 
+    def renew_lock(self, context, context_name="device", timeout=0):
+        return self._lm.renew_lock(
+            self._gen_lock_name(context, context_name),
+            self._gen_lock_owner(),
+            timeout,
+        )
+
     def is_locked(self, context, context_name="device"):
         return self._lm.check_lock(self._gen_lock_name(context, context_name))
 
@@ -669,10 +834,19 @@ class ServicesQueueManager(TimedQueueManager):
         :param config: LibreNMS.ServiceConfig reference to the service config object
         :param lock_manager: the single instance of lock manager
         """
+        self._lock_renewer = LockRenewer.from_config(config, lock_manager, "services")
         TimedQueueManager.__init__(
             self, config, lock_manager, "services", True, config.services.enabled
         )
         self._db = LibreNMS.DB(self.config, auto_connect=False)
+
+    def start(self):
+        self._lock_renewer.start()
+        TimedQueueManager.start(self)
+
+    def stop_and_wait(self):
+        TimedQueueManager.stop_and_wait(self)
+        self._lock_renewer.stop()
 
     def do_dispatch(self):
         try:
@@ -706,9 +880,14 @@ class ServicesQueueManager(TimedQueueManager):
                 args = (
                     ("-d", "-h", device_id) if self.config.debug else ("-h", device_id)
                 )
-                exit_code, output = LibreNMS.call_script(
-                    "check-services.php", args, output
-                )
+                with self._lock_renewer.keep(
+                    self._gen_lock_name(device_id, "device"),
+                    self._gen_lock_owner(),
+                    self.config.services.frequency,
+                ):
+                    exit_code, output = LibreNMS.call_script(
+                        "check-services.php", args, output
+                    )
 
                 if exit_code == 5:
                     result = WorkResult.UNREACHABLE
@@ -783,9 +962,19 @@ class PollerQueueManager(QueueManager):
         :param config: LibreNMS.ServiceConfig reference to the service config object
         :param lock_manager: the single instance of lock manager
         """
+        # Built before QueueManager.__init__, which may auto-start workers.
+        self._lock_renewer = LockRenewer.from_config(config, lock_manager, "poller")
         QueueManager.__init__(
             self, config, lock_manager, "poller", True, config.poller.enabled
         )
+
+    def start(self):
+        self._lock_renewer.start()
+        QueueManager.start(self)
+
+    def stop_and_wait(self):
+        QueueManager.stop_and_wait(self)
+        self._lock_renewer.stop()
 
     def do_work(self, device_id, group):
         if self.lock(device_id, timeout=self.config.poller.frequency):
@@ -809,7 +998,12 @@ class PollerQueueManager(QueueManager):
                     args_list.append("-q")
                 args = tuple(args_list)
 
-                exit_code, output = LibreNMS.call_script("lnms", args, output)
+                with self._lock_renewer.keep(
+                    self._gen_lock_name(device_id, "device"),
+                    self._gen_lock_owner(),
+                    self.config.poller.frequency,
+                ):
+                    exit_code, output = LibreNMS.call_script("lnms", args, output)
 
                 if exit_code == 6:
                     result = WorkResult.UNREACHABLE
