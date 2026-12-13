@@ -211,18 +211,18 @@ class QueueManager:
             self.start()
 
     def _service_worker(self, queue_id):
-        logger.debug("Worker started {}".format(threading.current_thread().getName()))
+        logger.debug("Worker started %s", threading.current_thread().name)
         while not self._stop_event.is_set():
             # Back off instead of dequeuing new work while under memory pressure.
             if self._memory_gate.pause_if_pressured():
                 continue
-            logger.debug(
-                "Worker {} checking queue {} ({}) for work".format(
-                    threading.current_thread().getName(),
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "Worker %s checking queue %s (%s) for work",
+                    threading.current_thread().name,
                     queue_id,
                     self.get_queue(queue_id).qsize(),
                 )
-            )
             try:
                 # cannot break blocking request with redis-py, so timeout :(
                 device_id = self.get_queue(queue_id).get(True, 10)
@@ -231,9 +231,10 @@ class QueueManager:
                     device_id is not None
                 ):  # None returned by redis after timeout when empty
                     logger.debug(
-                        "Worker {} ({}) got work {} ".format(
-                            threading.current_thread().getName(), queue_id, device_id
-                        )
+                        "Worker %s (%s) got work %s ",
+                        threading.current_thread().name,
+                        queue_id,
+                        device_id,
                     )
                     with LibreNMS.TimeitContext.start() as t:
                         logger.debug("Queues: {}".format(self._queues))
@@ -269,12 +270,16 @@ class QueueManager:
         :param payload: string payload to deliver to the worker
         :param queue_id: which queue to post to, 0 is the default
         """
-        self.get_queue(queue_id).put(payload)
-        logger.debug(
-            "Posted work for {} to {}:{} queue size: {}".format(
-                payload, self.type, queue_id, self.get_queue(queue_id).qsize()
+        queue = self.get_queue(queue_id)
+        queue.put(payload)
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "Posted work for %s to %s:%s queue size: %s",
+                payload,
+                self.type,
+                queue_id,
+                queue.qsize(),
             )
-        )
 
     def start(self):
         """

@@ -720,7 +720,7 @@ class RedisUniqueQueue(object):
         import redis  # pylint: disable=import-error
 
         try:
-            return self._redis.zcount(self.key, "-inf", "+inf")
+            return self._redis.zcard(self.key)
         except (redis.exceptions.TimeoutError, redis.exceptions.ConnectionError) as e:
             logger.critical(
                 "Failed to retrieve the size of the queue because of a redis timeout/connection error: %s",

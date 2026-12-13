@@ -5,6 +5,7 @@ import tempfile
 import threading
 import unittest
 from os import path
+from unittest import mock
 
 import sys
 from time import sleep
@@ -385,6 +386,67 @@ class TestMemoryPressureSmoke(unittest.TestCase):
                 smoke_logger.info("RESUME crossed at %.1f%%", frac * 100)
                 break
         self.assertLess(frac, resume_frac, "freeing memory never crossed resume")
+
+
+class TestDebugLoggingAndQsize(unittest.TestCase):
+    """Verify qsize() is skipped when DEBUG logging is off and uses O(1) ZCARD."""
+
+    def test_post_work_skips_qsize_when_debug_disabled(self):
+        import LibreNMS.queuemanager as qm
+
+        cfg = LibreNMS.ServiceConfig()
+        manager = qm.QueueManager(
+            cfg, LibreNMS.ThreadingLock(), "poller", auto_start=False
+        )
+        fake_queue = mock.MagicMock()
+        manager._queues["poller:0"] = fake_queue
+
+        orig_level = qm.logger.level
+        try:
+            qm.logger.setLevel(logging.INFO)
+            manager.post_work(42, 0)
+            fake_queue.put.assert_called_once_with(42)
+            fake_queue.qsize.assert_not_called()
+
+            qm.logger.setLevel(logging.DEBUG)
+            manager.post_work(43, 0)
+            fake_queue.qsize.assert_called_once()
+        finally:
+            qm.logger.setLevel(orig_level)
+
+    def test_service_worker_skips_qsize_when_debug_disabled(self):
+        import LibreNMS.queuemanager as qm
+
+        cfg = LibreNMS.ServiceConfig()
+        manager = qm.QueueManager(
+            cfg, LibreNMS.ThreadingLock(), "poller", auto_start=False
+        )
+        fake_queue = mock.MagicMock()
+
+        def stop_after_get(*_args, **_kwargs):
+            manager.stop()
+            return None
+
+        fake_queue.get.side_effect = stop_after_get
+        manager._queues["poller:0"] = fake_queue
+
+        orig_level = qm.logger.level
+        try:
+            qm.logger.setLevel(logging.INFO)
+            manager._service_worker(0)
+            fake_queue.qsize.assert_not_called()
+        finally:
+            qm.logger.setLevel(orig_level)
+
+    def test_redis_queue_qsize_uses_zcard(self):
+        rq = LibreNMS.RedisUniqueQueue.__new__(LibreNMS.RedisUniqueQueue)
+        rq.key = "librenms.queue:poller:0"
+        rq._redis = mock.MagicMock()
+        rq._redis.zcard.return_value = 7
+
+        self.assertEqual(7, rq.qsize())
+        rq._redis.zcard.assert_called_once_with("librenms.queue:poller:0")
+        rq._redis.zcount.assert_not_called()
 
 
 if __name__ == "__main__":
