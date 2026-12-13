@@ -512,5 +512,172 @@ class TestRedisQueueFixes(unittest.TestCase):
             self.assertTrue(sentinel_cls.call_args.kwargs.get("ssl"))
 
 
+class _DummyQueueConfig:
+    """Isolated ServiceConfig stub for deterministic QueueManager tests."""
+
+    def __init__(self, enabled=False):
+        self.unique_name = "test-poller"
+        self.group = [0]
+        self.distributed = False
+        self.debug = False
+        self.logdir = "/tmp"
+        self.log_output = LibreNMS.LogOutput.NONE
+        self.down_retry = 60
+        self.memory_pressure_percent = None
+
+        self.poller = LibreNMS.ServiceConfig.PollerConfig(1, 300)
+        self.poller.enabled = enabled
+        self.discovery = LibreNMS.ServiceConfig.PollerConfig(1, 21600)
+        self.discovery.enabled = enabled
+        self.services = LibreNMS.ServiceConfig.PollerConfig(1, 300)
+        self.services.enabled = enabled
+        self.alerting = LibreNMS.ServiceConfig.PollerConfig(1, 60)
+        self.alerting.enabled = enabled
+        self.billing = LibreNMS.ServiceConfig.PollerConfig(2, 300, 60)
+        self.billing.enabled = enabled
+        self.ping = LibreNMS.ServiceConfig.PollerConfig(1, 60)
+        self.ping.enabled = enabled
+
+
+class TestAtomicRedisLockAndQueueManagerBugs(unittest.TestCase):
+    """Verify atomic Redis locks and QueueManager lock/lifecycle bug fixes."""
+
+    def test_redis_lock_atomic_relock_and_unlock(self):
+        import redis as redis_mod
+
+        rl = LibreNMS.RedisLock.__new__(LibreNMS.RedisLock)
+        rl._namespace = "librenms.lock"
+        rl._redis = mock.MagicMock()
+
+        rl._redis.set.return_value = True
+        self.assertTrue(rl.lock("poller.device.1", "owner-a", 300, False))
+        rl._redis.set.assert_called_once_with(
+            "librenms.lock:poller.device.1", "owner-a", ex=300, nx=True
+        )
+        rl._redis.get.assert_not_called()
+
+        rl._redis.eval.return_value = 1
+        self.assertTrue(rl.lock("poller.device.1", "owner-a", 60, True))
+        rl._redis.eval.assert_called_with(
+            LibreNMS._REDIS_LOCK_RELOCK_SCRIPT,
+            1,
+            "librenms.lock:poller.device.1",
+            "owner-a",
+            60,
+        )
+
+        rl._redis.eval.return_value = 1
+        self.assertTrue(rl.unlock("poller.device.1", "owner-a"))
+        rl._redis.eval.assert_called_with(
+            LibreNMS._REDIS_LOCK_UNLOCK_SCRIPT,
+            1,
+            "librenms.lock:poller.device.1",
+            "owner-a",
+        )
+        rl._redis.delete.assert_not_called()
+
+        rl._redis.set.side_effect = redis_mod.exceptions.ConnectionError("down")
+        self.assertIs(rl.lock("poller.device.2", "owner-a", 300, False), False)
+
+    def test_services_unlocks_on_error_and_exception_but_keeps_down_retry(self):
+        cfg = _DummyQueueConfig(enabled=False)
+        lm = LibreNMS.ThreadingLock()
+        with mock.patch("LibreNMS.DB"):
+            mgr = LibreNMS.ServicesQueueManager(cfg, lm)
+
+        with mock.patch("LibreNMS.call_script", return_value=(1, "boom")):
+            mgr.do_work(10, 0)
+        self.assertFalse(mgr.is_locked(10))
+
+        with mock.patch("LibreNMS.call_script", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                mgr.do_work(11, 0)
+        self.assertFalse(mgr.is_locked(11))
+
+        with mock.patch("LibreNMS.call_script", return_value=(5, "down")):
+            mgr.do_work(12, 0)
+        self.assertTrue(mgr.is_locked(12))
+
+    def test_poller_unlocks_on_exception_and_keeps_down_retry(self):
+        cfg = _DummyQueueConfig(enabled=False)
+        lm = LibreNMS.ThreadingLock()
+        mgr = LibreNMS.PollerQueueManager(cfg, lm)
+
+        with mock.patch("LibreNMS.call_script", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                mgr.do_work(20, 0)
+        self.assertFalse(mgr.is_locked(20))
+
+        with mock.patch("LibreNMS.call_script", return_value=(6, "unreachable")):
+            mgr.do_work(21, 0)
+        self.assertTrue(mgr.is_locked(21))
+
+    def test_discovery_uses_full_frequency_timeout_and_unlocks_on_exception(self):
+        cfg = _DummyQueueConfig(enabled=False)
+        lm = LibreNMS.ThreadingLock()
+        with mock.patch("LibreNMS.DB"):
+            mgr = LibreNMS.DiscoveryQueueManager(cfg, lm)
+
+        with mock.patch.object(
+            mgr, "lock", wraps=mgr.lock
+        ) as lock_spy, mock.patch("LibreNMS.call_script", return_value=(0, "ok")):
+            mgr.do_work(30, 0)
+        lock_spy.assert_called_once_with(30, timeout=cfg.discovery.frequency)
+        self.assertFalse(mgr.is_locked(30))
+
+        with mock.patch("LibreNMS.call_script", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                mgr.do_work(31, 0)
+        self.assertFalse(mgr.is_locked(31))
+
+    def test_alert_raises_valid_called_process_error(self):
+        from subprocess import CalledProcessError
+
+        cfg = _DummyQueueConfig(enabled=False)
+        lm = LibreNMS.ThreadingLock()
+        with mock.patch("LibreNMS.DB"):
+            mgr = LibreNMS.AlertQueueManager(cfg, lm)
+
+        with mock.patch("LibreNMS.call_script", return_value=(2, "fatal")):
+            with self.assertRaises(CalledProcessError) as ctx:
+                mgr.do_work("alerts", 0)
+        self.assertEqual(2, ctx.exception.returncode)
+        self.assertEqual("alerts.php", ctx.exception.cmd)
+        self.assertEqual("fatal", ctx.exception.output)
+
+    def test_queue_manager_restart_clears_stop_event_and_processes_work(self):
+        import LibreNMS.queuemanager as qm
+
+        cfg = _DummyQueueConfig(enabled=False)
+        lm = LibreNMS.ThreadingLock()
+        processed = []
+        done = threading.Event()
+
+        class _TestManager(qm.QueueManager):
+            def do_work(self, device_id, group):
+                processed.append(device_id)
+                done.set()
+
+        mgr = _TestManager(cfg, lm, "poller", uses_groups=True, auto_start=False)
+        fake_q = LibreNMS.UniqueQueue()
+        mgr._queues["poller:0"] = fake_q
+        orig_get = fake_q.get
+        fake_q.get = lambda block=True, timeout=None: orig_get(block, 0.05)
+
+        mgr.start()
+        mgr.restart()
+        mgr.post_work(77, 0)
+        self.assertTrue(done.wait(2.0), "restarted worker did not process queued work")
+        self.assertEqual([77], processed)
+        mgr.stop_and_wait()
+
+    def test_queue_name_rejects_bool_group(self):
+        import LibreNMS.queuemanager as qm
+
+        self.assertEqual("poller:0", qm.QueueManager.queue_name("poller", 0))
+        with self.assertRaises(ValueError):
+            qm.QueueManager.queue_name("poller", True)
+
+
 if __name__ == "__main__":
     unittest.main()

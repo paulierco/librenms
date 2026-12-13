@@ -2,7 +2,6 @@ import logging
 import os
 import threading
 import time
-import traceback
 from queue import Empty
 from subprocess import CalledProcessError
 
@@ -261,8 +260,7 @@ class QueueManager:
                     )
                 )
             except Exception as e:
-                logger.error("{} poller exception! {}".format(self.type.title(), e))
-                traceback.print_exc()
+                logger.exception("%s poller exception! %s", self.type.title(), e)
 
     def post_work(self, payload, queue_id):
         """
@@ -285,6 +283,7 @@ class QueueManager:
         """
         Start worker threads
         """
+        self._stop_event.clear()
         workers = self.get_poller_config().workers
         groups = (
             self.config.group
@@ -350,9 +349,9 @@ class QueueManager:
     def get_queue(self, group):
         name = self.queue_name(self.type, group)
 
-        if name not in self._queues.keys():
+        if name not in self._queues:
             with self._queue_create_lock:
-                if name not in self._queues.keys():
+                if name not in self._queues:
                     self._queues[name] = self._create_queue(self.type, group)
 
         return self._queues[name]
@@ -412,7 +411,7 @@ class QueueManager:
 
     @staticmethod
     def queue_name(queue_type, group):
-        if queue_type and type(group) == int:
+        if queue_type and isinstance(group, int) and not isinstance(group, bool):
             return "{}:{}".format(queue_type, group)
         else:
             raise ValueError(
@@ -610,37 +609,47 @@ class ServicesQueueManager(TimedQueueManager):
 
     def do_work(self, device_id, group):
         if self.lock(device_id, timeout=self.config.services.frequency):
-            logger.info("Checking services on device {}".format(device_id))
+            keep_lock = False
+            try:
+                logger.info("Checking services on device %s", device_id)
 
-            output = (
-                "{}/dispatch_device_{}_services.log".format(
-                    self.config.logdir, device_id
+                output = (
+                    "{}/dispatch_device_{}_services.log".format(
+                        self.config.logdir, device_id
+                    )
+                    if self.config.log_output == LibreNMS.LogOutput.FILE
+                    else self.config.log_output
                 )
-                if self.config.log_output == LibreNMS.LogOutput.FILE
-                else self.config.log_output
-            )
 
-            args = ("-d", "-h", device_id) if self.config.debug else ("-h", device_id)
-            exit_code, output = LibreNMS.call_script("check-services.php", args, output)
+                args = (
+                    ("-d", "-h", device_id)
+                    if self.config.debug
+                    else ("-h", device_id)
+                )
+                exit_code, output = LibreNMS.call_script(
+                    "check-services.php", args, output
+                )
 
-            if exit_code == 0:
-                self.unlock(device_id)
-            else:
                 if exit_code == 5:
                     logger.info(
-                        "Device {} is down, cannot poll service, waiting {}s for retry".format(
-                            device_id, self.config.down_retry
-                        )
+                        "Device %s is down, cannot poll service, waiting %ss for retry",
+                        device_id,
+                        self.config.down_retry,
                     )
                     self.lock(
                         device_id, allow_relock=True, timeout=self.config.down_retry
                     )
-                else:
+                    keep_lock = True
+                elif exit_code != 0:
                     logger.warning(
-                        "Unknown error while checking services on device {} with exit code {}: {}".format(
-                            device_id, exit_code, output
-                        )
+                        "Unknown error while checking services on device %s with exit code %s: %s",
+                        device_id,
+                        exit_code,
+                        output,
                     )
+            finally:
+                if not keep_lock:
+                    self.unlock(device_id)
 
 
 class AlertQueueManager(TimedQueueManager):
@@ -673,15 +682,15 @@ class AlertQueueManager(TimedQueueManager):
 
         if exit_code != 0:
             if exit_code == 1:
-                logger.warning("There was an error issuing alerts: {}".format(output))
+                logger.warning("There was an error issuing alerts: %s", output)
             else:
-                raise CalledProcessError
+                raise CalledProcessError(exit_code, "alerts.php", output=output)
 
 
 class PollerQueueManager(QueueManager):
     def __init__(self, config, lock_manager):
         """
-        A TimedQueueManager to manage dispatch and workers for Alerts
+        A QueueManager to manage workers for Polling
 
         :param config: LibreNMS.ServiceConfig reference to the service config object
         :param lock_manager: the single instance of lock manager
@@ -692,51 +701,56 @@ class PollerQueueManager(QueueManager):
 
     def do_work(self, device_id, group):
         if self.lock(device_id, timeout=self.config.poller.frequency):
-            logger.info("Polling device {}".format(device_id))
+            keep_lock = False
+            try:
+                logger.info("Polling device %s", device_id)
 
-            output = (
-                "{}/dispatch_device_{}_poller.log".format(self.config.logdir, device_id)
-                if self.config.log_output == LibreNMS.LogOutput.FILE
-                else self.config.log_output
-            )
+                output = (
+                    "{}/dispatch_device_{}_poller.log".format(
+                        self.config.logdir, device_id
+                    )
+                    if self.config.log_output == LibreNMS.LogOutput.FILE
+                    else self.config.log_output
+                )
 
-            args_list = ["device:poll", device_id]
-            if self.config.debug:
-                args_list.append("-vv")
-            elif self.config.log_output is LibreNMS.LogOutput.NONE:
-                args_list.append("-q")
-            args = tuple(args_list)
+                args_list = ["device:poll", device_id]
+                if self.config.debug:
+                    args_list.append("-vv")
+                elif self.config.log_output is LibreNMS.LogOutput.NONE:
+                    args_list.append("-q")
+                args = tuple(args_list)
 
-            exit_code, output = LibreNMS.call_script("lnms", args, output)
+                exit_code, output = LibreNMS.call_script("lnms", args, output)
 
-            if exit_code == 0:
-                self.unlock(device_id)
-            else:
                 if exit_code == 6:
                     logger.warning(
-                        "Polling device {} unreachable, waiting {}s for retry".format(
-                            device_id, self.config.down_retry
-                        )
+                        "Polling device %s unreachable, waiting %ss for retry",
+                        device_id,
+                        self.config.down_retry,
                     )
                     # re-lock to set retry timer
                     self.lock(
                         device_id, allow_relock=True, timeout=self.config.down_retry
                     )
-                else:
+                    keep_lock = True
+                elif exit_code != 0:
                     logger.error(
-                        "Polling device {} failed with exit code {}: {}".format(
-                            device_id, exit_code, output
-                        )
+                        "Polling device %s failed with exit code %s: %s",
+                        device_id,
+                        exit_code,
+                        output,
                     )
+            finally:
+                if not keep_lock:
                     self.unlock(device_id)
         else:
-            logger.debug("Tried to poll {}, but it is locked".format(device_id))
+            logger.debug("Tried to poll %s, but it is locked", device_id)
 
 
 class DiscoveryQueueManager(TimedQueueManager):
     def __init__(self, config, lock_manager):
         """
-        A TimedQueueManager to manage dispatch and workers for Alerts
+        A TimedQueueManager to manage dispatch and workers for Discovery
 
         :param config: LibreNMS.ServiceConfig reference to the service config object
         :param lock_manager: the single instance of lock manager
@@ -754,47 +768,48 @@ class DiscoveryQueueManager(TimedQueueManager):
             for device in devices:
                 self.post_work(device[0], device[1])
         except pymysql.err.Error as e:
-            logger.critical("DB Exception ({})".format(e))
+            logger.critical("DB Exception (%s)", e)
 
     def do_work(self, device_id, group):
-        if self.lock(
-            device_id, timeout=LibreNMS.normalize_wait(self.config.discovery.frequency)
-        ):
-            logger.info("Discovering device {}".format(device_id))
+        if self.lock(device_id, timeout=self.config.discovery.frequency):
+            keep_lock = False
+            try:
+                logger.info("Discovering device %s", device_id)
 
-            output = (
-                "{}/dispatch_device_{}_discovery.log".format(
-                    self.config.logdir, device_id
+                output = (
+                    "{}/dispatch_device_{}_discovery.log".format(
+                        self.config.logdir, device_id
+                    )
+                    if self.config.log_output == LibreNMS.LogOutput.FILE
+                    else self.config.log_output
                 )
-                if self.config.log_output == LibreNMS.LogOutput.FILE
-                else self.config.log_output
-            )
 
-            args_list = ["device:discover", device_id]
-            if self.config.debug:
-                args_list.append("-vv")
-            elif self.config.log_output is LibreNMS.LogOutput.NONE:
-                args_list.append("-q")
-            args = tuple(args_list)
+                args_list = ["device:discover", device_id]
+                if self.config.debug:
+                    args_list.append("-vv")
+                elif self.config.log_output is LibreNMS.LogOutput.NONE:
+                    args_list.append("-q")
+                args = tuple(args_list)
 
-            exit_code, output = LibreNMS.call_script("lnms", args, output)
+                exit_code, output = LibreNMS.call_script("lnms", args, output)
 
-            if exit_code == 0:
-                self.unlock(device_id)
-            else:
                 if exit_code == 6:
                     logger.info(
-                        "Device {} is down, cannot discover, waiting {}s for retry".format(
-                            device_id, self.config.down_retry
-                        )
+                        "Device %s is down, cannot discover, waiting %ss for retry",
+                        device_id,
+                        self.config.down_retry,
                     )
                     self.lock(
                         device_id, allow_relock=True, timeout=self.config.down_retry
                     )
-                else:
+                    keep_lock = True
+                elif exit_code != 0:
                     logger.error(
-                        "Discovering device {} failed with exit code {}: {}".format(
-                            device_id, exit_code, output
-                        )
+                        "Discovering device %s failed with exit code %s: %s",
+                        device_id,
+                        exit_code,
+                        output,
                     )
+            finally:
+                if not keep_lock:
                     self.unlock(device_id)

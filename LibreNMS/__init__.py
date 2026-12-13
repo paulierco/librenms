@@ -536,6 +536,22 @@ class ThreadingLock(Lock):
         Lock.print_locks(self)
 
 
+_REDIS_LOCK_RELOCK_SCRIPT = """
+local cur = redis.call('GET', KEYS[1])
+if not cur or cur == ARGV[1] then
+    redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2]))
+    return 1
+end
+return 0
+"""
+
+_REDIS_LOCK_UNLOCK_SCRIPT = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
 _REDIS_QUEUE_CLEANUP_SCRIPT = """
 local t = redis.call('TYPE', KEYS[1])
 if type(t) == 'table' then
@@ -616,8 +632,13 @@ class RedisLock(Lock):
                 expiration = 1
 
             key = self.__key(name)
-            non_existing = not (allow_owner_relock and self._redis.get(key) == owner)
-            return self._redis.set(key, owner, ex=int(expiration), nx=non_existing)
+            if allow_owner_relock:
+                return bool(
+                    self._redis.eval(
+                        _REDIS_LOCK_RELOCK_SCRIPT, 1, key, owner, int(expiration)
+                    )
+                )
+            return bool(self._redis.set(key, owner, ex=int(expiration), nx=True))
         except (
             redis.exceptions.ResponseError,
             redis.exceptions.TimeoutError,
@@ -631,6 +652,7 @@ class RedisLock(Lock):
                 allow_owner_relock,
                 repr(e),
             )
+            return False
 
     def unlock(self, name, owner):
         """
@@ -642,10 +664,12 @@ class RedisLock(Lock):
 
         try:
             key = self.__key(name)
-            if self._redis.get(key) == owner:
-                self._redis.delete(key)
-                return True
-        except (redis.exceptions.TimeoutError, redis.exceptions.ConnectionError) as e:
+            return bool(self._redis.eval(_REDIS_LOCK_UNLOCK_SCRIPT, 1, key, owner))
+        except (
+            redis.exceptions.ResponseError,
+            redis.exceptions.TimeoutError,
+            redis.exceptions.ConnectionError,
+        ) as e:
             logger.critical(
                 "Unable to release lock because of a redis timeout/connection error, local state: name: %s, owner: %s. %s",
                 name,
