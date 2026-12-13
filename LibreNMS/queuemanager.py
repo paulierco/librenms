@@ -462,7 +462,9 @@ class QueueManager:
                                 runtime,
                             )
                             outcome = (
-                                result.value if isinstance(result, WorkResult) else None
+                                result.value
+                                if isinstance(result, WorkResult)
+                                else WorkResult.SUCCESS.value
                             )
                             self.performance.add(runtime, outcome=outcome)
             except Empty:
@@ -802,9 +804,9 @@ class BillingQueueManager(TimedQueueManager):
             exit_code, output = LibreNMS.call_script("billing-calculate.php", args)
 
         if exit_code != 0:
-            logger.warning(
-                "Error {} in {} billing:\n{}".format(exit_code, run_type, output)
-            )
+            logger.warning("Error %s in %s billing:\n%s", exit_code, run_type, output)
+            return WorkResult.FAILED
+        return WorkResult.SUCCESS
 
 
 class PingQueueManager(TimedQueueManager):
@@ -977,8 +979,9 @@ class AlertQueueManager(TimedQueueManager):
         if exit_code != 0:
             if exit_code == 1:
                 logger.warning("There was an error issuing alerts: %s", output)
-            else:
-                raise CalledProcessError(exit_code, "alerts.php", output=output)
+                return WorkResult.FAILED
+            raise CalledProcessError(exit_code, "alerts.php", output=output)
+        return WorkResult.SUCCESS
 
 
 class PollerQueueManager(QueueManager):

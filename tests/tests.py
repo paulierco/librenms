@@ -1069,6 +1069,22 @@ class TestRedisAclRetryLockAndWorkResult(unittest.TestCase):
         # args: (fmt, worker_type, devices, worker_seconds, success, unreachable, failed, locked_skips)
         self.assertEqual(("poller", 3, 8, 1, 1, 1, 1), summary_calls[0][1:])
 
+    def test_alert_and_billing_return_work_result(self):
+        from LibreNMS.queuemanager import WorkResult
+
+        cfg = _DummyQueueConfig(enabled=False)
+        lm = LibreNMS.ThreadingLock()
+        alert_mgr = LibreNMS.AlertQueueManager(cfg, lm)
+        billing_mgr = LibreNMS.BillingQueueManager(cfg, lm)
+
+        with mock.patch("LibreNMS.call_script", return_value=(0, "ok")):
+            self.assertEqual(WorkResult.SUCCESS, alert_mgr.do_work("alerts", 0))
+            self.assertEqual(WorkResult.SUCCESS, billing_mgr.do_work("calculate", 0))
+
+        with mock.patch("LibreNMS.call_script", return_value=(1, "err")):
+            self.assertEqual(WorkResult.FAILED, alert_mgr.do_work("alerts", 0))
+            self.assertEqual(WorkResult.FAILED, billing_mgr.do_work("poll", 0))
+
 
 class TestLockRenewal(unittest.TestCase):
     """Verify strict atomic renew_lock() and bounded single-thread LockRenewer."""
