@@ -37,18 +37,23 @@ class MemoryPressureGate:
         self._limit_frac = limit_frac  # None => disabled
         self._type = type_desc
         self._paused = False
-        self._last_pause_log = 0.0
+        self._last_pause_log = -float("inf")
+        self._lock = threading.Lock()
 
     @classmethod
     def from_config(cls, config, type_desc="poller"):
         """Build a gate from a ServiceConfig-like object.
 
-        Returns a disabled gate when memory_pressure_percent is unset/None;
+        Returns a disabled gate when memory_pressure_percent is unset/None/empty;
         raises ValueError on a value outside 1-99.
         """
         pct = getattr(config, "memory_pressure_percent", None)
-        if pct is None:
+        if pct is None or (isinstance(pct, str) and not pct.strip()):
             return cls(None, type_desc)
+        if isinstance(pct, bool):
+            raise ValueError(
+                "DISPATCHER_MEMORY_PRESSURE_PERCENT must be an integer 1-99"
+            )
         try:
             pct = int(pct)
         except (TypeError, ValueError):
@@ -65,39 +70,54 @@ class MemoryPressureGate:
     def enabled(self):
         return self._limit_frac is not None
 
-    def pause_if_pressured(self):
+    def pause_if_pressured(self, stop_event=None):
         """The gate's single entry point for the worker loop.
 
-        If enabled and under memory pressure, sleep briefly and return True so
-        the worker skips dequeuing this cycle. Returns False when disabled,
-        healthy, or when usage cannot be determined (fail open).
+        If enabled and under memory pressure, sleep briefly (interruptible via
+        stop_event) and return True so the worker skips dequeuing this cycle.
+        Returns False when disabled, healthy, or when usage cannot be
+        determined (fail open).
         """
         if self._limit_frac is None:
             return False
         frac = self.memory_fraction()
-        if frac is None:
-            self._paused = False  # cannot tell -> fail open, never gate
+        resume_limit = max(
+            self._limit_frac / 2.0, self._limit_frac - self._RESUME_MARGIN
+        )
+        should_log_resume = False
+        should_log_pause = False
+        with self._lock:
+            if frac is None:
+                self._paused = False  # cannot tell -> fail open, never gate
+                return False
+            if frac >= self._limit_frac:
+                self._paused = True
+            elif frac < resume_limit:
+                if self._paused:
+                    should_log_resume = True
+                self._paused = False
+            paused = self._paused
+            if paused:
+                now = time.monotonic()
+                if (now - self._last_pause_log) > self._PAUSE_LOG_INTERVAL:
+                    self._last_pause_log = now
+                    should_log_pause = True
+
+        if should_log_resume:
+            logger.info("Memory %.1f%%; resuming intake on %s", frac * 100, self._type)
+        if not paused:
             return False
-        if frac >= self._limit_frac:
-            self._paused = True
-        elif frac < self._limit_frac - self._RESUME_MARGIN:
-            if self._paused:
-                logger.info(
-                    "Memory %.1f%%; resuming intake on %s", frac * 100, self._type
-                )
-            self._paused = False
-        if not self._paused:
-            return False
-        now = time.time()
-        if (now - self._last_pause_log) > self._PAUSE_LOG_INTERVAL:
-            self._last_pause_log = now
+        if should_log_pause:
             logger.warning(
                 "Memory %.1f%% >= %.0f%%; pausing intake on %s",
                 frac * 100,
                 self._limit_frac * 100,
                 self._type,
             )
-        time.sleep(self._PAUSE_SLEEP)
+        if stop_event is not None:
+            stop_event.wait(self._PAUSE_SLEEP)
+        else:
+            time.sleep(self._PAUSE_SLEEP)
         return True
 
     @staticmethod
@@ -107,7 +127,7 @@ class MemoryPressureGate:
             with open(path) as fh:
                 v = fh.read().strip()
             return None if v == "max" else int(v)
-        except Exception:
+        except (OSError, ValueError):
             return None
 
     @classmethod
@@ -142,7 +162,7 @@ class MemoryPressureGate:
                         break
             if total and avail is not None and total > 0:
                 return 1.0 - (avail / total)
-        except Exception:
+        except (OSError, ValueError, IndexError):
             pass
         return None
 
@@ -213,7 +233,7 @@ class QueueManager:
         logger.debug("Worker started %s", threading.current_thread().name)
         while not self._stop_event.is_set():
             # Back off instead of dequeuing new work while under memory pressure.
-            if self._memory_gate.pause_if_pressured():
+            if self._memory_gate.pause_if_pressured(self._stop_event):
                 continue
             if logger.isEnabledFor(logging.DEBUG):
                 logger.debug(

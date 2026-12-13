@@ -1,6 +1,7 @@
 import gc
 import logging
 import os
+import shutil
 import tempfile
 import threading
 import unittest
@@ -183,6 +184,7 @@ class TestMemoryFraction(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
 
     def _cg(self):
         return path.join(self.tmp, "cg")
@@ -256,16 +258,17 @@ class TestMemoryPressureGate(unittest.TestCase):
         return gate
 
     def test_disabled_when_unset(self):
-        gate = self.Gate.from_config(self._Cfg(None))
-        self.assertFalse(gate.enabled)
-        self.assertFalse(gate.pause_if_pressured())
+        for unset in (None, "", "   "):
+            gate = self.Gate.from_config(self._Cfg(unset))
+            self.assertFalse(gate.enabled)
+            self.assertFalse(gate.pause_if_pressured())
 
     def test_from_config_enabled(self):
         gate = self.Gate.from_config(self._Cfg(85))
         self.assertTrue(gate.enabled)
 
     def test_from_config_rejects_out_of_range(self):
-        for bad in (0, 100, -1):
+        for bad in (0, 100, -1, True):
             with self.assertRaises(ValueError):
                 self.Gate.from_config(self._Cfg(bad))
 
@@ -275,29 +278,33 @@ class TestMemoryPressureGate(unittest.TestCase):
 
     def test_pause_when_at_or_above_limit(self):
         # 90% usage against an 85% limit -> pause (stub sleep so it is instant)
-        import LibreNMS.queuemanager as qm
-
         gate = self._gate(0.85, [0.90])
-        orig_sleep = qm.time.sleep
-        qm.time.sleep = lambda *_: None
-        try:
+        with mock.patch("LibreNMS.queuemanager.time.sleep"):
             self.assertTrue(gate.pause_if_pressured())
-        finally:
-            qm.time.sleep = orig_sleep
 
     def test_hysteresis_holds_between_bands(self):
         # limit 85%: pause at >=85, stay paused through the 75-85 band, resume <75
-        import LibreNMS.queuemanager as qm
-
-        orig_sleep = qm.time.sleep
-        qm.time.sleep = lambda *_: None
-        try:
+        with mock.patch("LibreNMS.queuemanager.time.sleep"):
             gate = self._gate(0.85, [0.90, 0.80, 0.74])
             self.assertTrue(gate.pause_if_pressured())  # 90% -> pause
             self.assertTrue(gate.pause_if_pressured())  # 80% -> still paused
             self.assertFalse(gate.pause_if_pressured())  # 74% -> resume
-        finally:
-            qm.time.sleep = orig_sleep
+
+    def test_low_limit_can_still_resume(self):
+        # limit 10%: resume threshold should stay positive (5%) instead of deadlocking at 0%
+        with mock.patch("LibreNMS.queuemanager.time.sleep"):
+            gate = self._gate(0.10, [0.12, 0.07, 0.04])
+            self.assertTrue(gate.pause_if_pressured())
+            self.assertTrue(gate.pause_if_pressured())
+            self.assertFalse(gate.pause_if_pressured())
+
+    def test_stop_event_interrupts_pause_sleep(self):
+        gate = self._gate(0.85, [0.90])
+        stop_event = threading.Event()
+        stop_event.set()
+        with mock.patch("LibreNMS.queuemanager.time.sleep") as sleep_mock:
+            self.assertTrue(gate.pause_if_pressured(stop_event))
+        sleep_mock.assert_not_called()
 
     def test_fails_open_when_undeterminable(self):
         gate = self._gate(0.85, [None])
