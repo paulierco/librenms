@@ -536,6 +536,18 @@ class ThreadingLock(Lock):
         Lock.print_locks(self)
 
 
+_REDIS_QUEUE_CLEANUP_SCRIPT = """
+local t = redis.call('TYPE', KEYS[1])
+if type(t) == 'table' then
+    t = t['ok']
+end
+if t ~= 'none' and t ~= 'zset' then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
 class RedisLock(Lock):
     def __init__(self, namespace="lock", sentinel_kwargs=None, **redis_kwargs):
         import redis  # pylint: disable=import-error
@@ -568,6 +580,7 @@ class RedisLock(Lock):
                     "socket_timeout",
                     "retry",
                     "retry_on_error",
+                    "ssl",
                 ]
             }
             self._redis = Sentinel(
@@ -696,6 +709,7 @@ class RedisUniqueQueue(object):
                     "socket_timeout",
                     "retry",
                     "retry_on_error",
+                    "ssl",
                 ]
             }
             self._redis = Sentinel(
@@ -706,15 +720,14 @@ class RedisUniqueQueue(object):
             self._redis = redis.Redis(**kwargs)
         self._redis.ping()
         self.key = "{}:{}".format(namespace, name)
+        socket_timeout = redis_kwargs.get("socket_timeout")
         logger.debug(
-            "Created redis queue with socket_timeout of {}s".format(
-                redis_kwargs["socket_timeout"]
-            )
+            "Created redis queue with socket_timeout of %ss",
+            socket_timeout if socket_timeout is not None else "default",
         )
 
-        # clean up from previous implementations
-        if self._redis.type(self.key) != "zset":
-            self._redis.delete(self.key)
+        # Atomically clean up legacy non-zset keys without deleting missing/concurrently created queues
+        self._redis.eval(_REDIS_QUEUE_CLEANUP_SCRIPT, 1, self.key)
 
     def qsize(self):
         import redis  # pylint: disable=import-error
@@ -768,9 +781,13 @@ class RedisUniqueQueue(object):
             )
             raise
 
-        if item:
-            item = item[1]
-        return item
+        if not item:
+            return None
+        if block:
+            # bzpopmin returns (key, member, score)
+            return item[1]
+        # zpopmin returns [(member, score)]
+        return item[0][0]
 
     def get_nowait(self):
         return self.get(False)

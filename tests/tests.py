@@ -449,5 +449,68 @@ class TestDebugLoggingAndQsize(unittest.TestCase):
         rq._redis.zcount.assert_not_called()
 
 
+class TestRedisQueueFixes(unittest.TestCase):
+    """Verify Redis queue init race fix, zpopmin parsing, and Sentinel TLS forwarding."""
+
+    def test_init_uses_atomic_cleanup_script_instead_of_type_then_delete(self):
+        fake_client = mock.MagicMock()
+        with mock.patch("redis.Redis", return_value=fake_client):
+            rq = LibreNMS.RedisUniqueQueue("poller:0", namespace="librenms.queue")
+
+        fake_client.ping.assert_called_once()
+        fake_client.type.assert_not_called()
+        fake_client.delete.assert_not_called()
+        fake_client.eval.assert_called_once_with(
+            LibreNMS._REDIS_QUEUE_CLEANUP_SCRIPT, 1, rq.key
+        )
+
+    def test_get_blocking_and_nonblocking_parsing(self):
+        rq = LibreNMS.RedisUniqueQueue.__new__(LibreNMS.RedisUniqueQueue)
+        rq.key = "librenms.queue:poller:0"
+        rq._redis = mock.MagicMock()
+
+        # bzpopmin returns (key, member, score) or None
+        rq._redis.bzpopmin.return_value = (rq.key, "42", 1700000000.0)
+        self.assertEqual("42", rq.get(block=True, timeout=1))
+
+        rq._redis.bzpopmin.return_value = None
+        self.assertIsNone(rq.get(block=True, timeout=1))
+
+        # zpopmin returns [(member, score)] or []
+        rq._redis.zpopmin.return_value = [("99", 1700000001.0)]
+        self.assertEqual("99", rq.get_nowait())
+
+        rq._redis.zpopmin.return_value = []
+        self.assertIsNone(rq.get_nowait())
+
+    def test_sentinel_forwards_ssl_option(self):
+        fake_master = mock.MagicMock()
+        fake_sentinel = mock.MagicMock()
+        fake_sentinel.master_for.return_value = fake_master
+
+        with mock.patch(
+            "redis.sentinel.Sentinel", return_value=fake_sentinel
+        ) as sentinel_cls:
+            LibreNMS.RedisLock(
+                sentinel="127.0.0.1:26379",
+                sentinel_service="mymaster",
+                ssl=True,
+                socket_timeout=10,
+            )
+            self.assertTrue(sentinel_cls.call_args.kwargs.get("ssl"))
+
+        with mock.patch(
+            "redis.sentinel.Sentinel", return_value=fake_sentinel
+        ) as sentinel_cls:
+            LibreNMS.RedisUniqueQueue(
+                "poller:0",
+                sentinel="127.0.0.1:26379",
+                sentinel_service="mymaster",
+                ssl=True,
+                socket_timeout=10,
+            )
+            self.assertTrue(sentinel_cls.call_args.kwargs.get("ssl"))
+
+
 if __name__ == "__main__":
     unittest.main()
