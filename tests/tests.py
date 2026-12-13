@@ -701,5 +701,37 @@ class TestLazyQueueManagerDB(unittest.TestCase):
                 db_cls.assert_called_once_with(cfg, auto_connect=False)
 
 
+class TestPerformanceCounterSkipsLocked(unittest.TestCase):
+    """Verify locked/skipped jobs are not counted as completed device runs."""
+
+    def test_service_worker_does_not_count_locked_devices(self):
+        cfg = _DummyQueueConfig(enabled=False)
+        lm = LibreNMS.ThreadingLock()
+        mgr = LibreNMS.PollerQueueManager(cfg, lm)
+
+        # Pre-lock device 50 as another owner so PollerQueueManager skips it
+        self.assertTrue(lm.lock("poller.device.50", "other-poller", 300))
+
+        fake_queue = mock.MagicMock()
+        items = iter([50, 51])
+
+        def next_item(*_args, **_kwargs):
+            try:
+                return next(items)
+            except StopIteration:
+                mgr.stop()
+                return None
+
+        fake_queue.get.side_effect = next_item
+        mgr._queues["poller:0"] = fake_queue
+
+        with mock.patch("LibreNMS.call_script", return_value=(0, "ok")) as call_mock:
+            mgr._service_worker(0)
+
+        call_mock.assert_called_once()
+        _runtime, devices = mgr.performance.reset()
+        self.assertEqual(1, devices)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -242,15 +242,15 @@ class QueueManager:
                             if queue_id
                             else device_id
                         )
-                        self.do_work(device_id, queue_id)
-
-                        runtime = t.delta()
-                        logger.info(
-                            "Completed {} run for {} in {:.2f}s".format(
-                                self.type, target_desc, runtime
+                        if self.do_work(device_id, queue_id) is not False:
+                            runtime = t.delta()
+                            logger.info(
+                                "Completed %s run for %s in %.2fs",
+                                self.type,
+                                target_desc,
+                                runtime,
                             )
-                        )
-                        self.performance.add(runtime)
+                            self.performance.add(runtime)
             except Empty:
                 pass  # ignore empty queue exception from subprocess.Queue
             except CalledProcessError as e:
@@ -581,6 +581,8 @@ class PingQueueManager(TimedQueueManager):
                     )
             finally:
                 self.unlock(group, "group")
+            return True
+        return False
 
 
 class ServicesQueueManager(TimedQueueManager):
@@ -650,6 +652,9 @@ class ServicesQueueManager(TimedQueueManager):
             finally:
                 if not keep_lock:
                     self.unlock(device_id)
+            return True
+        logger.debug("Tried to check services on %s, but it is locked", device_id)
+        return False
 
 
 class AlertQueueManager(TimedQueueManager):
@@ -742,8 +747,9 @@ class PollerQueueManager(QueueManager):
             finally:
                 if not keep_lock:
                     self.unlock(device_id)
-        else:
-            logger.debug("Tried to poll %s, but it is locked", device_id)
+            return True
+        logger.debug("Tried to poll %s, but it is locked", device_id)
+        return False
 
 
 class DiscoveryQueueManager(TimedQueueManager):
@@ -812,3 +818,6 @@ class DiscoveryQueueManager(TimedQueueManager):
             finally:
                 if not keep_lock:
                     self.unlock(device_id)
+            return True
+        logger.debug("Tried to discover %s, but it is locked", device_id)
+        return False
