@@ -586,15 +586,7 @@ class Service:
                         self.start_dispatch_timers()
 
                     devices = self.fetch_immediate_device_list()
-                    for device in devices:
-                        device_id = device[0]
-                        group = device[1]
-
-                        if device[2]:  # polling
-                            self.dispatch_immediate_polling(device_id, group)
-
-                        if device[3]:  # discovery
-                            self.dispatch_immediate_discovery(device_id, group)
+                    self.dispatch_immediate_devices(devices)
                 else:
                     if self.is_master:
                         logger.info(
@@ -618,6 +610,55 @@ class Service:
 
     def _release_master(self):
         self._lm.unlock("dispatch.master", self.config.unique_name)
+
+    def dispatch_immediate_devices(self, devices):
+        poll_devices = []
+        discover_devices = []
+        for device in devices:
+            device_id = device[0]
+            group = device[1]
+            if device[2]:  # polling
+                poll_devices.append((device_id, group))
+            if device[3]:  # discovery
+                discover_devices.append((device_id, group))
+
+        if poll_devices:
+            unlocked_ids = set(
+                self.poller_manager.get_unlocked(d[0] for d in poll_devices)
+            )
+            by_group = {}
+            dispatched_ids = []
+            for device_id, group in poll_devices:
+                if device_id in unlocked_ids:
+                    by_group.setdefault(group, []).append(device_id)
+                    dispatched_ids.append(device_id)
+            for group, device_ids in by_group.items():
+                self.poller_manager.post_work_batch(device_ids, group)
+            if self.config.debug and dispatched_ids:
+                cur_time = time.time()
+                threshold = (
+                    self.config.poller.frequency - self.config.master_resolution
+                )
+                for device_id in dispatched_ids:
+                    elapsed = cur_time - self.last_poll.get(device_id, cur_time)
+                    self.last_poll[device_id] = cur_time
+                    if elapsed > threshold:
+                        logger.debug(
+                            "Dispatching polling for device %s, time since last poll %.2fs",
+                            device_id,
+                            elapsed,
+                        )
+
+        if discover_devices:
+            unlocked_ids = set(
+                self.discovery_manager.get_unlocked(d[0] for d in discover_devices)
+            )
+            by_group = {}
+            for device_id, group in discover_devices:
+                if device_id in unlocked_ids:
+                    by_group.setdefault(group, []).append(device_id)
+            for group, device_ids in by_group.items():
+                self.discovery_manager.post_work_batch(device_ids, group)
 
     # ------------ Discovery ------------
     def dispatch_immediate_discovery(self, device_id, group):

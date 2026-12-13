@@ -279,6 +279,30 @@ class QueueManager:
                 queue.qsize(),
             )
 
+    def post_work_batch(self, payloads, queue_id):
+        """
+        Post multiple work items to the queue group in batches.
+        :param payloads: iterable of payloads to deliver to workers
+        :param queue_id: which queue to post to, 0 is the default
+        """
+        payloads = list(payloads)
+        if not payloads:
+            return
+        queue = self.get_queue(queue_id)
+        if hasattr(queue, "put_many"):
+            queue.put_many(payloads)
+        else:
+            for payload in payloads:
+                queue.put(payload)
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "Posted %d jobs to %s:%s queue size: %s",
+                len(payloads),
+                self.type,
+                queue_id,
+                queue.qsize(),
+            )
+
     def start(self):
         """
         Start worker threads
@@ -437,6 +461,19 @@ class QueueManager:
 
     def is_locked(self, context, context_name="device"):
         return self._lm.check_lock(self._gen_lock_name(context, context_name))
+
+    def get_unlocked(self, contexts, context_name="device"):
+        """Return the subset of contexts that are not currently locked, preserving order."""
+        contexts = list(contexts)
+        if not contexts:
+            return []
+        lock_names = [self._gen_lock_name(ctx, context_name) for ctx in contexts]
+        locked = self._lm.check_locks(lock_names)
+        return [
+            ctx
+            for ctx, lock_name in zip(contexts, lock_names)
+            if not locked.get(lock_name, True)
+        ]
 
     def _gen_lock_name(self, context, context_name):
         return "{}.{}.{}".format(self.type, context_name, context)
@@ -604,10 +641,13 @@ class ServicesQueueManager(TimedQueueManager):
                 "SELECT DISTINCT(`device_id`), `poller_group` FROM `services`"
                 " LEFT JOIN `devices` USING (`device_id`) WHERE `disabled`=0"
             )
+            by_group = {}
             for device in devices:
-                self.post_work(device[0], device[1])
+                by_group.setdefault(device[1], []).append(device[0])
+            for group, device_ids in by_group.items():
+                self.post_work_batch(device_ids, group)
         except pymysql.err.Error as e:
-            logger.critical("DB Exception ({})".format(e))
+            logger.critical("DB Exception (%s)", e)
 
     def do_work(self, device_id, group):
         if self.lock(device_id, timeout=self.config.services.frequency):
@@ -770,8 +810,11 @@ class DiscoveryQueueManager(TimedQueueManager):
             devices = self._db.query(
                 "SELECT `device_id`, `poller_group` FROM `devices` WHERE `disabled`=0 ORDER BY `last_discovered` IS NULL DESC"
             )
+            by_group = {}
             for device in devices:
-                self.post_work(device[0], device[1])
+                by_group.setdefault(device[1], []).append(device[0])
+            for group, device_ids in by_group.items():
+                self.post_work_batch(device_ids, group)
         except pymysql.err.Error as e:
             logger.critical("DB Exception (%s)", e)
 

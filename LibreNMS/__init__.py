@@ -498,6 +498,9 @@ class Lock:
             return lock[1] > time()
         return False
 
+    def check_locks(self, names):
+        return {name: self.check_lock(name) for name in names}
+
     def print_locks(self):
         logger.debug(self._locks)
 
@@ -531,6 +534,10 @@ class ThreadingLock(Lock):
 
     def check_lock(self, name):
         return Lock.check_lock(self, name)
+
+    def check_locks(self, names):
+        with self._lock:
+            return Lock.check_locks(self, names)
 
     def print_locks(self):
         Lock.print_locks(self)
@@ -691,6 +698,34 @@ class RedisLock(Lock):
             )
             return True
 
+    def check_locks(self, names, batch_size=250):
+        import redis  # pylint: disable=import-error
+
+        names = list(names)
+        if not names:
+            return {}
+
+        results = {}
+        for i in range(0, len(names), batch_size):
+            chunk = names[i : i + batch_size]
+            keys = [self.__key(name) for name in chunk]
+            try:
+                values = self._redis.mget(keys)
+                for name, value in zip(chunk, values):
+                    results[name] = value is not None
+            except (
+                redis.exceptions.TimeoutError,
+                redis.exceptions.ConnectionError,
+            ) as e:
+                logger.critical(
+                    "Unable to check status of %d locks because of a redis timeout/connection error: %s",
+                    len(chunk),
+                    repr(e),
+                )
+                for name in chunk:
+                    results[name] = True
+        return results
+
     def print_locks(self):
         keys = self._redis.keys(self.__key("*"))
         for key in keys:
@@ -780,6 +815,33 @@ class RedisUniqueQueue(object):
                 repr(e),
             )
 
+    def put_many(self, items, batch_size=250):
+        import redis  # pylint: disable=import-error
+
+        items = list(items)
+        if not items:
+            return
+
+        for i in range(0, len(items), batch_size):
+            chunk = items[i : i + batch_size]
+            now = time()
+            # Offset scores slightly to preserve input priority order under BZPOPMIN
+            mapping = {}
+            for offset, item in enumerate(chunk):
+                mapping.setdefault(item, now + offset * 1e-5)
+            try:
+                self._redis.zadd(self.key, mapping, nx=True)
+            except (
+                redis.exceptions.TimeoutError,
+                redis.exceptions.ConnectionError,
+            ) as e:
+                logger.critical(
+                    "Failed to put %d items in queue %s because of a redis timeout/connection error: %s",
+                    len(mapping),
+                    self.key,
+                    repr(e),
+                )
+
     def get(self, block=True, timeout=None):
         import redis  # pylint: disable=import-error
 
@@ -831,6 +893,10 @@ class UniqueQueue(Queue):
         item = self.queue.popleft()
         self.setqueue.remove(item)
         return item
+
+    def put_many(self, items):
+        for item in items:
+            self.put(item)
 
 
 class PerformanceCounter(object):

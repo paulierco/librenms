@@ -733,5 +733,83 @@ class TestPerformanceCounterSkipsLocked(unittest.TestCase):
         self.assertEqual(1, devices)
 
 
+class TestBatchedMasterDispatch(unittest.TestCase):
+    """Verify chunked MGET lock checks, ZADD batching, and master dispatch batching."""
+
+    def test_redis_lock_check_locks_uses_chunked_mget_and_fails_closed(self):
+        import redis as redis_mod
+
+        rl = LibreNMS.RedisLock.__new__(LibreNMS.RedisLock)
+        rl._namespace = "librenms.lock"
+        rl._redis = mock.MagicMock()
+
+        rl._redis.mget.side_effect = [["owner-1", None], [None]]
+        res = rl.check_locks(["d1", "d2", "d3"], batch_size=2)
+        self.assertEqual({"d1": True, "d2": False, "d3": False}, res)
+        self.assertEqual(2, rl._redis.mget.call_count)
+        rl._redis.mget.assert_any_call(["librenms.lock:d1", "librenms.lock:d2"])
+        rl._redis.mget.assert_any_call(["librenms.lock:d3"])
+
+        rl._redis.mget.side_effect = redis_mod.exceptions.ConnectionError("lost")
+        self.assertEqual({"d1": True, "d2": True}, rl.check_locks(["d1", "d2"]))
+
+    def test_redis_queue_put_many_chunks_and_preserves_order(self):
+        rq = LibreNMS.RedisUniqueQueue.__new__(LibreNMS.RedisUniqueQueue)
+        rq.key = "librenms.queue:poller:0"
+        rq._redis = mock.MagicMock()
+
+        rq.put_many([101, 102, 101, 103], batch_size=3)
+        self.assertEqual(2, rq._redis.zadd.call_count)
+
+        first_call = rq._redis.zadd.call_args_list[0]
+        self.assertEqual(rq.key, first_call.args[0])
+        self.assertTrue(first_call.kwargs.get("nx"))
+        mapping = first_call.args[1]
+        self.assertEqual({101, 102}, set(mapping.keys()))
+        self.assertLess(mapping[101], mapping[102])
+
+        second_call = rq._redis.zadd.call_args_list[1]
+        self.assertEqual({103}, set(second_call.args[1].keys()))
+
+    def test_unique_queue_put_many_deduplicates(self):
+        uq = LibreNMS.UniqueQueue()
+        uq.put_many([1, 2, 1, 3])
+        self.assertEqual(3, uq.qsize())
+        self.assertEqual([1, 2, 3], [uq.get_nowait(), uq.get_nowait(), uq.get_nowait()])
+
+    def test_service_dispatch_immediate_devices_batches_locks_and_posts(self):
+        svc = LibreNMS.Service.__new__(LibreNMS.Service)
+        svc.config = _DummyQueueConfig(enabled=False)
+        svc.last_poll = {}
+
+        lm = LibreNMS.ThreadingLock()
+        lm.lock("poller.device.2", "other-node", 300)
+        lm.lock("discovery.device.3", "other-node", 300)
+
+        svc.poller_manager = LibreNMS.PollerQueueManager(svc.config, lm)
+        with mock.patch("LibreNMS.DB"):
+            svc.discovery_manager = LibreNMS.DiscoveryQueueManager(svc.config, lm)
+
+        poller_q0 = mock.MagicMock()
+        poller_q1 = mock.MagicMock()
+        disc_q0 = mock.MagicMock()
+        svc.poller_manager._queues["poller:0"] = poller_q0
+        svc.poller_manager._queues["poller:1"] = poller_q1
+        svc.discovery_manager._queues["discovery:0"] = disc_q0
+
+        # rows: (device_id, poller_group, poll, discover)
+        rows = [
+            (1, 0, 1, 0),
+            (2, 0, 1, 1),  # poller locked, discovery unlocked
+            (3, 0, 1, 1),  # poller unlocked, discovery locked
+            (4, 1, 1, 0),
+        ]
+        svc.dispatch_immediate_devices(rows)
+
+        poller_q0.put_many.assert_called_once_with([1, 3])
+        poller_q1.put_many.assert_called_once_with([4])
+        disc_q0.put_many.assert_called_once_with([2])
+
+
 if __name__ == "__main__":
     unittest.main()
