@@ -679,5 +679,27 @@ class TestAtomicRedisLockAndQueueManagerBugs(unittest.TestCase):
             qm.QueueManager.queue_name("poller", True)
 
 
+class TestLazyQueueManagerDB(unittest.TestCase):
+    """Verify queue managers do not open eager/unused MySQL connections on init."""
+
+    def test_alert_has_no_db_and_timed_managers_connect_lazily(self):
+        cfg = _DummyQueueConfig(enabled=False)
+        lm = LibreNMS.ThreadingLock()
+
+        with mock.patch("LibreNMS.DB") as db_cls:
+            alert_mgr = LibreNMS.AlertQueueManager(cfg, lm)
+            self.assertFalse(hasattr(alert_mgr, "_db"))
+            db_cls.assert_not_called()
+
+        for manager_cls in (
+            LibreNMS.PingQueueManager,
+            LibreNMS.ServicesQueueManager,
+            LibreNMS.DiscoveryQueueManager,
+        ):
+            with mock.patch("LibreNMS.DB") as db_cls:
+                manager_cls(cfg, lm)
+                db_cls.assert_called_once_with(cfg, auto_connect=False)
+
+
 if __name__ == "__main__":
     unittest.main()
