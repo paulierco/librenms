@@ -586,6 +586,7 @@ class Service:
                     self.reap_flag = False
                     self.reap_psutil()
 
+                lease_checked_at = time.monotonic()
                 master_lock = self._acquire_master()
                 if master_lock:
                     if not self.is_master:
@@ -596,7 +597,12 @@ class Service:
                         self.start_dispatch_timers()
 
                     devices = self.fetch_immediate_device_list()
-                    self.dispatch_immediate_devices(devices)
+                    if not self.dispatch_immediate_devices(devices, lease_checked_at):
+                        logger.info(
+                            "%s is no longer the master dispatcher", self.config.name
+                        )
+                        self.stop_dispatch_timers()
+                        self.is_master = False  # no longer master
                 else:
                     if self.is_master:
                         logger.info(
@@ -618,11 +624,18 @@ class Service:
             "dispatch.master", self.config.unique_name, self.config.master_timeout, True
         )
 
+    def _renew_master(self):
+        return bool(
+            self._lm.renew_lock(
+                "dispatch.master", self.config.unique_name, self.config.master_timeout
+            )
+        )
+
     def _release_master(self):
         self._lm.unlock("dispatch.master", self.config.unique_name)
 
     def _confirm_master_lease(self, lease_checked_at):
-        """Re-confirm master ownership if half of master_timeout has elapsed.
+        """Re-confirm master ownership strictly via renew_lock if half of master_timeout elapsed.
 
         Returns (still_master, updated_lease_checked_at).
         """
@@ -632,15 +645,73 @@ class Service:
         )
         if now - lease_checked_at < (master_timeout / 2.0):
             return True, lease_checked_at
-        if self._acquire_master():
+        if self._renew_master():
             return True, now
         logger.warning(
             "Lost master dispatcher lock mid-dispatch; aborting remaining batches"
         )
         return False, now
 
-    def dispatch_immediate_devices(self, devices):
-        lease_checked_at = time.monotonic()
+    def _dispatch_batches(
+        self, manager, work_items, lease_checked_at, batch_size=250, track_poll=False
+    ):
+        """Dispatch (device_id, group) items in bounded chunks, validating mastership each chunk."""
+        if not work_items:
+            return True, lease_checked_at
+
+        multi_chunk = len(work_items) > batch_size
+        base_time = time.time() if multi_chunk else None
+        dispatched_ids = []
+
+        for i in range(0, len(work_items), batch_size):
+            still_master, lease_checked_at = self._confirm_master_lease(
+                lease_checked_at
+            )
+            if not still_master:
+                return False, lease_checked_at
+
+            chunk = work_items[i : i + batch_size]
+            unlocked_ids = set(manager.get_unlocked(d[0] for d in chunk))
+            by_group = {}
+            for device_id, group in chunk:
+                if device_id in unlocked_ids:
+                    by_group.setdefault(group, []).append(device_id)
+                    if track_poll:
+                        dispatched_ids.append(device_id)
+
+            for group, device_ids in by_group.items():
+                still_master, lease_checked_at = self._confirm_master_lease(
+                    lease_checked_at
+                )
+                if not still_master:
+                    return False, lease_checked_at
+                if multi_chunk:
+                    manager.post_work_batch(
+                        device_ids, group, base_time=base_time, start_offset=i
+                    )
+                else:
+                    manager.post_work_batch(device_ids, group)
+
+        if track_poll and self.config.debug and dispatched_ids:
+            cur_time = time.time()
+            threshold = self.config.poller.frequency - self.config.master_resolution
+            for device_id in dispatched_ids:
+                elapsed = cur_time - self.last_poll.get(device_id, cur_time)
+                self.last_poll[device_id] = cur_time
+                if elapsed > threshold:
+                    logger.debug(
+                        "Dispatching polling for device %s, time since last poll %.2fs",
+                        device_id,
+                        elapsed,
+                    )
+
+        return True, lease_checked_at
+
+    def dispatch_immediate_devices(
+        self, devices, lease_checked_at=None, batch_size=250
+    ):
+        if lease_checked_at is None:
+            lease_checked_at = time.monotonic()
         poll_devices = []
         discover_devices = []
         for device in devices:
@@ -651,61 +722,24 @@ class Service:
             if device[3]:  # discovery
                 discover_devices.append((device_id, group))
 
-        if poll_devices:
-            still_master, lease_checked_at = self._confirm_master_lease(
-                lease_checked_at
-            )
-            if not still_master:
-                return
-            unlocked_ids = set(
-                self.poller_manager.get_unlocked(d[0] for d in poll_devices)
-            )
-            by_group = {}
-            dispatched_ids = []
-            for device_id, group in poll_devices:
-                if device_id in unlocked_ids:
-                    by_group.setdefault(group, []).append(device_id)
-                    dispatched_ids.append(device_id)
-            for group, device_ids in by_group.items():
-                still_master, lease_checked_at = self._confirm_master_lease(
-                    lease_checked_at
-                )
-                if not still_master:
-                    return
-                self.poller_manager.post_work_batch(device_ids, group)
-            if self.config.debug and dispatched_ids:
-                cur_time = time.time()
-                threshold = self.config.poller.frequency - self.config.master_resolution
-                for device_id in dispatched_ids:
-                    elapsed = cur_time - self.last_poll.get(device_id, cur_time)
-                    self.last_poll[device_id] = cur_time
-                    if elapsed > threshold:
-                        logger.debug(
-                            "Dispatching polling for device %s, time since last poll %.2fs",
-                            device_id,
-                            elapsed,
-                        )
+        still_master, lease_checked_at = self._dispatch_batches(
+            self.poller_manager,
+            poll_devices,
+            lease_checked_at,
+            batch_size=batch_size,
+            track_poll=True,
+        )
+        if not still_master:
+            return False
 
-        if discover_devices:
-            still_master, lease_checked_at = self._confirm_master_lease(
-                lease_checked_at
-            )
-            if not still_master:
-                return
-            unlocked_ids = set(
-                self.discovery_manager.get_unlocked(d[0] for d in discover_devices)
-            )
-            by_group = {}
-            for device_id, group in discover_devices:
-                if device_id in unlocked_ids:
-                    by_group.setdefault(group, []).append(device_id)
-            for group, device_ids in by_group.items():
-                still_master, lease_checked_at = self._confirm_master_lease(
-                    lease_checked_at
-                )
-                if not still_master:
-                    return
-                self.discovery_manager.post_work_batch(device_ids, group)
+        still_master, _ = self._dispatch_batches(
+            self.discovery_manager,
+            discover_devices,
+            lease_checked_at,
+            batch_size=batch_size,
+            track_poll=False,
+        )
+        return still_master
 
     # ------------ Discovery ------------
     def dispatch_immediate_discovery(self, device_id, group):
@@ -1014,7 +1048,24 @@ class Service:
             )
 
             for worker_type, manager in self.queue_managers.items():
-                worker_seconds, devices = manager.performance.reset()
+                (
+                    worker_seconds,
+                    devices,
+                    outcomes,
+                    locked_skips,
+                ) = manager.performance.reset_with_outcomes()
+
+                if devices or locked_skips:
+                    logger.info(
+                        "%s stats: completed=%d worker_seconds=%d success=%d unreachable=%d failed=%d locked_skips=%d",
+                        worker_type,
+                        devices,
+                        worker_seconds,
+                        outcomes.get("success", 0),
+                        outcomes.get("unreachable", 0),
+                        outcomes.get("failed", 0),
+                        locked_skips,
+                    )
 
                 # Record the queue state
                 self._db.query(

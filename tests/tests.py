@@ -813,7 +813,7 @@ class TestBatchedMasterDispatch(unittest.TestCase):
             (3, 0, 1, 1),  # poller unlocked, discovery locked
             (4, 1, 1, 0),
         ]
-        svc.dispatch_immediate_devices(rows)
+        self.assertTrue(svc.dispatch_immediate_devices(rows))
 
         poller_q0.put_many.assert_called_once_with([1, 3])
         poller_q1.put_many.assert_called_once_with([4])
@@ -843,7 +843,7 @@ class TestBatchedMasterDispatch(unittest.TestCase):
         svc.config = _DummyQueueConfig(enabled=False)
         svc.config.master_timeout = 10
         svc.last_poll = {}
-        svc._acquire_master = mock.MagicMock(return_value=False)
+        svc._renew_master = mock.MagicMock(return_value=False)
 
         lm = LibreNMS.ThreadingLock()
         svc.poller_manager = LibreNMS.PollerQueueManager(svc.config, lm)
@@ -858,11 +858,79 @@ class TestBatchedMasterDispatch(unittest.TestCase):
         # Simulate elapsed monotonic time > master_timeout / 2 before group 1 batch
         clock = iter([100.0, 100.1, 100.2, 106.0])
         with mock.patch("LibreNMS.service.time.monotonic", side_effect=clock):
-            svc.dispatch_immediate_devices([(1, 0, 1, 0), (2, 1, 1, 0)])
+            still_master = svc.dispatch_immediate_devices([(1, 0, 1, 0), (2, 1, 1, 0)])
 
+        self.assertFalse(still_master)
         poller_q0.put_many.assert_called_once_with([1])
         poller_q1.put_many.assert_not_called()
-        svc._acquire_master.assert_called_once()
+        svc._renew_master.assert_called_once()
+
+    def test_master_dispatch_aborts_before_first_batch_after_slow_db_query(self):
+        svc = LibreNMS.Service.__new__(LibreNMS.Service)
+        svc.config = _DummyQueueConfig(enabled=False)
+        svc.config.master_timeout = 10
+        svc.last_poll = {}
+        svc._renew_master = mock.MagicMock(return_value=False)
+
+        lm = LibreNMS.ThreadingLock()
+        svc.poller_manager = LibreNMS.PollerQueueManager(svc.config, lm)
+        with mock.patch("LibreNMS.DB"):
+            svc.discovery_manager = LibreNMS.DiscoveryQueueManager(svc.config, lm)
+
+        poller_q0 = mock.MagicMock()
+        svc.poller_manager._queues["poller:0"] = poller_q0
+
+        # Lease acquired at t=100.0; DB query finished at t=112.0 (> master_timeout/2)
+        with mock.patch("LibreNMS.service.time.monotonic", return_value=112.0):
+            still_master = svc.dispatch_immediate_devices(
+                [(1, 0, 1, 0)], lease_checked_at=100.0
+            )
+
+        self.assertFalse(still_master)
+        poller_q0.put_many.assert_not_called()
+        svc._renew_master.assert_called_once()
+
+    def test_master_dispatch_checks_lease_between_single_group_chunks_and_orders(self):
+        svc = LibreNMS.Service.__new__(LibreNMS.Service)
+        svc.config = _DummyQueueConfig(enabled=False)
+        svc.config.master_timeout = 10
+        svc.last_poll = {}
+        svc._renew_master = mock.MagicMock(return_value=False)
+
+        lm = LibreNMS.ThreadingLock()
+        svc.poller_manager = LibreNMS.PollerQueueManager(svc.config, lm)
+        with mock.patch("LibreNMS.DB"):
+            svc.discovery_manager = LibreNMS.DiscoveryQueueManager(svc.config, lm)
+
+        rq = LibreNMS.RedisUniqueQueue.__new__(LibreNMS.RedisUniqueQueue)
+        rq.key = "librenms.queue:poller:0"
+        rq._redis = mock.MagicMock()
+        svc.poller_manager._queues["poller:0"] = rq
+
+        rows = [(i, 0, 1, 0) for i in range(1, 5)]
+        # batch_size=2 -> 2 chunks in group 0; lose mastership before chunk 2
+        clock = iter([100.1, 100.2, 106.0])
+        with mock.patch("LibreNMS.service.time.monotonic", side_effect=clock):
+            still_master = svc.dispatch_immediate_devices(
+                rows, lease_checked_at=100.0, batch_size=2
+            )
+
+        self.assertFalse(still_master)
+        self.assertEqual(1, rq._redis.zadd.call_count)
+        self.assertEqual({1, 2}, set(rq._redis.zadd.call_args_list[0].args[1].keys()))
+
+        # When mastership holds across both chunks, scores remain strictly monotonic
+        rq._redis.zadd.reset_mock()
+        with mock.patch("LibreNMS.service.time.monotonic", return_value=100.1):
+            still_master = svc.dispatch_immediate_devices(
+                rows, lease_checked_at=100.0, batch_size=2
+            )
+
+        self.assertTrue(still_master)
+        self.assertEqual(2, rq._redis.zadd.call_count)
+        b0 = rq._redis.zadd.call_args_list[0].args[1]
+        b1 = rq._redis.zadd.call_args_list[1].args[1]
+        self.assertLess(max(b0.values()), min(b1.values()))
 
 
 class TestRedisAclRetryLockAndWorkResult(unittest.TestCase):
@@ -928,7 +996,9 @@ class TestRedisAclRetryLockAndWorkResult(unittest.TestCase):
         ):
             mgr._service_worker(0)
 
-        recorded = mgr.performance.outcomes()
+        _runtime, devices, recorded, skipped = mgr.performance.reset_with_outcomes()
+        self.assertEqual(3, devices)
+        self.assertEqual(1, skipped)
         self.assertEqual(
             {
                 WorkResult.SUCCESS.value: 1,
@@ -937,8 +1007,6 @@ class TestRedisAclRetryLockAndWorkResult(unittest.TestCase):
             },
             recorded,
         )
-        _runtime, devices = mgr.performance.reset()
-        self.assertEqual(3, devices)
         self.assertEqual({}, mgr.performance.outcomes())
 
     def test_sentinel_scheme_controls_sentinel_kwargs_ssl(self):
@@ -970,6 +1038,37 @@ class TestRedisAclRetryLockAndWorkResult(unittest.TestCase):
             self.assertTrue(rl_cls.call_args.kwargs["ssl"])
             self.assertNotIn("ssl", rl_cls.call_args.kwargs["sentinel_kwargs"])
 
+    def test_log_performance_stats_emits_structured_outcomes_summary(self):
+        import LibreNMS.service as svc_mod
+
+        svc = LibreNMS.Service.__new__(LibreNMS.Service)
+        svc.config = _DummyQueueConfig(enabled=False)
+        svc.config.node_id = "node-1"
+        svc.config.name = "poller-1"
+        svc.is_master = False
+        svc._poller_details_time = 9999999999.0
+        svc._db = mock.MagicMock()
+
+        lm = LibreNMS.ThreadingLock()
+        poller_mgr = LibreNMS.PollerQueueManager(svc.config, lm)
+        poller_mgr._queues["poller:0"] = mock.MagicMock()
+        poller_mgr._queues["poller:0"].qsize.return_value = 0
+        poller_mgr.performance.add(5.0, outcome="success")
+        poller_mgr.performance.add(2.0, outcome="unreachable")
+        poller_mgr.performance.add(1.0, outcome="failed")
+        poller_mgr.performance.add_skip()
+        svc.queue_managers = {"poller": poller_mgr}
+
+        with mock.patch.object(svc_mod.logger, "info") as info_mock:
+            svc.log_performance_stats()
+
+        summary_calls = [
+            c.args for c in info_mock.call_args_list if "stats: completed=" in c.args[0]
+        ]
+        self.assertEqual(1, len(summary_calls))
+        # args: (fmt, worker_type, devices, worker_seconds, success, unreachable, failed, locked_skips)
+        self.assertEqual(("poller", 3, 8, 1, 1, 1, 1), summary_calls[0][1:])
+
 
 class TestLockRenewal(unittest.TestCase):
     """Verify strict atomic renew_lock() and bounded single-thread LockRenewer."""
@@ -995,7 +1094,9 @@ class TestLockRenewal(unittest.TestCase):
         rl._redis = mock.MagicMock()
 
         rl._redis.eval.return_value = 1
-        self.assertTrue(rl.renew_lock("poller.device.5", "owner-a", 300))
+        res = rl.renew_lock("poller.device.5", "owner-a", 300)
+        self.assertIs(res, LibreNMS.RenewalResult.RENEWED)
+        self.assertTrue(res)
         rl._redis.eval.assert_called_with(
             LibreNMS._REDIS_LOCK_RENEW_SCRIPT,
             1,
@@ -1005,16 +1106,23 @@ class TestLockRenewal(unittest.TestCase):
         )
 
         rl._redis.eval.return_value = 0
-        self.assertFalse(rl.renew_lock("poller.device.5", "owner-a", 300))
+        res = rl.renew_lock("poller.device.5", "owner-a", 300)
+        self.assertIs(res, LibreNMS.RenewalResult.OWNERSHIP_LOST)
+        self.assertFalse(res)
 
         rl._redis.eval.side_effect = redis_mod.exceptions.ConnectionError("down")
-        self.assertFalse(rl.renew_lock("poller.device.5", "owner-a", 300))
+        res = rl.renew_lock("poller.device.5", "owner-a", 300)
+        self.assertIs(res, LibreNMS.RenewalResult.ERROR)
+        self.assertFalse(res)
 
     def test_lock_renewer_from_config_parsing(self):
         from LibreNMS.queuemanager import LockRenewer
 
         lm = LibreNMS.ThreadingLock()
         for raw, expected in [
+            (None, True),
+            ("", True),
+            ("   ", True),
             (True, True),
             (False, False),
             ("1", True),
@@ -1023,12 +1131,49 @@ class TestLockRenewal(unittest.TestCase):
             ("on", True),
             ("0", False),
             ("false", False),
-            ("", False),
+            ("no", False),
+            ("off", False),
         ]:
             cfg = _DummyQueueConfig(enabled=False)
             cfg.poller_renew_locks = raw
             renewer = LockRenewer.from_config(cfg, lm)
             self.assertEqual(expected, renewer.enabled)
+
+        for bad in ("maybe", "tru", 123):
+            cfg = _DummyQueueConfig(enabled=False)
+            cfg.poller_renew_locks = bad
+            with self.assertRaises(ValueError):
+                LockRenewer.from_config(cfg, lm)
+
+    def test_lock_renewer_retries_after_transient_redis_error(self):
+        from LibreNMS.queuemanager import LockRenewer
+
+        results = iter(
+            [
+                LibreNMS.RenewalResult.ERROR,
+                LibreNMS.RenewalResult.RENEWED,
+                LibreNMS.RenewalResult.RENEWED,
+            ]
+        )
+        attempts = []
+
+        class _FlakyRedisLock(LibreNMS.ThreadingLock):
+            def renew_lock(self, name, owner, expiration):
+                res = next(results, LibreNMS.RenewalResult.RENEWED)
+                attempts.append(res)
+                return res
+
+        renewer = LockRenewer(_FlakyRedisLock(), enabled=True, type_desc="poller")
+        renewer._RESOLUTION = 0.05
+        renewer.start()
+        self.addCleanup(renewer.stop)
+
+        with renewer.keep("poller.device.flaky", "owner-1", 0.15, max_duration=5.0):
+            sleep(0.30)
+
+        self.assertGreaterEqual(len(attempts), 2)
+        self.assertIs(attempts[0], LibreNMS.RenewalResult.ERROR)
+        self.assertIs(attempts[1], LibreNMS.RenewalResult.RENEWED)
 
     def test_lock_renewer_extends_active_lock_and_stops_before_down_retry(self):
         from LibreNMS.queuemanager import LockRenewer

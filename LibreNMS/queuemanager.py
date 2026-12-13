@@ -196,11 +196,12 @@ class MemoryPressureGate:
 
 
 class _LeaseEntry:
-    __slots__ = ("owner", "ttl", "next_due", "deadline", "active", "lock")
+    __slots__ = ("owner", "ttl", "started_at", "next_due", "deadline", "active", "lock")
 
-    def __init__(self, owner, ttl, next_due, deadline):
+    def __init__(self, owner, ttl, started_at, next_due, deadline):
         self.owner = owner
         self.ttl = ttl
+        self.started_at = started_at
         self.next_due = next_due
         self.deadline = deadline
         self.active = True
@@ -213,13 +214,14 @@ class LockRenewer:
 
     Uses strict ownership-checked renewal (renew_lock) so expired/deleted locks
     are never resurrected, per-entry locking so slow Redis I/O never stalls
-    other workers, and a bounded maximum duration so wedged processes cannot
-    hold locks indefinitely.
+    other workers, retry on transient backend errors, and a bounded maximum
+    duration so wedged processes cannot hold locks indefinitely.
     """
 
     _TICK_DIVISOR = 3
     _RESOLUTION = 1.0
     _MIN_MAX_DURATION = 900.0
+    _ERROR_RETRY_MAX = 10.0
 
     def __init__(self, lock_manager, enabled=True, type_desc="poller"):
         self._lm = lock_manager
@@ -234,14 +236,23 @@ class LockRenewer:
     def from_config(cls, config, lock_manager, type_desc="poller"):
         """Build a renewer from a ServiceConfig-like object.
 
-        Enabled by default unless poller_renew_locks is explicitly falsey.
+        Enabled by default when unset/None/empty; raises ValueError on invalid
+        boolean strings so configuration typos do not silently disable renewal.
         """
         raw = getattr(config, "poller_renew_locks", True)
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            return cls(lock_manager, True, type_desc)
+        if isinstance(raw, bool):
+            return cls(lock_manager, raw, type_desc)
         if isinstance(raw, str):
-            enabled = raw.strip().lower() in ("1", "true", "yes", "on")
-        else:
-            enabled = bool(raw)
-        return cls(lock_manager, enabled, type_desc)
+            norm = raw.strip().lower()
+            if norm in ("1", "true", "yes", "on"):
+                return cls(lock_manager, True, type_desc)
+            if norm in ("0", "false", "no", "off"):
+                return cls(lock_manager, False, type_desc)
+        raise ValueError(
+            "DISPATCHER_RENEW_LOCKS must be a boolean value (1/0/true/false/yes/no/on/off)"
+        )
 
     @property
     def enabled(self):
@@ -284,7 +295,7 @@ class LockRenewer:
             if max_duration is not None
             else max(float(ttl) * 3.0, self._MIN_MAX_DURATION)
         )
-        entry = _LeaseEntry(owner, ttl, now + interval, now + cap)
+        entry = _LeaseEntry(owner, ttl, now, now + interval, now + cap)
         with self._mutex:
             self._held[lock_name] = entry
         try:
@@ -315,24 +326,33 @@ class LockRenewer:
                 if now >= entry.deadline:
                     entry.active = False
                     logger.warning(
-                        "Lock %s for %s reached max renewal duration; stopping renewal",
+                        "Lock %s for %s reached max renewal duration after %.0fs; stopping renewal",
+                        lock_name,
+                        entry.owner,
+                        now - entry.started_at,
+                    )
+                    continue
+                interval = max(float(entry.ttl) / self._TICK_DIVISOR, self._RESOLUTION)
+                retry_delay = min(
+                    max(float(entry.ttl) / 6.0, self._RESOLUTION),
+                    self._ERROR_RETRY_MAX,
+                )
+                try:
+                    result = self._lm.renew_lock(lock_name, entry.owner, entry.ttl)
+                except Exception:
+                    logger.exception("Lock renewal error for %s", lock_name)
+                    entry.next_due = time.monotonic() + retry_delay
+                    continue
+
+                if result is LibreNMS.RenewalResult.ERROR:
+                    logger.warning(
+                        "Temporary error renewing lock %s for %s; will retry",
                         lock_name,
                         entry.owner,
                     )
-                    continue
-                try:
-                    renewed = self._lm.renew_lock(lock_name, entry.owner, entry.ttl)
-                except Exception:
-                    logger.exception("Lock renewal error for %s", lock_name)
-                    entry.next_due = time.monotonic() + max(
-                        float(entry.ttl) / self._TICK_DIVISOR, self._RESOLUTION
-                    )
-                    continue
-
-                if renewed:
-                    entry.next_due = time.monotonic() + max(
-                        float(entry.ttl) / self._TICK_DIVISOR, self._RESOLUTION
-                    )
+                    entry.next_due = time.monotonic() + retry_delay
+                elif result:
+                    entry.next_due = time.monotonic() + interval
                 else:
                     entry.active = False
                     logger.warning(
@@ -431,7 +451,9 @@ class QueueManager:
                             else device_id
                         )
                         result = self.do_work(device_id, queue_id)
-                        if result is not False and result is not WorkResult.LOCKED:
+                        if result is False or result is WorkResult.LOCKED:
+                            self.performance.add_skip()
+                        else:
                             runtime = t.delta()
                             logger.info(
                                 "Completed %s run for %s in %.2fs",
@@ -471,18 +493,23 @@ class QueueManager:
                 queue.qsize(),
             )
 
-    def post_work_batch(self, payloads, queue_id):
+    def post_work_batch(self, payloads, queue_id, base_time=None, start_offset=0):
         """
         Post multiple work items to the queue group in batches.
         :param payloads: iterable of payloads to deliver to workers
         :param queue_id: which queue to post to, 0 is the default
+        :param base_time: optional shared base timestamp across multi-chunk callers
+        :param start_offset: optional global offset index for monotonic scoring
         """
         payloads = list(payloads)
         if not payloads:
             return
         queue = self.get_queue(queue_id)
         if hasattr(queue, "put_many"):
-            queue.put_many(payloads)
+            if base_time is not None:
+                queue.put_many(payloads, base_time=base_time, start_offset=start_offset)
+            else:
+                queue.put_many(payloads)
         else:
             for payload in payloads:
                 queue.put(payload)

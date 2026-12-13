@@ -9,6 +9,7 @@ import tempfile
 import threading
 import timeit
 from collections import deque
+from enum import Enum
 from logging.handlers import RotatingFileHandler
 from queue import Queue
 from time import time
@@ -455,6 +456,22 @@ class RecurringTimer:
         self._event.set()
 
 
+class RenewalResult(Enum):
+    """Three-state outcome for Lock.renew_lock().
+
+    Evaluates truthy only for RENEWED so callers treating renew_lock() as a
+    boolean remain backwards-compatible while LockRenewer can distinguish
+    transient backend errors (retryable) from genuine ownership loss (stop).
+    """
+
+    RENEWED = "renewed"
+    OWNERSHIP_LOST = "ownership_lost"
+    ERROR = "error"
+
+    def __bool__(self):
+        return self is RenewalResult.RENEWED
+
+
 class Lock:
     """Base lock class this is not thread safe"""
 
@@ -500,8 +517,8 @@ class Lock:
         lock = self._locks.get(name)
         if lock and lock[0] == owner and lock[1] > time():
             self._locks[name] = (owner, expiration + time())
-            return True
-        return False
+            return RenewalResult.RENEWED
+        return RenewalResult.OWNERSHIP_LOST
 
     def check_lock(self, name):
         lock = self._locks.get(name, None)
@@ -727,11 +744,11 @@ class RedisLock(Lock):
                 expiration = 1
 
             key = self.__key(name)
-            return bool(
-                self._redis.eval(
-                    _REDIS_LOCK_RENEW_SCRIPT, 1, key, owner, int(expiration)
-                )
-            )
+            if self._redis.eval(
+                _REDIS_LOCK_RENEW_SCRIPT, 1, key, owner, int(expiration)
+            ):
+                return RenewalResult.RENEWED
+            return RenewalResult.OWNERSHIP_LOST
         except (
             redis.exceptions.ResponseError,
             redis.exceptions.TimeoutError,
@@ -744,7 +761,7 @@ class RedisLock(Lock):
                 expiration,
                 repr(e),
             )
-        return False
+        return RenewalResult.ERROR
 
     def check_lock(self, name):
         import redis  # pylint: disable=import-error
@@ -884,20 +901,21 @@ class RedisUniqueQueue(object):
                 repr(e),
             )
 
-    def put_many(self, items, batch_size=250):
+    def put_many(self, items, batch_size=250, base_time=None, start_offset=0):
         import redis  # pylint: disable=import-error
 
         items = list(items)
         if not items:
             return
 
-        base_time = time()
+        if base_time is None:
+            base_time = time()
         for i in range(0, len(items), batch_size):
             chunk = items[i : i + batch_size]
             # Preserve global input priority order across all chunks under BZPOPMIN
             mapping = {}
             for offset, item in enumerate(chunk):
-                mapping.setdefault(item, base_time + (i + offset) * 1e-6)
+                mapping.setdefault(item, base_time + (start_offset + i + offset) * 1e-6)
             try:
                 self._redis.zadd(self.key, mapping, nx=True)
             except (
@@ -963,7 +981,7 @@ class UniqueQueue(Queue):
         self.setqueue.remove(item)
         return item
 
-    def put_many(self, items):
+    def put_many(self, items, **_kwargs):
         for item in items:
             self.put(item)
 
@@ -977,6 +995,7 @@ class PerformanceCounter(object):
     def __init__(self):
         self._count = 0
         self._jobs = 0
+        self._skipped = 0
         self._outcomes = {}
         self._lock = threading.Lock()
 
@@ -992,6 +1011,11 @@ class PerformanceCounter(object):
             if outcome is not None:
                 self._outcomes[outcome] = self._outcomes.get(outcome, 0) + 1
 
+    def add_skip(self):
+        """Record a dequeued job that was skipped because its lock was already held."""
+        with self._lock:
+            self._skipped += 1
+
     def outcomes(self):
         """Return a snapshot of per-outcome job counts since the last reset."""
         with self._lock:
@@ -1006,20 +1030,28 @@ class PerformanceCounter(object):
         with self._lock:
             return (self._count if precise else int(self._count)), self._jobs
 
+    def reset_with_outcomes(self, precise=False):
+        """Atomically snapshot and zero runtime, job count, outcomes, and locked skips."""
+        with self._lock:
+            c = self._count
+            j = self._jobs
+            outcomes = dict(self._outcomes)
+            skipped = self._skipped
+            self._count = 0
+            self._jobs = 0
+            self._skipped = 0
+            self._outcomes.clear()
+
+            return (c if precise else int(c)), j, outcomes, skipped
+
     def reset(self, precise=False):
         """
         Return the current counter value and then zero it.
         :param precise: Whether floating point precision is desired
         :return: ((INT or FLOAT), INT)
         """
-        with self._lock:
-            c = self._count
-            j = self._jobs
-            self._count = 0
-            self._jobs = 0
-            self._outcomes.clear()
-
-            return (c if precise else int(c)), j
+        c, j, _, _ = self.reset_with_outcomes(precise=precise)
+        return c, j
 
 
 class TimeitContext(object):
