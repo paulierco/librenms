@@ -597,21 +597,14 @@ class Service:
                         self.start_dispatch_timers()
 
                     devices = self.fetch_immediate_device_list()
-                    if not self.dispatch_immediate_devices(devices, lease_checked_at):
-                        logger.info(
-                            "%s is no longer the master dispatcher", self.config.name
-                        )
-                        self.stop_dispatch_timers()
-                        self.is_master = False  # no longer master
-                else:
                     if self.is_master:
-                        logger.info(
-                            "{} is no longer the master dispatcher".format(
-                                self.config.name
-                            )
+                        still_master = self.dispatch_immediate_devices(
+                            devices, lease_checked_at
                         )
-                        self.stop_dispatch_timers()
-                        self.is_master = False  # no longer master
+                        if not still_master:
+                            self._demote_master()
+                else:
+                    self._demote_master()
                 sleep(self.config.master_resolution)
         except KeyboardInterrupt:
             pass
@@ -633,6 +626,12 @@ class Service:
 
     def _release_master(self):
         self._lm.unlock("dispatch.master", self.config.unique_name)
+
+    def _demote_master(self):
+        if self.is_master:
+            logger.info("%s is no longer the master dispatcher", self.config.name)
+            self.stop_dispatch_timers()
+            self.is_master = False  # no longer master
 
     def _confirm_master_lease(self, lease_checked_at):
         """Re-confirm master ownership strictly via renew_lock if half of master_timeout elapsed.
@@ -801,6 +800,7 @@ class Service:
                         self.db_failures
                     )
                 )
+                self._demote_master()
                 self._release_master()
                 sleep(
                     self.config.master_resolution

@@ -196,12 +196,22 @@ class MemoryPressureGate:
 
 
 class _LeaseEntry:
-    __slots__ = ("owner", "ttl", "started_at", "next_due", "deadline", "active", "lock")
+    __slots__ = (
+        "owner",
+        "ttl",
+        "started_at",
+        "expires_at",
+        "next_due",
+        "deadline",
+        "active",
+        "lock",
+    )
 
     def __init__(self, owner, ttl, started_at, next_due, deadline):
         self.owner = owner
         self.ttl = ttl
         self.started_at = started_at
+        self.expires_at = started_at + float(ttl)
         self.next_due = next_due
         self.deadline = deadline
         self.active = True
@@ -309,6 +319,12 @@ class LockRenewer:
                 if self._held.get(lock_name) is entry:
                     del self._held[lock_name]
 
+    def _retry_due(self, entry, now, base_retry_delay):
+        remaining = entry.expires_at - now
+        if remaining <= self._RESOLUTION:
+            return now + self._RESOLUTION
+        return now + min(base_retry_delay, max(self._RESOLUTION, remaining / 2.0))
+
     def _renew_once(self):
         now = time.monotonic()
         with self._mutex:
@@ -322,14 +338,14 @@ class LockRenewer:
             with entry.lock:
                 if not entry.active:
                     continue
-                now = time.monotonic()
-                if now >= entry.deadline:
+                attempt_started = time.monotonic()
+                if attempt_started >= entry.deadline:
                     entry.active = False
                     logger.warning(
                         "Lock %s for %s reached max renewal duration after %.0fs; stopping renewal",
                         lock_name,
                         entry.owner,
-                        now - entry.started_at,
+                        attempt_started - entry.started_at,
                     )
                     continue
                 interval = max(float(entry.ttl) / self._TICK_DIVISOR, self._RESOLUTION)
@@ -340,19 +356,33 @@ class LockRenewer:
                 try:
                     result = self._lm.renew_lock(lock_name, entry.owner, entry.ttl)
                 except Exception:
+                    after = time.monotonic()
                     logger.exception("Lock renewal error for %s", lock_name)
-                    entry.next_due = time.monotonic() + retry_delay
+                    entry.next_due = self._retry_due(entry, after, retry_delay)
                     continue
 
+                after = time.monotonic()
                 if result is LibreNMS.RenewalResult.ERROR:
-                    logger.warning(
-                        "Temporary error renewing lock %s for %s; will retry",
-                        lock_name,
-                        entry.owner,
-                    )
-                    entry.next_due = time.monotonic() + retry_delay
+                    if after >= entry.expires_at:
+                        logger.warning(
+                            "Temporary error renewing lock %s for %s past local expiry; ownership uncertain, will retry",
+                            lock_name,
+                            entry.owner,
+                        )
+                    else:
+                        logger.warning(
+                            "Temporary error renewing lock %s for %s; will retry",
+                            lock_name,
+                            entry.owner,
+                        )
+                    entry.next_due = self._retry_due(entry, after, retry_delay)
                 elif result:
-                    entry.next_due = time.monotonic() + interval
+                    entry.expires_at = attempt_started + float(entry.ttl)
+                    remaining = entry.expires_at - after
+                    next_interval = min(
+                        interval, max(self._RESOLUTION, remaining / 2.0)
+                    )
+                    entry.next_due = after + next_interval
                 else:
                     entry.active = False
                     logger.warning(
@@ -433,50 +463,59 @@ class QueueManager:
             try:
                 # cannot break blocking request with redis-py, so timeout :(
                 device_id = self.get_queue(queue_id).get(True, 10)
-
-                if (
-                    device_id is not None
-                ):  # None returned by redis after timeout when empty
-                    logger.debug(
-                        "Worker %s (%s) got work %s ",
-                        threading.current_thread().name,
-                        queue_id,
-                        device_id,
-                    )
-                    with LibreNMS.TimeitContext.start() as t:
-                        logger.debug("Queues: {}".format(self._queues))
-                        target_desc = (
-                            "{} ({})".format(device_id if device_id else "", queue_id)
-                            if queue_id
-                            else device_id
-                        )
-                        result = self.do_work(device_id, queue_id)
-                        if result is False or result is WorkResult.LOCKED:
-                            self.performance.add_skip()
-                        else:
-                            runtime = t.delta()
-                            logger.info(
-                                "Completed %s run for %s in %.2fs",
-                                self.type,
-                                target_desc,
-                                runtime,
-                            )
-                            outcome = (
-                                result.value
-                                if isinstance(result, WorkResult)
-                                else WorkResult.SUCCESS.value
-                            )
-                            self.performance.add(runtime, outcome=outcome)
             except Empty:
-                pass  # ignore empty queue exception from subprocess.Queue
-            except CalledProcessError as e:
-                logger.error(
-                    "{} poller script error! {} returned {}: {}".format(
-                        self.type.title(), e.cmd, e.returncode, e.output
-                    )
-                )
+                continue  # ignore empty queue exception from subprocess.Queue
             except Exception as e:
                 logger.exception("%s poller exception! %s", self.type.title(), e)
+                continue
+
+            if device_id is None:  # None returned by redis after timeout when empty
+                continue
+
+            logger.debug(
+                "Worker %s (%s) got work %s ",
+                threading.current_thread().name,
+                queue_id,
+                device_id,
+            )
+            with LibreNMS.TimeitContext.start() as t:
+                logger.debug("Queues: {}".format(self._queues))
+                target_desc = (
+                    "{} ({})".format(device_id if device_id else "", queue_id)
+                    if queue_id
+                    else device_id
+                )
+                try:
+                    result = self.do_work(device_id, queue_id)
+                except CalledProcessError as e:
+                    self.performance.add(t.delta(), outcome=WorkResult.FAILED.value)
+                    logger.error(
+                        "{} poller script error! {} returned {}: {}".format(
+                            self.type.title(), e.cmd, e.returncode, e.output
+                        )
+                    )
+                    continue
+                except Exception as e:
+                    self.performance.add(t.delta(), outcome=WorkResult.FAILED.value)
+                    logger.exception("%s poller exception! %s", self.type.title(), e)
+                    continue
+
+                if result is False or result is WorkResult.LOCKED:
+                    self.performance.add_skip()
+                else:
+                    runtime = t.delta()
+                    logger.info(
+                        "Completed %s run for %s in %.2fs",
+                        self.type,
+                        target_desc,
+                        runtime,
+                    )
+                    outcome = (
+                        result.value
+                        if isinstance(result, WorkResult)
+                        else WorkResult.SUCCESS.value
+                    )
+                    self.performance.add(runtime, outcome=outcome)
 
     def post_work(self, payload, queue_id):
         """
@@ -925,9 +964,7 @@ class ServicesQueueManager(TimedQueueManager):
                         device_id,
                         self.config.down_retry,
                     )
-                    if self.lock(
-                        device_id, allow_relock=True, timeout=self.config.down_retry
-                    ):
+                    if self.renew_lock(device_id, timeout=self.config.down_retry):
                         keep_lock = True
                     else:
                         logger.warning(
@@ -1042,10 +1079,8 @@ class PollerQueueManager(QueueManager):
                         device_id,
                         self.config.down_retry,
                     )
-                    # re-lock to set retry timer
-                    if self.lock(
-                        device_id, allow_relock=True, timeout=self.config.down_retry
-                    ):
+                    # strictly update owned lock to set retry timer
+                    if self.renew_lock(device_id, timeout=self.config.down_retry):
                         keep_lock = True
                     else:
                         logger.warning(
@@ -1124,9 +1159,7 @@ class DiscoveryQueueManager(TimedQueueManager):
                         device_id,
                         self.config.down_retry,
                     )
-                    if self.lock(
-                        device_id, allow_relock=True, timeout=self.config.down_retry
-                    ):
+                    if self.renew_lock(device_id, timeout=self.config.down_retry):
                         keep_lock = True
                     else:
                         logger.warning(
