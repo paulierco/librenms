@@ -19,7 +19,6 @@ use LibreNMS\Enum\SecretType;
 use LibreNMS\Polling\Method\Config\SnmpConfig;
 use LibreNMS\Polling\Method\Methods\SnmpPollingMethod;
 use LibreNMS\Polling\Secrets\Data\SnmpCommunitySecretData;
-use LibreNMS\Polling\Secrets\Data\SnmpV3SecretData;
 use LibreNMS\Polling\SnmpAdaptiveProfile;
 use LibreNMS\Polling\SnmpAdaptiveProfiler;
 use LibreNMS\Tests\TestCase;
@@ -330,8 +329,6 @@ final class SnmpAdaptiveProfilerTest extends TestCase
         $overrides = $this->profiler->configOverrides($device, ['version' => 'v1'], $method->defaults($device), $method->version($v3Method));
         $this->assertSame(50, $overrides['max_repeaters']);
 
-        // Also ensure SnmpV3SecretData is imported cleanly for static analysis
-        $this->assertInstanceOf(SnmpV3SecretData::class, new SnmpV3SecretData);
     }
 
     private function makeDevice(int $id): Device
