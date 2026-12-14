@@ -2297,6 +2297,40 @@ return [
             ],
         ],
         'snmp' => [
+            'adaptive' => [
+                'enable' => [
+                    'description' => 'Enable adaptive SNMP profiling',
+                    'help' => 'Automatically tune per-device GETBULK max-repeaters and SNMP timeout based on observed RTT and walk timeouts. Explicit per-device overrides are always respected.',
+                ],
+                'storage' => [
+                    'description' => 'Adaptive SNMP profile storage',
+                    'help' => 'Store per-device profiles in Laravel Cache (recommended with Redis, zero DB writes) or in devices_attribs.',
+                ],
+                'initial_max_repeaters' => [
+                    'description' => 'Initial max-repeaters',
+                    'help' => 'Starting GETBULK max-repeaters for unprofiled devices (automatically halved on walk timeout or tooBig).',
+                ],
+                'min_max_repeaters' => [
+                    'description' => 'Minimum max-repeaters',
+                    'help' => 'Lower bound when auto-halving max-repeaters after timeouts or tooBig errors.',
+                ],
+                'max_max_repeaters' => [
+                    'description' => 'Maximum max-repeaters',
+                    'help' => 'Upper bound when ramping max-repeaters back up after consecutive clean poll cycles.',
+                ],
+                'min_timeout_ms' => [
+                    'description' => 'Minimum dynamic timeout',
+                    'help' => 'Floor for adaptive SNMP timeout in milliseconds (default: 1000 ms).',
+                ],
+                'max_timeout_ms' => [
+                    'description' => 'Maximum dynamic timeout',
+                    'help' => 'Ceiling for adaptive SNMP timeout in milliseconds (default: 5000 ms).',
+                ],
+                'rtt_multiplier' => [
+                    'description' => 'RTT timeout multiplier',
+                    'help' => 'Dynamic SNMP timeout is computed as max(min_timeout_ms, rtt_multiplier * avg_rtt_ms), clamped to max_timeout_ms.',
+                ],
+            ],
             'backend' => [
                 'description' => 'SNMP polling backend',
                 'help' => 'Net-Snmp runs external snmp* commands.  Php-Snmp uses the php-snmp module starting from php 8.6 for improved performance.',

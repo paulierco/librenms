@@ -1,0 +1,388 @@
+<?php
+
+declare(strict_types=1);
+
+namespace LibreNMS\Polling;
+
+use App\Events\SnmpQueryExecuted;
+use App\Facades\LibrenmsConfig;
+use App\Models\Device;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Log;
+
+/**
+ * Tracks per-device SNMP RTT and bulk-walk health to dynamically tune `max_repeaters`
+ * and `timeout` without overriding explicit per-device settings.
+ */
+class SnmpAdaptiveProfiler
+{
+    public const string ATTRIB_KEY = 'snmp_adaptive_profile';
+    private const string CACHE_PREFIX = 'snmp:adaptive:device:';
+    private const int CACHE_TTL_SECONDS = 604800; // 7 days
+    private const float EWMA_ALPHA = 0.25;
+    private const int RAMP_UP_CLEAN_CYCLES = 5;
+    private const int RAMP_UP_STEP = 5;
+    private const float RAMP_UP_MAX_RTT_MS = 250.0;
+
+    /** @var array<int, SnmpAdaptiveProfile> */
+    private array $activeProfiles = [];
+
+    /** @var array<int, SnmpAdaptiveProfile|null> */
+    private array $persistedBaseline = [];
+
+    /**
+     * Per-poll-cycle accumulator keyed by device_id.
+     *
+     * @var array<int, array{rtt_ms: float[], saw_success: bool, saw_walk_success: bool, walk_timeouts: int, too_big: int, backed_off_mid_poll: bool}>
+     */
+    private array $cycleStats = [];
+
+    public static function isEnabled(): bool
+    {
+        return (bool) LibrenmsConfig::get('snmp.adaptive.enable', false);
+    }
+
+    /**
+     * Return adaptive `max_repeaters` and `timeout` overrides for `SnmpPollingMethod::config()`.
+     * Explicit per-device settings always take precedence and are never overwritten.
+     *
+     * @param  array<string, mixed>  $explicitSettings
+     * @param  array<string, mixed>  $defaults
+     * @return array<string, int|float>
+     */
+    public function configOverrides(Device $device, array $explicitSettings, array $defaults): array
+    {
+        if (! self::isEnabled() || $device->device_id <= 0) {
+            return [];
+        }
+
+        $profile = $this->getOrLoadProfile($device);
+        $overrides = [];
+
+        $version = (string) ($explicitSettings['version'] ?? $defaults['version'] ?? 'v2c');
+        $bulkEnabled = (bool) ($explicitSettings['bulk'] ?? $defaults['bulk'] ?? true);
+
+        if (
+            $bulkEnabled
+            && $version !== 'v1'
+            && (! array_key_exists('max_repeaters', $explicitSettings) || $explicitSettings['max_repeaters'] === null)
+        ) {
+            $overrides['max_repeaters'] = $profile->optimalMaxRep;
+        }
+
+        // Only apply dynamic timeout once we have at least one measured RTT cycle
+        if (
+            $profile->updatedAt > 0
+            && (! array_key_exists('timeout', $explicitSettings) || $explicitSettings['timeout'] === null)
+        ) {
+            $overrides['timeout'] = $profile->timeoutSeconds();
+        }
+
+        return $overrides;
+    }
+
+    /**
+     * Observe an individual SNMP query during a poll cycle.
+     */
+    public function recordQuery(SnmpQueryExecuted $event): void
+    {
+        if (! self::isEnabled() || ! $event->device instanceof Device || $event->device->device_id <= 0) {
+            return;
+        }
+
+        $device = $event->device;
+        $deviceId = $device->device_id;
+        $this->cycleStats[$deviceId] ??= [
+            'rtt_ms' => [],
+            'saw_success' => false,
+            'saw_walk_success' => false,
+            'walk_timeouts' => 0,
+            'too_big' => 0,
+            'backed_off_mid_poll' => false,
+        ];
+
+        $method = strtolower($event->method);
+        $isWalk = $method === 'snmpwalk' || $method === 'snmpbulkwalk';
+        $isSinglePdu = $method === 'snmpget' || $method === 'snmpgetnext';
+        $stderr = $event->response->stderr;
+        $exitCode = $event->response->exitCode;
+
+        if ($this->isTooBigError($stderr)) {
+            $this->cycleStats[$deviceId]['too_big']++;
+            $this->backoffInMemory($device, isTooBig: true);
+            $this->cycleStats[$deviceId]['backed_off_mid_poll'] = true;
+
+            return;
+        }
+
+        if ($exitCode === 0) {
+            $this->cycleStats[$deviceId]['saw_success'] = true;
+
+            if ($isSinglePdu && $event->duration > 0.0 && $event->response->isValid()) {
+                $this->cycleStats[$deviceId]['rtt_ms'][] = $event->duration * 1000.0;
+            } elseif ($isWalk) {
+                $this->cycleStats[$deviceId]['saw_walk_success'] = true;
+            }
+
+            return;
+        }
+
+        if ($isWalk && $this->isTimeoutError($stderr)) {
+            $this->cycleStats[$deviceId]['walk_timeouts']++;
+
+            // Only auto-halve mid-poll if we already know the device is reachable (e.g. sysObjectID succeeded)
+            if ($this->cycleStats[$deviceId]['saw_success'] && ! $this->cycleStats[$deviceId]['backed_off_mid_poll']) {
+                $this->backoffInMemory($device, isTooBig: false);
+                $this->cycleStats[$deviceId]['backed_off_mid_poll'] = true;
+            }
+        }
+    }
+
+    /**
+     * Finalize the poll cycle on `DevicePolled`: compute updated EWMA RTT, dynamic timeout,
+     * and clean-cycle max_repeaters ramp-up, then persist once per cycle.
+     */
+    public function finalizePoll(Device $device, ?int $now = null): ?SnmpAdaptiveProfile
+    {
+        $deviceId = $device->device_id;
+        $stats = $this->cycleStats[$deviceId] ?? null;
+        unset($this->cycleStats[$deviceId]);
+
+        if (! self::isEnabled() || $deviceId <= 0 || $stats === null) {
+            unset($this->activeProfiles[$deviceId], $this->persistedBaseline[$deviceId]);
+
+            return null;
+        }
+
+        // Offline protection: never degrade a device's tuned profile while it is unreachable
+        if (! $device->status || ! $stats['saw_success']) {
+            unset($this->activeProfiles[$deviceId], $this->persistedBaseline[$deviceId]);
+
+            return null;
+        }
+
+        $bounds = $this->bounds();
+        $profile = $this->getOrLoadProfile($device);
+        $baseline = $this->persistedBaseline[$deviceId] ?? null;
+
+        // 1. Update EWMA RTT from single-PDU median (resilient to occasional OS jitter)
+        if ($stats['rtt_ms'] !== []) {
+            $cycleRttMs = self::median($stats['rtt_ms']);
+            $profile->avgRttMs = $profile->updatedAt === 0
+                ? $cycleRttMs
+                : (self::EWMA_ALPHA * $cycleRttMs) + ((1.0 - self::EWMA_ALPHA) * $profile->avgRttMs);
+        }
+
+        // 2. Dynamic timeout: max(min_timeout_ms, rtt_multiplier * avg_rtt_ms), rounded to 100ms
+        $profile->timeoutMs = $this->computeTimeoutMs($profile->avgRttMs, $bounds);
+
+        // 3. Apply deferred walk-timeout backoff if timeout happened before first single-PDU success
+        if ($stats['walk_timeouts'] > 0 && ! $stats['backed_off_mid_poll']) {
+            $profile->timeouts += $stats['walk_timeouts'];
+            $profile->cleanCycles = 0;
+            $profile->optimalMaxRep = max($bounds['min_max_rep'], intdiv($profile->optimalMaxRep, 2));
+        } elseif ($stats['walk_timeouts'] === 0 && $stats['too_big'] === 0 && $stats['saw_walk_success']) {
+            $profile->cleanCycles++;
+            if (
+                $profile->cleanCycles >= self::RAMP_UP_CLEAN_CYCLES
+                && $profile->avgRttMs <= self::RAMP_UP_MAX_RTT_MS
+                && $profile->optimalMaxRep < $bounds['max_max_rep']
+            ) {
+                $profile->optimalMaxRep = min($bounds['max_max_rep'], $profile->optimalMaxRep + self::RAMP_UP_STEP);
+                $profile->cleanCycles = 0;
+            }
+        }
+
+        $profile->optimalMaxRep = max($bounds['min_max_rep'], min($bounds['max_max_rep'], $profile->optimalMaxRep));
+        $profile->updatedAt = $now ?? time();
+
+        $this->persistProfile($device, $profile, $baseline);
+
+        unset($this->activeProfiles[$deviceId], $this->persistedBaseline[$deviceId]);
+
+        return $profile;
+    }
+
+    public function loadProfile(Device $device): ?SnmpAdaptiveProfile
+    {
+        if ($device->device_id <= 0) {
+            return null;
+        }
+
+        if ($this->storageMode() === 'attribs') {
+            $raw = $device->getAttrib(self::ATTRIB_KEY);
+            if (is_string($raw) && $raw !== '') {
+                $decoded = json_decode($raw, true);
+                if (is_array($decoded)) {
+                    return SnmpAdaptiveProfile::fromArray($decoded);
+                }
+            }
+
+            return null;
+        }
+
+        try {
+            $cached = Cache::get(self::CACHE_PREFIX . $device->device_id);
+            if (is_array($cached)) {
+                return SnmpAdaptiveProfile::fromArray($cached);
+            }
+        } catch (\Throwable $throwable) {
+            Log::debug('Adaptive SNMP cache read failed: ' . $throwable->getMessage());
+        }
+
+        return null;
+    }
+
+    /**
+     * Clear in-memory state (useful for tests or worker reset).
+     */
+    public function resetMemory(): void
+    {
+        $this->activeProfiles = [];
+        $this->persistedBaseline = [];
+        $this->cycleStats = [];
+    }
+
+    private function getOrLoadProfile(Device $device): SnmpAdaptiveProfile
+    {
+        $deviceId = $device->device_id;
+        if (isset($this->activeProfiles[$deviceId])) {
+            return $this->activeProfiles[$deviceId];
+        }
+
+        $bounds = $this->bounds();
+        $loaded = $this->loadProfile($device);
+        $this->persistedBaseline[$deviceId] = $loaded instanceof SnmpAdaptiveProfile ? clone $loaded : null;
+
+        if ($loaded instanceof SnmpAdaptiveProfile) {
+            $loaded->optimalMaxRep = max($bounds['min_max_rep'], min($bounds['max_max_rep'], $loaded->optimalMaxRep));
+            $loaded->timeoutMs = max($bounds['min_timeout_ms'], min($bounds['max_timeout_ms'], $loaded->timeoutMs));
+            $this->activeProfiles[$deviceId] = $loaded;
+
+            return $loaded;
+        }
+
+        $fresh = new SnmpAdaptiveProfile(
+            avgRttMs: 0.0,
+            optimalMaxRep: $bounds['initial_max_rep'],
+            timeoutMs: $bounds['min_timeout_ms'],
+        );
+        $this->activeProfiles[$deviceId] = $fresh;
+
+        return $fresh;
+    }
+
+    private function backoffInMemory(Device $device, bool $isTooBig): void
+    {
+        $bounds = $this->bounds();
+        $profile = $this->getOrLoadProfile($device);
+        $prev = $profile->optimalMaxRep;
+        $profile->optimalMaxRep = max($bounds['min_max_rep'], intdiv($profile->optimalMaxRep, 2));
+        $profile->cleanCycles = 0;
+
+        if ($isTooBig) {
+            $profile->tooBig++;
+        } else {
+            $profile->timeouts++;
+        }
+
+        Log::debug(sprintf(
+            'Adaptive SNMP backoff for %s (id=%d): max_repeaters %d -> %d (%s)',
+            $device->hostname,
+            $device->device_id,
+            $prev,
+            $profile->optimalMaxRep,
+            $isTooBig ? 'tooBig' : 'walk timeout'
+        ));
+    }
+
+    private function persistProfile(Device $device, SnmpAdaptiveProfile $profile, ?SnmpAdaptiveProfile $baseline): void
+    {
+        if ($this->storageMode() === 'attribs') {
+            if (! $profile->isSignificantlyDifferentFrom($baseline)) {
+                return;
+            }
+
+            try {
+                $encoded = json_encode($profile->toArray(), JSON_THROW_ON_ERROR);
+                $device->setAttrib(self::ATTRIB_KEY, $encoded);
+            } catch (\Throwable $throwable) {
+                Log::debug('Adaptive SNMP devices_attribs write failed: ' . $throwable->getMessage());
+            }
+
+            return;
+        }
+
+        try {
+            Cache::put(self::CACHE_PREFIX . $device->device_id, $profile->toArray(), self::CACHE_TTL_SECONDS);
+        } catch (\Throwable $throwable) {
+            Log::debug('Adaptive SNMP cache write failed: ' . $throwable->getMessage());
+        }
+    }
+
+    private function storageMode(): string
+    {
+        return LibrenmsConfig::get('snmp.adaptive.storage', 'cache') === 'attribs' ? 'attribs' : 'cache';
+    }
+
+    /**
+     * @return array{initial_max_rep: int, min_max_rep: int, max_max_rep: int, min_timeout_ms: int, max_timeout_ms: int, rtt_multiplier: float}
+     */
+    private function bounds(): array
+    {
+        $minMaxRep = max(1, (int) LibrenmsConfig::get('snmp.adaptive.min_max_repeaters', 5));
+        $maxMaxRep = max($minMaxRep, (int) LibrenmsConfig::get('snmp.adaptive.max_max_repeaters', 50));
+        $initialMaxRep = max($minMaxRep, min($maxMaxRep, (int) LibrenmsConfig::get('snmp.adaptive.initial_max_repeaters', 50)));
+
+        $minTimeoutMs = max(200, (int) LibrenmsConfig::get('snmp.adaptive.min_timeout_ms', 1000));
+        $maxTimeoutMs = max($minTimeoutMs, (int) LibrenmsConfig::get('snmp.adaptive.max_timeout_ms', 5000));
+        $rttMultiplier = max(1.0, (float) LibrenmsConfig::get('snmp.adaptive.rtt_multiplier', 3.0));
+
+        return [
+            'initial_max_rep' => $initialMaxRep,
+            'min_max_rep' => $minMaxRep,
+            'max_max_rep' => $maxMaxRep,
+            'min_timeout_ms' => $minTimeoutMs,
+            'max_timeout_ms' => $maxTimeoutMs,
+            'rtt_multiplier' => $rttMultiplier,
+        ];
+    }
+
+    /**
+     * @param  array{min_timeout_ms: int, max_timeout_ms: int, rtt_multiplier: float}  $bounds
+     */
+    private function computeTimeoutMs(float $ewmaRttMs, array $bounds): int
+    {
+        $rawMs = $ewmaRttMs * $bounds['rtt_multiplier'];
+        // Round up to nearest 100ms for clean Net-SNMP `-t` values (e.g. 1.0, 1.2, 1.5)
+        $roundedMs = (int) (ceil($rawMs / 100.0) * 100);
+
+        return max($bounds['min_timeout_ms'], min($bounds['max_timeout_ms'], $roundedMs));
+    }
+
+    /**
+     * @param  float[]  $values
+     */
+    private static function median(array $values): float
+    {
+        sort($values, SORT_NUMERIC);
+        $count = count($values);
+        $mid = intdiv($count, 2);
+
+        if ($count % 2 === 1) {
+            return $values[$mid];
+        }
+
+        return ($values[$mid - 1] + $values[$mid]) / 2.0;
+    }
+
+    private function isTimeoutError(string $stderr): bool
+    {
+        return $stderr !== '' && preg_match('/Timeout: No Response|snmp\w*: Timeout|No response from/i', $stderr) === 1;
+    }
+
+    private function isTooBigError(string $stderr): bool
+    {
+        return $stderr !== '' && preg_match('/too\s*big|packet too big|response too large/i', $stderr) === 1;
+    }
+}

@@ -17,6 +17,7 @@ use LibreNMS\Polling\Method\Definitions\SnmpDefinition;
 use LibreNMS\Polling\Method\ProbeResult;
 use LibreNMS\Polling\Secrets\Data\SnmpCommunitySecretData;
 use LibreNMS\Polling\Secrets\Data\SnmpV3SecretData;
+use LibreNMS\Polling\SnmpAdaptiveProfiler;
 use Psr\Container\ContainerExceptionInterface;
 use Psr\Container\NotFoundExceptionInterface;
 use SnmpQuery;
@@ -28,6 +29,7 @@ final class SnmpPollingMethod extends PollingMethod
 {
     public function __construct(
         private readonly ?SnmpBackendInterface $backend = null,
+        private readonly ?SnmpAdaptiveProfiler $adaptiveProfiler = null,
     ) {
     }
 
@@ -67,7 +69,16 @@ final class SnmpPollingMethod extends PollingMethod
         $secret = $this->secretData($deviceMethod?->secret);
         assert(! $secret instanceof \LibreNMS\Polling\Secrets\Data\SecretData || $secret instanceof SnmpCommunitySecretData || $secret instanceof SnmpV3SecretData);
 
-        return SnmpConfig::make(($deviceMethod->settings ?? []) + $this->defaults($device), $secret);
+        $explicitSettings = array_filter(
+            $deviceMethod->settings ?? [],
+            static fn (mixed $value): bool => $value !== null
+        );
+        $defaults = $this->defaults($device);
+        $adaptive = SnmpAdaptiveProfiler::isEnabled()
+            ? ($this->adaptiveProfiler ?? app(SnmpAdaptiveProfiler::class))->configOverrides($device, $explicitSettings, $defaults)
+            : [];
+
+        return SnmpConfig::make($explicitSettings + $adaptive + $defaults, $secret);
     }
 
     /**

@@ -7097,6 +7097,68 @@
             "default": 2,
             "type": "integer"
         },
+        "snmp.adaptive.enable": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 30,
+            "type": "boolean",
+            "default": false
+        },
+        "snmp.adaptive.storage": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 31,
+            "type": "select",
+            "default": "cache",
+            "options": {
+                "cache": "Cache (Redis / default cache store)",
+                "attribs": "Database (devices_attribs)"
+            }
+        },
+        "snmp.adaptive.initial_max_repeaters": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 32,
+            "type": "integer",
+            "default": 50
+        },
+        "snmp.adaptive.min_max_repeaters": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 33,
+            "type": "integer",
+            "default": 5
+        },
+        "snmp.adaptive.max_max_repeaters": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 34,
+            "type": "integer",
+            "default": 50
+        },
+        "snmp.adaptive.min_timeout_ms": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 35,
+            "type": "integer",
+            "units": "ms",
+            "default": 1000
+        },
+        "snmp.adaptive.max_timeout_ms": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 36,
+            "type": "integer",
+            "units": "ms",
+            "default": 5000
+        },
+        "snmp.adaptive.rtt_multiplier": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 37,
+            "type": "float",
+            "default": 3.0
+        },
         "snmp.backend": {
             "group": "poller",
             "section": "snmp",
