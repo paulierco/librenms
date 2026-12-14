@@ -675,8 +675,6 @@ class Service:
             for device_id, group in chunk:
                 if device_id in unlocked_ids:
                     by_group.setdefault(group, []).append(device_id)
-                    if track_poll:
-                        dispatched_ids.append(device_id)
 
             for group, device_ids in by_group.items():
                 still_master, lease_checked_at = self._confirm_master_lease(
@@ -685,11 +683,20 @@ class Service:
                 if not still_master:
                     return False, lease_checked_at
                 if multi_chunk:
-                    manager.post_work_batch(
+                    posted = manager.post_work_batch(
                         device_ids, group, base_time=base_time, start_offset=i
                     )
                 else:
-                    manager.post_work_batch(device_ids, group)
+                    posted = manager.post_work_batch(device_ids, group)
+                if posted is False:
+                    logger.warning(
+                        "Uncertain/failed %s batch publish of %d devices to group %s",
+                        manager.type,
+                        len(device_ids),
+                        group,
+                    )
+                elif track_poll:
+                    dispatched_ids.extend(device_ids)
 
         if track_poll and self.config.debug and dispatched_ids:
             cur_time = time.time()
@@ -1069,18 +1076,25 @@ class Service:
                         lock_errors,
                     )
 
+                try:
+                    depth = sum(
+                        manager.get_queue(group).qsize() for group in self.config.group
+                    )
+                except Exception:
+                    logger.warning(
+                        "Could not read queue depth for %s; reporting depth=0",
+                        worker_type,
+                        exc_info=True,
+                    )
+                    depth = 0
+
                 # Record the queue state
                 self._db.query(
                     "INSERT INTO poller_cluster_stats(parent_poller, poller_type, depth, devices, worker_seconds, workers, frequency) "
                     'values(@parent_poller_id, "{0}", {1}, {2}, {3}, {4}, {5}) '
                     "ON DUPLICATE KEY UPDATE depth={1}, devices={2}, worker_seconds={3}, workers={4}, frequency={5}; ".format(
                         worker_type,
-                        sum(
-                            [
-                                manager.get_queue(group).qsize()
-                                for group in self.config.group
-                            ]
-                        ),
+                        depth,
                         devices,
                         worker_seconds,
                         getattr(self.config, worker_type).workers,

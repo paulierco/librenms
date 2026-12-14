@@ -443,7 +443,14 @@ class RecurringTimer:
         while not self._event.is_set():
             self._event.wait(normalize_wait(self.duration))
             if not self._event.is_set():
-                self.target()
+                try:
+                    self.target()
+                except Exception:
+                    logger.exception(
+                        "Recurring timer %s callback failed",
+                        self._thread_name
+                        or getattr(self.target, "__name__", self.target),
+                    )
 
     def start(self):
         self._timer_thread = threading.Thread(target=self._loop)
@@ -896,9 +903,13 @@ class RedisUniqueQueue(object):
 
         try:
             return self._redis.zcard(self.key)
-        except (redis.exceptions.TimeoutError, redis.exceptions.ConnectionError) as e:
+        except (
+            redis.exceptions.TimeoutError,
+            redis.exceptions.ConnectionError,
+            redis.exceptions.ResponseError,
+        ) as e:
             logger.critical(
-                "Failed to retrieve the size of the queue because of a redis timeout/connection error: %s",
+                "Failed to retrieve the size of the queue because of a redis error: %s",
                 repr(e),
             )
             return 0
@@ -912,9 +923,13 @@ class RedisUniqueQueue(object):
         try:
             self._redis.zadd(self.key, {item: time()}, nx=True)
             return True
-        except (redis.exceptions.TimeoutError, redis.exceptions.ConnectionError) as e:
+        except (
+            redis.exceptions.TimeoutError,
+            redis.exceptions.ConnectionError,
+            redis.exceptions.ResponseError,
+        ) as e:
             logger.critical(
-                "Failed to put item %s in queue because of a redis timeout/connection error: %s",
+                "Failed to put item %s in queue because of a redis error: %s",
                 str(item),
                 repr(e),
             )
@@ -941,10 +956,11 @@ class RedisUniqueQueue(object):
             except (
                 redis.exceptions.TimeoutError,
                 redis.exceptions.ConnectionError,
+                redis.exceptions.ResponseError,
             ) as e:
                 ok = False
                 logger.critical(
-                    "Failed to put %d items in queue %s because of a redis timeout/connection error: %s",
+                    "Failed to put %d items in queue %s because of a redis error: %s",
                     len(mapping),
                     self.key,
                     repr(e),

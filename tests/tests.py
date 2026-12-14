@@ -469,8 +469,14 @@ class TestDebugLoggingAndQsize(unittest.TestCase):
 
         manager = _TestManager(cfg, lm, "poller", uses_groups=True, auto_start=False)
         fake_queue = mock.MagicMock()
+
         # Persistent qsize() exception must neither kill the worker nor starve get()
-        fake_queue.qsize.side_effect = RuntimeError("redis zcard denied")
+        def denied_size():
+            if fake_queue.qsize.call_count >= 4:
+                manager.stop()
+            raise RuntimeError("redis zcard denied")
+
+        fake_queue.qsize.side_effect = denied_size
         items = iter([42])
 
         def next_item(*_args, **_kwargs):
@@ -1048,6 +1054,41 @@ class TestBatchedMasterDispatch(unittest.TestCase):
         self.assertFalse(svc.is_master)
         self.assertEqual(["stop_timers", "release_master"], events)
 
+    def test_dispatch_batches_tracks_only_confirmed_publishes(self):
+        import redis as redis_mod
+
+        rq = LibreNMS.RedisUniqueQueue.__new__(LibreNMS.RedisUniqueQueue)
+        rq.key = "librenms.queue:poller:0"
+        rq._redis = mock.MagicMock()
+        rq._redis.zcard.side_effect = redis_mod.exceptions.ResponseError("NOPERM")
+        rq._redis.zadd.side_effect = redis_mod.exceptions.ResponseError("NOPERM")
+        self.assertEqual(0, rq.qsize())
+        self.assertFalse(rq.put(1))
+        self.assertFalse(rq.put_many([1, 2]))
+
+        svc = LibreNMS.Service.__new__(LibreNMS.Service)
+        svc.config = _DummyQueueConfig(enabled=False)
+        svc.config.debug = True
+        svc.config.master_timeout = 10
+        svc.config.master_resolution = 1
+        svc.last_poll = {}
+
+        poller_mgr = mock.MagicMock()
+        poller_mgr.type = "poller"
+        poller_mgr.get_unlocked.side_effect = lambda ids: list(ids)
+        poller_mgr.post_work_batch.side_effect = [False, True]
+        svc.poller_manager = poller_mgr
+        svc.discovery_manager = mock.MagicMock()
+
+        rows = [(device_id, 0, 1, 0) for device_id in range(1, 252)]
+        with mock.patch("LibreNMS.service.time.monotonic", return_value=100.1):
+            still_master = svc.dispatch_immediate_devices(
+                rows, lease_checked_at=100.0, batch_size=250
+            )
+
+        self.assertTrue(still_master)
+        self.assertEqual([251], list(svc.last_poll.keys()))
+
 
 class TestRedisAclRetryLockAndWorkResult(unittest.TestCase):
     """Verify EVAL ACL check, failed down_retry handling, WorkResult, and Sentinel TLS."""
@@ -1188,6 +1229,57 @@ class TestRedisAclRetryLockAndWorkResult(unittest.TestCase):
         ]
         self.assertEqual(1, len(summary_calls))
         self.assertEqual(("poller", 3, 8, 1, 1, 1, 1, 1), summary_calls[0][1:])
+
+    def test_log_performance_stats_survives_qsize_error_and_timer_stays_alive(self):
+        svc = LibreNMS.Service.__new__(LibreNMS.Service)
+        svc.config = _DummyQueueConfig(enabled=False)
+        svc.config.node_id = "node-1"
+        svc.config.name = "poller-1"
+        svc.is_master = False
+        svc._poller_details_time = 9999999999.0
+        svc._db = mock.MagicMock()
+
+        lm = LibreNMS.ThreadingLock()
+        poller_mgr = LibreNMS.PollerQueueManager(svc.config, lm)
+        bad_q = mock.MagicMock()
+        bad_q.qsize.side_effect = RuntimeError("NOPERM ZCARD")
+        poller_mgr._queues["poller:0"] = bad_q
+        poller_mgr.performance.add(4.0, outcome="success")
+
+        alert_mgr = LibreNMS.AlertQueueManager(svc.config, lm)
+        good_q = mock.MagicMock()
+        good_q.qsize.return_value = 3
+        alert_mgr._queues["alerting:0"] = good_q
+        alert_mgr.performance.add(1.0, outcome="success")
+
+        svc.queue_managers = {"poller": poller_mgr, "alerting": alert_mgr}
+        svc.log_performance_stats()
+
+        inserts = [
+            c.args[0]
+            for c in svc._db.query.call_args_list
+            if "INSERT INTO poller_cluster_stats" in c.args[0]
+        ]
+        self.assertEqual(2, len(inserts))
+        self.assertIn('"poller", 0, 1, 4', inserts[0])
+        self.assertIn('"alerting", 3, 1, 1', inserts[1])
+
+        # RecurringTimer must survive an unhandled callback exception
+        calls = []
+        done = threading.Event()
+
+        def flaky():
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("transient callback boom")
+            done.set()
+
+        timer = LibreNMS.RecurringTimer(0.05, flaky, "test-timer")
+        with mock.patch("LibreNMS.normalize_wait", return_value=0.02):
+            timer.start()
+            self.addCleanup(timer.stop)
+            self.assertTrue(done.wait(1.0), "RecurringTimer died after exception")
+        self.assertGreaterEqual(len(calls), 2)
 
     def test_alert_and_billing_return_work_result(self):
         from LibreNMS.queuemanager import WorkResult
