@@ -28,6 +28,7 @@ def parse_mysql_url(url: str) -> dict[str, Any]:
         "password": unquote(parsed.password or ""),
         "database": unquote(parsed.path.lstrip("/")),
         "charset": "utf8mb4",
+        "init_command": "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci",
         "autocommit": True,
         "cursorclass": DictCursor,
         "connect_timeout": 10,

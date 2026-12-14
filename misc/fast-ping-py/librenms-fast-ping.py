@@ -8,7 +8,13 @@ import asyncio
 import ipaddress
 import logging
 import os
+from pathlib import Path
+import sys
 import time
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
 from fast_ping.config import Config
 from fast_ping.icmp import build_icmpv4_echo_request, parse_icmpv4_echo_reply
