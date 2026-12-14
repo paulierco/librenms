@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 import ipaddress
 import re
 
@@ -10,40 +11,67 @@ IpAddr = ipaddress.IPv4Address | ipaddress.IPv6Address
 _RRD_UNSAFE_RE = re.compile(r"[^A-Za-z0-9,._-]")
 
 
+class AddressFamilyPref(Enum):
+    ANY = "any"
+    V4 = "v4"
+    V6 = "v6"
+
+    def matches(self, ip: IpAddr) -> bool:
+        if self is AddressFamilyPref.ANY:
+            return True
+        if self is AddressFamilyPref.V4:
+            return isinstance(ip, ipaddress.IPv4Address)
+        return isinstance(ip, ipaddress.IPv6Address)
+
+
+def strip_ip_brackets(value: str) -> str:
+    trimmed = value.strip()
+    if trimmed.startswith("[") and trimmed.endswith("]"):
+        return trimmed[1:-1]
+    return trimmed
+
+
 @dataclass(slots=True)
 class PingTarget:
     device_id: int
     hostname: str
     target_ip: IpAddr | None
+    ip_family: AddressFamilyPref = AddressFamilyPref.ANY
 
     @staticmethod
     def resolve_ip(
         overwrite_ip: str | None,
         raw_ip: bytes | None,
         hostname: str,
+        family: AddressFamilyPref = AddressFamilyPref.ANY,
     ) -> IpAddr | None:
         """Resolve IP from LibreNMS overwrite_ip, devices.ip (VARBINARY(16)), or literal hostname."""
         if overwrite_ip:
-            trimmed = overwrite_ip.strip()
+            trimmed = strip_ip_brackets(overwrite_ip)
             if trimmed:
                 try:
-                    return ipaddress.ip_address(trimmed)
+                    ip = ipaddress.ip_address(trimmed)
+                    if family.matches(ip):
+                        return ip
                 except ValueError:
                     pass
 
         if raw_ip:
+            parsed: IpAddr | None = None
             if len(raw_ip) == 4:
-                return ipaddress.IPv4Address(raw_ip)
-            if len(raw_ip) == 16:
+                parsed = ipaddress.IPv4Address(raw_ip)
+            elif len(raw_ip) == 16:
                 v6 = ipaddress.IPv6Address(raw_ip)
-                if v6.ipv4_mapped is not None:
-                    return v6.ipv4_mapped
-                return v6
+                parsed = v6.ipv4_mapped if v6.ipv4_mapped is not None else v6
+            if parsed is not None and family.matches(parsed):
+                return parsed
 
-        trimmed_host = hostname.strip()
+        trimmed_host = strip_ip_brackets(hostname)
         if trimmed_host:
             try:
-                return ipaddress.ip_address(trimmed_host)
+                ip = ipaddress.ip_address(trimmed_host)
+                if family.matches(ip):
+                    return ip
             except ValueError:
                 pass
         return None
@@ -73,8 +101,8 @@ class PingResult:
         return f"{self.timestamp}:{avg}:{self.xmt}:{self.rcv}:{mn}:{mx}"
 
     def to_line_protocol(self) -> str:
-        """Format LibreNMS-compatible icmp-perf InfluxDB Line Protocol record."""
-        parts = [f"xmt={self.xmt}u", f"rcv={self.rcv}u", f"loss={self.loss_pct:.2f}"]
+        """Format LibreNMS-compatible icmp-perf InfluxDB Line Protocol record (float fields)."""
+        parts = [f"xmt={self.xmt}", f"rcv={self.rcv}", f"loss={self.loss_pct:.2f}"]
         if self.avg_ms is not None:
             parts.append(f"avg={self.avg_ms:.3f}")
         if self.min_ms is not None:
@@ -89,8 +117,11 @@ class PingResult:
 
 
 def escape_tag(val: str) -> str:
+    if not val:
+        return "_blank_"
     return (
-        val.replace("\r", "_")
+        val.replace("\\", r"\\")
+        .replace("\r", "_")
         .replace("\n", "_")
         .replace(",", r"\,")
         .replace("=", r"\=")

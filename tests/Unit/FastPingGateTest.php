@@ -10,6 +10,7 @@ use App\Models\DevicePollingMethod;
 use Illuminate\Database\Eloquent\Collection;
 use LibreNMS\Data\Source\Icmp\FpingResponse;
 use LibreNMS\Data\Source\Snmp\SnmpBackendInterface;
+use LibreNMS\Enum\AddressFamily;
 use LibreNMS\Enum\FpingExitCode;
 use LibreNMS\Enum\PollingMethodType;
 use LibreNMS\Polling\FastPingGate;
@@ -146,6 +147,41 @@ final class FastPingGateTest extends TestCase
             'ts' => (string) ($now - 5),
         ]);
         $this->assertFalse(FastPingGate::shouldSkipSnmpProbe($icmpDisabled, $now));
+    }
+
+    public function testHighLossLiveHostStaysAliveAndAddressFamilyOrReIpFallsBack(): void
+    {
+        LibrenmsConfig::set('fast_ping.enable', true);
+        LibrenmsConfig::set('fast_ping.stale_seconds', 45);
+
+        $now = 1_750_000_000;
+        $device = $this->makeDeviceWithIcmp(55, enabled: true, affectsAvailability: true);
+        $device->hostname = '192.0.2.55';
+
+        // 1/201 replies rounds to 100% loss, yet up=1 must never mark a live device dead
+        FastPingGate::setTestHashReader(fn (): array => [
+            'up' => '1',
+            'xmt' => '201',
+            'rcv' => '1',
+            'loss_pct' => '100',
+            'target' => '192.0.2.55',
+            'min_ms' => '5.0',
+            'avg_ms' => '5.0',
+            'max_ms' => '5.0',
+            'ts' => (string) ($now - 3),
+        ]);
+
+        $resp = FastPingGate::readFpingResponse($device, $now, AddressFamily::IPv4);
+        $this->assertInstanceOf(FpingResponse::class, $resp);
+        $this->assertTrue($resp->isAlive());
+        $this->assertSame(99, $resp->loss);
+
+        // Requesting IPv6 against an IPv4 cached target must fall back to fping (null)
+        $this->assertNull(FastPingGate::readFpingResponse($device, $now, AddressFamily::IPv6));
+
+        // Device re-IP'd in DB while daemon cache still holds old IP -> must fall back to fping (null)
+        $device->hostname = '192.0.2.99';
+        $this->assertNull(FastPingGate::readFpingResponse($device, $now, AddressFamily::IPv4));
     }
 
     private function makeDeviceWithIcmp(int $id, bool $enabled, bool $affectsAvailability): Device

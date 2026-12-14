@@ -13,6 +13,7 @@ import time
 import pytest
 
 from fast_ping.config import Config, RrdcachedConfig, TsdbConfig
+from fast_ping.db import parse_address_family
 from fast_ping.icmp import (
     build_icmpv4_echo_request,
     build_icmpv6_echo_request,
@@ -22,8 +23,10 @@ from fast_ping.icmp import (
     parse_icmpv6_echo_reply,
 )
 from fast_ping.models import (
+    AddressFamilyPref,
     PingResult,
     PingTarget,
+    escape_tag,
     icmp_rrd_relative_path,
     rrd_safe_name,
 )
@@ -79,6 +82,22 @@ def test_target_ip_resolution_and_rrd_safe_paths() -> None:
     assert PingTarget.resolve_ip(None, None, "198.51.100.7") == (
         ipaddress.IPv4Address("198.51.100.7")
     )
+    assert PingTarget.resolve_ip(None, None, "[2001:db8::42]") == (
+        ipaddress.IPv6Address("2001:db8::42")
+    )
+    assert (
+        PingTarget.resolve_ip(None, v4_mapped, "dualstack.lab", AddressFamilyPref.V6)
+        is None
+    )
+    assert parse_address_family('{"ip_version":"ipv6"}', None) is AddressFamilyPref.V6
+    assert (
+        parse_address_family(
+            '{"ip_version":"match_snmp_transport"}', '{"transport":"udp6"}'
+        )
+        is AddressFamilyPref.V6
+    )
+    assert escape_tag("") == "_blank_"
+    assert escape_tag(r"a\b,c=d e") == r"a\\b\,c\=d\ e"
     assert PingTarget.resolve_ip(None, None, "core-rtr.example.net") is None
 
     assert rrd_safe_name("[2001:db8::1]") == "2001_db8__1"
@@ -198,10 +217,61 @@ async def test_rrdcached_and_gzip_tsdb_sinks_push_icmp_perf() -> None:
         written_tsdb = await tsdb_sink.write(sample)
         assert written_tsdb == 2
         assert received_auth == ["Token secret-ci-token"]
-        assert "icmp-perf,hostname=core-01.lab,device_id=101" in received_tsdb[0]
+        assert (
+            "icmp-perf,hostname=core-01.lab,device_id=101 xmt=3,rcv=3,"
+            in received_tsdb[0]
+        )
         assert "loss=100.00" in received_tsdb[0]
     finally:
         rrd_server.close()
         await rrd_server.wait_closed()
         httpd.shutdown()
         httpd.server_close()
+
+
+@pytest.mark.asyncio
+async def test_rrdcached_negative_batch_summary_raises() -> None:
+    async def _handle_err(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        await reader.readline()
+        writer.write(b"0 Go ahead.\n")
+        await writer.drain()
+        while (await reader.readline()).decode().strip() != ".":
+            pass
+        writer.write(b"-1 Permission denied\n")
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    srv = await asyncio.start_server(_handle_err, "127.0.0.1", 0)
+    port = srv.sockets[0].getsockname()[1]
+    try:
+        sink = RrdcachedPingSink(
+            RrdcachedConfig(
+                enabled=True,
+                address=f"tcp:127.0.0.1:{port}",
+                batch_size=100,
+                only_existing_files=False,
+                rrd_dir="/tmp",
+            )
+        )
+        sample = [
+            PingResult(
+                device_id=1,
+                hostname="core-01.lab",
+                target_ip=ipaddress.IPv4Address("10.0.0.1"),
+                timestamp=int(time.time()),
+                xmt=3,
+                rcv=3,
+                loss_pct=0.0,
+                min_ms=0.5,
+                avg_ms=0.5,
+                max_ms=0.5,
+            )
+        ]
+        with pytest.raises(RuntimeError, match="Permission denied"):
+            await sink.write(sample)
+    finally:
+        srv.close()
+        await srv.wait_closed()

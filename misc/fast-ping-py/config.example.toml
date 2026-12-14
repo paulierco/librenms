@@ -36,6 +36,7 @@ key_prefix = "librenms:fastping"
 ttl_secs = 45
 
 [rrdcached]
+# Disabled by default to avoid racing PHP FpingResponse::saveStats() on icmp-perf.rrd
 enabled = false
 # Supports unix:/run/rrdcached.sock or tcp:127.0.0.1:42217
 address = "unix:/run/rrdcached.sock"
@@ -45,8 +46,8 @@ rrd_dir = "/opt/librenms/rrd"
 
 [tsdb]
 enabled = false
-# VictoriaMetrics or InfluxDB v2 Line Protocol endpoint
-write_url = "http://127.0.0.1:8428/api/v2/write?bucket=librenms"
+# VictoriaMetrics or InfluxDB v2 Line Protocol endpoint (precision=s matches Unix-second timestamps)
+write_url = "http://127.0.0.1:8428/api/v2/write?bucket=librenms&precision=s"
 token = ""
 batch_lines = 2000
 timeout_ms = 5000

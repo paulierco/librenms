@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
@@ -11,7 +12,7 @@ import pymysql
 from pymysql.cursors import DictCursor
 
 from .config import DatabaseConfig
-from .models import PingTarget
+from .models import AddressFamilyPref, PingTarget
 
 logger = logging.getLogger(__name__)
 
@@ -72,15 +73,24 @@ class InventoryDb:
             conn.close()
 
     def _load_targets_sync(self, poller_groups: list[int]) -> list[PingTarget]:
-        sql = "SELECT d.device_id, d.hostname, d.overwrite_ip, d.ip FROM devices d "
         if self.has_polling_methods_table:
-            sql += (
-                "LEFT JOIN device_polling_methods m "
-                "ON m.device_id = d.device_id AND m.method_type = 'icmp' "
-                "WHERE d.disabled = 0 AND (m.enabled IS NULL OR m.enabled = 1)"
+            sql = (
+                "SELECT d.device_id, d.hostname, d.overwrite_ip, d.ip, "
+                "CAST(m.settings AS CHAR) AS icmp_settings, "
+                "CAST(sm.settings AS CHAR) AS snmp_settings "
+                "FROM devices d "
+                "INNER JOIN device_polling_methods m "
+                "ON m.device_id = d.device_id AND m.method_type = 'icmp' AND m.enabled = 1 "
+                "LEFT JOIN device_polling_methods sm "
+                "ON sm.device_id = d.device_id AND sm.method_type = 'snmp' "
+                "WHERE d.disabled = 0"
             )
         else:
-            sql += "WHERE d.disabled = 0"
+            sql = (
+                "SELECT d.device_id, d.hostname, d.overwrite_ip, d.ip, "
+                "NULL AS icmp_settings, NULL AS snmp_settings "
+                "FROM devices d WHERE d.disabled = 0"
+            )
 
         params: list[Any] = []
         if poller_groups:
@@ -110,16 +120,21 @@ class InventoryDb:
             elif not isinstance(raw_ip, bytes):
                 raw_ip = None
 
+            ip_family = parse_address_family(
+                row.get("icmp_settings"), row.get("snmp_settings")
+            )
             target_ip = PingTarget.resolve_ip(
                 overwrite_ip if isinstance(overwrite_ip, str) else None,
                 raw_ip,
                 hostname,
+                ip_family,
             )
             targets.append(
                 PingTarget(
                     device_id=device_id,
                     hostname=hostname,
                     target_ip=target_ip,
+                    ip_family=ip_family,
                 )
             )
         return targets
@@ -132,3 +147,33 @@ class InventoryDb:
             self.has_polling_methods_table,
         )
         return targets
+
+
+def parse_address_family(
+    icmp_settings_raw: Any, snmp_settings_raw: Any
+) -> AddressFamilyPref:
+    def _parse_json(val: Any) -> dict[str, Any]:
+        if isinstance(val, dict):
+            return val
+        if isinstance(val, (bytes, bytearray)):
+            val = val.decode("utf-8", errors="ignore")
+        if isinstance(val, str) and val.strip():
+            try:
+                parsed = json.loads(val)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+        return {}
+
+    icmp_cfg = _parse_json(icmp_settings_raw)
+    ip_version = icmp_cfg.get("ip_version")
+    if ip_version == "ipv4":
+        return AddressFamilyPref.V4
+    if ip_version == "ipv6":
+        return AddressFamilyPref.V6
+    if ip_version == "match_snmp_transport":
+        snmp_cfg = _parse_json(snmp_settings_raw)
+        transport = str(snmp_cfg.get("transport") or "udp")
+        return AddressFamilyPref.V6 if transport.endswith("6") else AddressFamilyPref.V4
+    return AddressFamilyPref.ANY

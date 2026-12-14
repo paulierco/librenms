@@ -18,7 +18,7 @@ import struct
 import time
 from typing import TypeVar
 
-from .models import IpAddr, PingResult, PingTarget
+from .models import IpAddr, PingResult, PingTarget, strip_ip_brackets
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +136,12 @@ class DualStackPinger:
         self.count = max(count, 1)
         self.timeout_secs = max(timeout_ms, 50) / 1000.0
         self.inter_round_delay_secs = max(inter_round_delay_ms, 0) / 1000.0
+        self._sweep_counter = 0
+
+    def _next_ident(self, salt: int) -> int:
+        seq = self._sweep_counter & 0xFFFF
+        self._sweep_counter = (self._sweep_counter + 1) & 0xFFFF
+        return ((os.getpid() & 0xFFFF) ^ salt ^ ((seq * 0x9E37) & 0xFFFF)) & 0xFFFF
 
     def _open_socket(self, family: int, proto: int) -> tuple[socket.socket, bool]:
         """Open a non-blocking ICMP socket. Returns (socket, is_raw)."""
@@ -173,9 +179,9 @@ class DualStackPinger:
 
         for target in targets:
             ip = target.target_ip
-            if isinstance(ip, ipaddress.IPv4Address):
+            if isinstance(ip, ipaddress.IPv4Address) and target.ip_family.matches(ip):
                 v4_targets.append((target, ip))
-            elif isinstance(ip, ipaddress.IPv6Address):
+            elif isinstance(ip, ipaddress.IPv6Address) and target.ip_family.matches(ip):
                 v6_targets.append((target, ip))
             else:
                 unresolved.append(target)
@@ -186,22 +192,38 @@ class DualStackPinger:
             async def _resolve_one(t: PingTarget) -> tuple[PingTarget, IpAddr | None]:
                 async with dns_sem:
                     try:
+                        host = strip_ip_brackets(t.hostname)
                         infos = await loop.getaddrinfo(
-                            t.hostname, None, type=socket.SOCK_DGRAM
+                            host, None, type=socket.SOCK_DGRAM
                         )
-                        if infos:
-                            addr_str = str(infos[0][4][0]).split("%", 1)[0]
-                            return t, ipaddress.ip_address(addr_str)
+                        for info in infos:
+                            addr_str = str(info[4][0]).split("%", 1)[0]
+                            candidate = ipaddress.ip_address(addr_str)
+                            if t.ip_family.matches(candidate):
+                                return t, candidate
                     except (OSError, ValueError):
                         pass
                 return t, None
 
             resolved = await asyncio.gather(*(_resolve_one(t) for t in unresolved))
+            failed_dns = 0
             for t, ip in resolved:
                 if isinstance(ip, ipaddress.IPv4Address):
                     v4_targets.append((t, ip))
                 elif isinstance(ip, ipaddress.IPv6Address):
                     v6_targets.append((t, ip))
+                else:
+                    failed_dns += 1
+                    logger.debug(
+                        "skipping target with unresolved IP device=%s family=%s",
+                        t.hostname,
+                        t.ip_family.value,
+                    )
+            if failed_dns:
+                logger.warning(
+                    "skipped %d target(s) whose hostname could not be resolved for requested IP family",
+                    failed_dns,
+                )
 
         tasks = []
         if v4_targets:
@@ -231,7 +253,7 @@ class DualStackPinger:
     ) -> list[PingResult]:
         loop = asyncio.get_running_loop()
         sock, is_raw = self._open_socket(socket.AF_INET, socket.IPPROTO_ICMP)
-        base_ident = (os.getpid() & 0xFFFF) ^ 0x5049
+        base_ident = self._next_ident(0x5049)
         grouped = group_indices_by_ip([str(ip) for _, ip in targets])
 
         inflight: dict[tuple[str, int], _InflightProbe] = {}
@@ -286,7 +308,7 @@ class DualStackPinger:
     ) -> list[PingResult]:
         loop = asyncio.get_running_loop()
         sock, is_raw = self._open_socket(socket.AF_INET6, socket.IPPROTO_ICMPV6)
-        base_ident = (os.getpid() & 0xFFFF) ^ 0x5036
+        base_ident = self._next_ident(0x5036)
         grouped = group_indices_by_ip([str(ip) for _, ip in targets])
 
         inflight: dict[tuple[str, int], _InflightProbe] = {}

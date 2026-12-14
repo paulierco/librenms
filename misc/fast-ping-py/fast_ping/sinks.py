@@ -42,11 +42,13 @@ class RedisPingSink:
         async with self.client.pipeline(transaction=False) as pipe:
             for p in results:
                 key = f"{prefix}:device:{p.device_id}:icmp"
+                loss_rounded = min(99, round(p.loss_pct)) if p.is_up() else 100
                 mapping = {
                     "up": "1" if p.is_up() else "0",
                     "xmt": str(p.xmt),
                     "rcv": str(p.rcv),
-                    "loss_pct": f"{p.loss_pct:.0f}",
+                    "loss_pct": str(loss_rounded),
+                    "target": str(p.target_ip),
                     "min_ms": f"{p.min_ms:.3f}" if p.min_ms is not None else "0",
                     "avg_ms": f"{p.avg_ms:.3f}" if p.avg_ms is not None else "0",
                     "max_ms": f"{p.max_ms:.3f}" if p.max_ms is not None else "0",
@@ -68,13 +70,22 @@ class RrdcachedPingSink:
         self.cfg = cfg
 
     async def write(self, results: list[PingResult]) -> int:
-        cmds: list[str] = []
-        rrd_root = Path(self.cfg.rrd_dir)
-        for p in results:
-            rel = icmp_rrd_relative_path(p.hostname)
-            if self.cfg.only_existing_files and not (rrd_root / rel).exists():
-                continue
-            cmds.append(f"UPDATE {rel} {p.to_rrd_values()}")
+        candidates = [
+            (icmp_rrd_relative_path(p.hostname), p.to_rrd_values()) for p in results
+        ]
+        if self.cfg.only_existing_files:
+            rrd_root = Path(self.cfg.rrd_dir)
+
+            def _filter_existing() -> list[str]:
+                return [
+                    f"UPDATE {rel} {vals}"
+                    for rel, vals in candidates
+                    if (rrd_root / rel).exists()
+                ]
+
+            cmds = await asyncio.to_thread(_filter_existing)
+        else:
+            cmds = [f"UPDATE {rel} {vals}" for rel, vals in candidates]
 
         if not cmds:
             return 0
@@ -123,15 +134,18 @@ async def _exec_rrd_batch(
 
     summary = (await reader.readline()).decode("utf-8", errors="replace").strip()
     try:
-        err_count = int(summary.split()[0])
-    except (IndexError, ValueError):
-        err_count = 0
+        status = int(summary.split()[0])
+    except (IndexError, ValueError) as exc:
+        raise RuntimeError(f"unexpected rrdcached BATCH summary: {summary!r}") from exc
 
-    for _ in range(max(0, err_count)):
+    if status < 0:
+        raise RuntimeError(f"rrdcached BATCH failed: {summary}")
+
+    for _ in range(status):
         err_line = (await reader.readline()).decode("utf-8", errors="replace").strip()
         logger.warning("rrdcached BATCH item error: %s", err_line)
 
-    return max(0, len(cmds) - err_count)
+    return max(0, len(cmds) - status)
 
 
 class TsdbPingSink:
