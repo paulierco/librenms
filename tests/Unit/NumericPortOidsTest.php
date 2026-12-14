@@ -23,6 +23,7 @@ use LibreNMS\Polling\NumericPortOids;
 use LibreNMS\Polling\NumericSnmp;
 use LibreNMS\Polling\Secrets\Data\SnmpCommunitySecretData;
 use LibreNMS\Tests\TestCase;
+use LibreNMS\Util\Mac;
 
 final class NumericPortOidsTest extends TestCase
 {
@@ -118,9 +119,10 @@ final class NumericPortOidsTest extends TestCase
             '.1.3.6.1.2.1.31.1.1.1.10.10101' => '1234567890',
             '.1.3.6.1.2.1.31.1.1.1.15.10101' => '10000',
             '.1.3.6.1.2.1.31.1.1.1.17.10101' => '1',
-            '.1.3.6.1.2.1.31.1.1.1.18.10101' => '"Core-Uplink"',
+            '.1.3.6.1.2.1.31.1.1.1.18.10101' => '"Core-Uplink "A""',
             '.1.3.6.1.2.1.2.2.1.3.10101' => '6',
             '.1.3.6.1.2.1.2.2.1.6.10101' => 'Hex-STRING: 00 1A 2B 3C 4D 5E ',
+            '.1.3.6.1.2.1.2.2.1.6.10102' => '"abcdef"',
             '.1.3.6.1.2.1.2.2.1.7.10101' => '1',
             '.1.3.6.1.2.1.2.2.1.8.10101' => '7',
             '.1.3.6.1.2.1.10.7.2.1.19.10101' => '3',
@@ -138,9 +140,12 @@ final class NumericPortOidsTest extends TestCase
         $this->assertSame('1234567890', $p['ifHCOutOctets']);
         $this->assertSame('10000', $p['ifHighSpeed']);
         $this->assertSame('true', $p['ifConnectorPresent']);
-        $this->assertSame('Core-Uplink', $p['ifAlias']);
+        $this->assertSame('Core-Uplink "A"', $p['ifAlias']);
         $this->assertSame('ethernetCsmacd', $p['ifType']);
-        $this->assertSame('00 1A 2B 3C 4D 5E', $p['ifPhysAddress']);
+        $this->assertSame('00:1a:2b:3c:4d:5e', $p['ifPhysAddress']);
+        $this->assertSame('001a2b3c4d5e', Mac::parse($p['ifPhysAddress'])->hex());
+        $this->assertSame('61:62:63:64:65:66', $stats[10102]['ifPhysAddress']);
+        $this->assertSame('616263646566', Mac::parse($stats[10102]['ifPhysAddress'])->hex());
         $this->assertSame('up', $p['ifAdminStatus']);
         $this->assertSame('lowerLayerDown', $p['ifOperStatus']);
         $this->assertSame('fullDuplex', $p['dot3StatsDuplexStatus']);

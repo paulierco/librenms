@@ -8,6 +8,7 @@ use App\Models\Device;
 use LibreNMS\Data\Source\Snmp\SnmpQueryOptions;
 use LibreNMS\Enum\SnmpOidOutput;
 use LibreNMS\Enum\SnmpQuickPrint;
+use LibreNMS\Util\Mac;
 use SnmpQuery;
 
 /**
@@ -541,9 +542,30 @@ final class NumericPortOids
             'ifType' => ctype_digit($trimmed)
                 ? (self::IANA_IF_TYPE_ENUM[(int) $trimmed] ?? $trimmed)
                 : $trimmed,
-            'ifPhysAddress' => preg_replace('/^Hex-STRING:\s*/i', '', $trimmed) ?? $trimmed,
-            default => trim($trimmed, '"'),
+            'ifPhysAddress' => self::decodePhysAddress($trimmed),
+            default => self::stripOuterQuotes($trimmed),
         };
+    }
+
+    private static function decodePhysAddress(string $trimmed): string
+    {
+        $unwrapped = self::stripOuterQuotes(preg_replace('/^Hex-STRING:\s*/i', '', $trimmed) ?? $trimmed);
+        if ($unwrapped === '') {
+            return '';
+        }
+
+        $mac = Mac::parseSnmp($unwrapped);
+
+        return $mac->isValid() ? $mac->readable() : $unwrapped;
+    }
+
+    private static function stripOuterQuotes(string $value): string
+    {
+        if (strlen($value) >= 2 && str_starts_with($value, '"') && str_ends_with($value, '"')) {
+            return substr($value, 1, -1);
+        }
+
+        return $value;
     }
 
     private static function zeroMibOptions(bool $allowUnordered): SnmpQueryOptions

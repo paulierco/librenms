@@ -221,7 +221,7 @@ $walk_port_oid = static function (string $oid, array $stats, string $mib, array|
 };
 
 $get_port_oids = static function (array $oids, int $ifIndex, array $stats, string $mib) use ($device, $device_model, $zero_mib_ports): array {
-    if ($zero_mib_ports) {
+    if ($zero_mib_ports && array_all($oids, static fn (string $oid): bool => array_key_exists($oid, NumericPortOids::OID_TO_NUMERIC))) {
         return NumericPortOids::getMulti($device_model, $oids, $ifIndex, $stats);
     }
 
