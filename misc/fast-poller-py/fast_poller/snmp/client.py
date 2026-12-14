@@ -46,6 +46,7 @@ from .oids import (
 )
 from .v3 import (
     OID_USM_NOT_IN_TIME_WINDOWS,
+    OID_USM_UNKNOWN_ENGINE_IDS,
     EngineState,
     decode_v3_message,
     encode_v3_discovery,
@@ -53,6 +54,9 @@ from .v3 import (
 )
 
 logger = logging.getLogger(__name__)
+
+SNMP_ERR_TOO_BIG = 1
+SNMP_ERR_NO_SUCH_NAME = 2
 
 
 @dataclass(slots=True)
@@ -77,7 +81,14 @@ class _UdpMuxProtocol(asyncio.DatagramProtocol):
 
     def datagram_received(self, data: bytes, addr: tuple) -> None:
         # Fast-extract request_id (v1/v2c) or msg_id (v3) to wake the right Future
-        peer_ip = str(addr[0]).split("%", 1)[0]
+        raw_ip = str(addr[0]).split("%", 1)[0]
+        if ":" in raw_ip:
+            try:
+                peer_ip = str(ipaddress.IPv6Address(raw_ip))
+            except ValueError:
+                peer_ip = raw_ip
+        else:
+            peer_ip = raw_ip
         peer_port = int(addr[1])
         key_id = _peek_correlation_id(data)
         if key_id is None:
@@ -387,7 +398,7 @@ class SnmpPoller:
                 )
                 decoded = decode_v3_message(raw, creds)
                 if decoded.pdu.pdu_type == PDU_REPORT:
-                    # Update engine time window and retry once on NotInTimeWindows
+                    # Resync engine parameters and retry on NotInTimeWindows or UnknownEngineIDs
                     if decoded.engine_id:
                         engine = EngineState(
                             engine_id=decoded.engine_id,
@@ -396,16 +407,24 @@ class SnmpPoller:
                             synced_at=time.monotonic(),
                         )
                         self._v3_engines[dev.device_id] = engine
-                    has_time_win = any(
-                        vb.oid == OID_USM_NOT_IN_TIME_WINDOWS
+                    recoverable_report = any(
+                        vb.oid
+                        in (OID_USM_NOT_IN_TIME_WINDOWS, OID_USM_UNKNOWN_ENGINE_IDS)
                         for vb in decoded.pdu.varbinds
                     )
-                    if has_time_win and attempt < max_retries + 1:
+                    if recoverable_report and attempt < max_retries + 1:
                         continue
                     raise BerError(
                         f"SNMPv3 USM Report PDU received: {decoded.pdu.varbinds}"
                     )
 
+                if decoded.engine_id:
+                    self._v3_engines[dev.device_id] = EngineState(
+                        engine_id=decoded.engine_id,
+                        engine_boots=decoded.engine_boots,
+                        engine_time=decoded.engine_time,
+                        synced_at=time.monotonic(),
+                    )
                 self.adaptive.record_success(dev.device_id, rtt_ms)
                 return decoded.pdu
             except (asyncio.TimeoutError, BerError) as exc:
@@ -504,30 +523,52 @@ class SnmpPoller:
             for _ in range(max_iters):
                 if not active_bases:
                     break
-                prof = self.adaptive.get(dev.device_id)
-                if dev.snmp_version == SnmpVersion.V1:
-                    req_pdu = SnmpPdu(
-                        pdu_type=0xA1,
-                        request_id=0,
-                        error_status=0,
-                        error_index=0,
-                        varbinds=[VarBind(c, SnmpValue(TAG_NULL)) for c in cursors],
-                    )
-                else:
-                    cols = len(cursors)
-                    per_col_rep = max(1, prof.max_repeaters // max(1, cols))
-                    req_pdu = SnmpPdu(
-                        pdu_type=PDU_GET_BULK_REQUEST,
-                        request_id=0,
-                        error_status=0,
-                        error_index=per_col_rep,
-                        varbinds=[VarBind(c, SnmpValue(TAG_NULL)) for c in cursors],
-                    )
+                max_tb_attempts = 7
+                local_per_col_cap: int | None = None
+                resp: SnmpPdu | None = None
+                for tb_attempt in range(max_tb_attempts):
+                    prof = self.adaptive.get(dev.device_id)
+                    if dev.snmp_version == SnmpVersion.V1:
+                        per_col_rep = 1
+                        req_pdu = SnmpPdu(
+                            pdu_type=0xA1,
+                            request_id=0,
+                            error_status=0,
+                            error_index=0,
+                            varbinds=[VarBind(c, SnmpValue(TAG_NULL)) for c in cursors],
+                        )
+                    else:
+                        cols = len(cursors)
+                        per_col_rep = max(1, prof.max_repeaters // max(1, cols))
+                        if local_per_col_cap is not None:
+                            per_col_rep = min(per_col_rep, local_per_col_cap)
+                        req_pdu = SnmpPdu(
+                            pdu_type=PDU_GET_BULK_REQUEST,
+                            request_id=0,
+                            error_status=0,
+                            error_index=per_col_rep,
+                            varbinds=[VarBind(c, SnmpValue(TAG_NULL)) for c in cursors],
+                        )
 
-                resp = await self._exchange_pdu(
-                    dev, transport, pending, peer_ip, req_pdu, counters
-                )
-                if not resp.varbinds:
+                    resp = await self._exchange_pdu(
+                        dev, transport, pending, peer_ip, req_pdu, counters
+                    )
+                    if resp.error_status == SNMP_ERR_TOO_BIG:
+                        if (
+                            dev.snmp_version != SnmpVersion.V1
+                            and per_col_rep > 1
+                            and tb_attempt + 1 < max_tb_attempts
+                        ):
+                            self.adaptive.record_timeout(dev.device_id)
+                            local_per_col_cap = max(1, per_col_rep // 2)
+                            counters[1] += 1
+                            continue
+                        raise RuntimeError(
+                            f"SNMP tooBig on {dev.hostname} even after adaptive backoff"
+                        )
+                    break
+
+                if resp is None or not resp.varbinds:
                     break
 
                 num_cols = len(active_bases)
@@ -564,19 +605,17 @@ class SnmpPoller:
 
         return list(samples_by_idx.values())
 
-    async def _poll_processors(
+    async def _get_oids_batched(
         self,
         dev: DeviceInventory,
         transport: asyncio.DatagramTransport,
         pending: dict[tuple[str, int, int], asyncio.Future[bytes]],
         peer_ip: str,
-        now_ts: int,
+        oids: list[Oid],
         counters: list[int],
-    ) -> tuple[list[ProcessorSample], bool]:
+    ) -> dict[Oid, SnmpValue]:
         chunk_size = max(1, self.options.max_oids_per_get)
         values_by_oid: dict[Oid, SnmpValue] = {}
-        oids = [p.oid for p in dev.processors]
-
         for i in range(0, len(oids), chunk_size):
             batch = oids[i : i + chunk_size]
             req = SnmpPdu(
@@ -589,8 +628,46 @@ class SnmpPoller:
             resp = await self._exchange_pdu(
                 dev, transport, pending, peer_ip, req, counters
             )
-            for vb in resp.varbinds:
-                values_by_oid[vb.oid] = vb.value
+            # SNMPv1 returns noSuchName (2) or tooBig (1) for the entire batch; fall back per-OID
+            if (
+                resp.error_status in (SNMP_ERR_NO_SUCH_NAME, SNMP_ERR_TOO_BIG)
+                and len(batch) > 1
+            ):
+                for single in batch:
+                    s_req = SnmpPdu(
+                        pdu_type=PDU_GET_REQUEST,
+                        request_id=0,
+                        error_status=0,
+                        error_index=0,
+                        varbinds=[VarBind(single, SnmpValue(TAG_NULL))],
+                    )
+                    try:
+                        s_resp = await self._exchange_pdu(
+                            dev, transport, pending, peer_ip, s_req, counters
+                        )
+                        if s_resp.error_status == 0:
+                            for vb in s_resp.varbinds:
+                                values_by_oid[vb.oid] = vb.value
+                    except (TimeoutError, BerError):
+                        pass
+                continue
+            if resp.error_status == 0:
+                for vb in resp.varbinds:
+                    values_by_oid[vb.oid] = vb.value
+        return values_by_oid
+
+    async def _poll_processors(
+        self,
+        dev: DeviceInventory,
+        transport: asyncio.DatagramTransport,
+        pending: dict[tuple[str, int, int], asyncio.Future[bytes]],
+        peer_ip: str,
+        now_ts: int,
+        counters: list[int],
+    ) -> tuple[list[ProcessorSample], bool]:
+        values_by_oid = await self._get_oids_batched(
+            dev, transport, pending, peer_ip, [p.oid for p in dev.processors], counters
+        )
 
         out: list[ProcessorSample] = []
         all_ok = True
@@ -634,22 +711,9 @@ class SnmpPoller:
                     seen.add(o)
                     unique_oids.append(o)
 
-        chunk_size = max(1, self.options.max_oids_per_get)
-        values_by_oid: dict[Oid, SnmpValue] = {}
-        for i in range(0, len(unique_oids), chunk_size):
-            batch = unique_oids[i : i + chunk_size]
-            req = SnmpPdu(
-                pdu_type=PDU_GET_REQUEST,
-                request_id=0,
-                error_status=0,
-                error_index=0,
-                varbinds=[VarBind(o, SnmpValue(TAG_NULL)) for o in batch],
-            )
-            resp = await self._exchange_pdu(
-                dev, transport, pending, peer_ip, req, counters
-            )
-            for vb in resp.varbinds:
-                values_by_oid[vb.oid] = vb.value
+        values_by_oid = await self._get_oids_batched(
+            dev, transport, pending, peer_ip, unique_oids, counters
+        )
 
         def _get_f(oid: Oid | None) -> float | None:
             if oid is None:

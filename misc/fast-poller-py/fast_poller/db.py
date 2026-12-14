@@ -48,6 +48,12 @@ class SchemaCapabilities:
     has_eventlog_table: bool = False
 
 
+def _trunc(val: str | None, max_chars: int) -> str | None:
+    if val is None:
+        return None
+    return val if len(val) <= max_chars else val[:max_chars]
+
+
 def parse_mysql_url(url: str) -> dict[str, Any]:
     parsed = urlparse(url)
     if parsed.scheme not in ("mysql", "mariadb"):
@@ -58,7 +64,7 @@ def parse_mysql_url(url: str) -> dict[str, Any]:
         "password": unquote(parsed.password or ""),
         "database": unquote(parsed.path.lstrip("/")),
         "charset": "utf8mb4",
-        "collation": "utf8mb4_unicode_ci",
+        "init_command": "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci",
         "autocommit": True,
         "cursorclass": DictCursor,
         "connect_timeout": 10,
@@ -627,21 +633,25 @@ class LibreNmsDb:
                     "CAST(%s AS SIGNED) AS ifSpeed, "
                     "CAST(%s AS SIGNED) AS ifSpeed_prev, "
                     "CAST(%s AS CHAR(255)) AS ifAlias, "
-                    "CAST(%s AS UNSIGNED) AS poll_time"
+                    "CAST(%s AS UNSIGNED) AS poll_time, "
+                    "CAST(%s AS UNSIGNED) AS poll_prev, "
+                    "CAST(%s AS UNSIGNED) AS poll_period"
                 )
             else:
-                selects.append("SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s")
+                selects.append("SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s")
             params.extend(
                 (
                     u.port_id,
-                    u.if_oper_status,
-                    u.if_oper_status_prev,
-                    u.if_admin_status,
-                    u.if_admin_status_prev,
+                    _trunc(u.if_oper_status, 16),
+                    _trunc(u.if_oper_status_prev, 16),
+                    _trunc(u.if_admin_status, 16),
+                    _trunc(u.if_admin_status_prev, 16),
                     u.if_speed,
                     u.if_speed_prev,
-                    u.if_alias,
+                    _trunc(u.if_alias, 255),
                     u.timestamp,
+                    u.prev_timestamp,
+                    u.poll_period,
                 )
             )
 
@@ -656,7 +666,9 @@ class LibreNmsDb:
             "p.ifSpeed = COALESCE(v.ifSpeed, p.ifSpeed), "
             "p.ifSpeed_prev = COALESCE(v.ifSpeed_prev, p.ifSpeed_prev), "
             "p.ifAlias = COALESCE(v.ifAlias, p.ifAlias), "
-            "p.poll_time = v.poll_time "
+            "p.poll_time = v.poll_time, "
+            "p.poll_prev = COALESCE(v.poll_prev, p.poll_prev), "
+            "p.poll_period = COALESCE(v.poll_period, p.poll_period) "
             "WHERE p.deleted = 0"
         )
         return int(cur.execute(sql, params))
@@ -722,13 +734,13 @@ class LibreNmsDb:
 
             row_vals: list[Any] = [
                 u.port_id,
-                u.if_oper_status,
-                u.if_oper_status_prev,
-                u.if_admin_status,
-                u.if_admin_status_prev,
+                _trunc(u.if_oper_status, 16),
+                _trunc(u.if_oper_status_prev, 16),
+                _trunc(u.if_admin_status, 16),
+                _trunc(u.if_admin_status_prev, 16),
                 u.if_speed,
                 u.if_speed_prev,
-                u.if_alias,
+                _trunc(u.if_alias, 255),
                 u.in_octets,
                 u.in_octets_prev,
                 u.in_octets_delta,
@@ -821,7 +833,9 @@ class LibreNmsDb:
                 )
             else:
                 selects.append("SELECT %s, %s, %s, %s")
-            params.extend((e.device_id, e.port_id, e.message, e.severity))
+            params.extend(
+                (e.device_id, e.port_id, _trunc(e.message, 512) or "", e.severity)
+            )
         sql = (
             "INSERT INTO eventlog "
             "(device_id, datetime, message, type, reference, username, severity) "

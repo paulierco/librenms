@@ -111,9 +111,7 @@ def _load_ciphers():
 
 
 @lru_cache(maxsize=1024)
-def password_to_key(algo: SnmpV3AuthAlgo, password: str) -> bytes:
-    """RFC 3414 / RFC 7860 Ku: expand password cyclically to 1 MiB and digest."""
-    pw = password.encode("utf-8")
+def _password_bytes_to_key(algo: SnmpV3AuthAlgo, pw: bytes) -> bytes:
     if not pw:
         raise BerError("SNMPv3 passphrase cannot be empty")
     hash_name, _ = _AUTH_HASH_SPECS[algo]
@@ -122,37 +120,49 @@ def password_to_key(algo: SnmpV3AuthAlgo, password: str) -> bytes:
     return hashlib.new(hash_name, expanded).digest()
 
 
-@lru_cache(maxsize=2048)
-def localize_key(algo: SnmpV3AuthAlgo, password: str, engine_id: bytes) -> bytes:
-    """RFC 3414 / RFC 7860 Kul: H(Ku || engineID || Ku)."""
-    ku = password_to_key(algo, password)
+def _localize_ku(algo: SnmpV3AuthAlgo, ku: bytes, engine_id: bytes) -> bytes:
     hash_name, _ = _AUTH_HASH_SPECS[algo]
     return hashlib.new(hash_name, ku + engine_id + ku).digest()
 
 
+def password_to_key(algo: SnmpV3AuthAlgo, password: str) -> bytes:
+    """RFC 3414 / RFC 7860 Ku: expand password cyclically to 1 MiB and digest."""
+    return _password_bytes_to_key(algo, password.encode("utf-8"))
+
+
+@lru_cache(maxsize=2048)
+def localize_key(algo: SnmpV3AuthAlgo, password: str, engine_id: bytes) -> bytes:
+    """RFC 3414 / RFC 7860 Kul: H(Ku || engineID || Ku)."""
+    ku = password_to_key(algo, password)
+    return _localize_ku(algo, ku, engine_id)
+
+
+@lru_cache(maxsize=2048)
 def derive_priv_key(
     auth_algo: SnmpV3AuthAlgo,
     priv_algo: SnmpV3PrivAlgo,
     priv_pass: str,
     engine_id: bytes,
 ) -> bytes:
-    """Derive localized privacy key (including Reeder/Blumenthal & Cisco -C extension)."""
+    """Derive localized privacy key (including Blumenthal & Cisco/Net-SNMP Reeder -C)."""
     needed_len, is_reeder_ext = _PRIV_KEY_LEN[priv_algo]
     hash_name, _ = _AUTH_HASH_SPECS[auth_algo]
     kul = localize_key(auth_algo, priv_pass, engine_id)
     if len(kul) >= needed_len:
         return kul[:needed_len]
 
+    buf = bytearray(kul)
     if is_reeder_ext:
-        # Cisco/Net-SNMP Reeder extension: extend Kul by re-localizing Kul itself
-        buf = bytearray(kul)
+        # Reeder / Cisco -C key extension: localize(password_to_key(prev_key))
+        prev = kul
         while len(buf) < needed_len:
-            ext = hashlib.new(hash_name, bytes(buf) + engine_id + bytes(buf)).digest()
-            buf.extend(ext)
+            next_ku = _password_bytes_to_key(auth_algo, prev)
+            next_kul = _localize_ku(auth_algo, next_ku, engine_id)
+            buf.extend(next_kul)
+            prev = next_kul
         return bytes(buf[:needed_len])
 
-    # Standard Blumenthal extension: iteratively hash previous key material
-    buf = bytearray(kul)
+    # Standard Blumenthal extension: K = K || H(K)
     while len(buf) < needed_len:
         buf.extend(hashlib.new(hash_name, bytes(buf)).digest())
     return bytes(buf[:needed_len])
@@ -386,7 +396,7 @@ def decode_v3_message(
             raise BerError(
                 f"SNMPv3 authParams length mismatch: got {len(auth_params)}, expected {expected_len}"
             )
-        zeroed = bytearray(packet)
+        zeroed = bytearray(packet[:e])
         zeroed[aps:ape] = b"\x00" * expected_len
         kul = localize_key(creds.auth_algo, creds.auth_pass, engine_id)
         expected_mac = compute_auth_mac(creds.auth_algo, kul, bytes(zeroed))

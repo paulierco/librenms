@@ -19,7 +19,12 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 import pytest
 
 from fast_poller.config import Config, RrdcachedConfig, TsdbConfig
-from fast_poller.db import decrypt_laravel_secret_json, parse_laravel_app_key
+from fast_poller.db import (
+    _trunc,
+    decrypt_laravel_secret_json,
+    parse_laravel_app_key,
+    parse_mysql_url,
+)
 from fast_poller.icmp import (
     build_echo_request,
     build_icmpv6_echo_request,
@@ -97,6 +102,7 @@ from fast_poller.snmp.v3 import (
     OID_USM_UNKNOWN_ENGINE_IDS,
     EngineState,
     decode_v3_message,
+    derive_priv_key,
     encode_v3_message,
     localize_key,
     password_to_key,
@@ -604,3 +610,139 @@ async def test_live_udp_snmpv3_authpriv_poller_and_sinks() -> None:
         await rrd_server.wait_closed()
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_pymysql_url_compat_reeder_aes256c_and_sql_truncation() -> None:
+    import inspect
+    import pymysql
+
+    kwargs = parse_mysql_url("mysql://user:p%40ss@127.0.0.1:3306/librenms")
+    valid_params = set(
+        inspect.signature(pymysql.connections.Connection.__init__).parameters
+    )
+    assert set(kwargs.keys()).issubset(valid_params)
+    assert "collation" not in kwargs
+    assert kwargs["init_command"] == "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci"
+
+    # Cross-language exact RFC/Reeder Cisco AES-256-C key vector (matches PR #2 Rust v3.rs)
+    engine_id = bytes.fromhex("000000000000000000000002")
+    assert (
+        derive_priv_key(
+            SnmpV3AuthAlgo.SHA, SnmpV3PrivAlgo.AES256C, "maplesyrup", engine_id
+        ).hex()
+        == "6695febc9288e36282235fc7151f128497b38f3f9b8b6d78936ba6e7d19dfd9c"
+    )
+
+    assert len(_trunc("x" * 300, 255) or "") == 255
+    assert _trunc(None, 255) is None
+
+
+@pytest.mark.asyncio
+async def test_snmp_toobig_adaptive_backoff_and_v1_nosuchname_fallback() -> None:
+    """Verify GetBulk tooBig halves max_repeaters and SNMPv1 noSuchName falls back per-OID."""
+    good_cpu = (1, 3, 6, 1, 2, 1, 25, 3, 3, 1, 2, 1)
+    missing_cpu = (1, 3, 6, 1, 2, 1, 25, 3, 3, 1, 2, 99)
+
+    class _QuirkyAgent(asyncio.DatagramProtocol):
+        def __init__(self) -> None:
+            self.toobig_count = 0
+
+        def connection_made(self, transport: asyncio.BaseTransport) -> None:
+            self.transport = transport  # type: ignore[assignment]
+
+        def datagram_received(self, data: bytes, addr: tuple) -> None:
+            msg = decode_v1_v2c_message(data)
+            pdu = msg.pdu
+            if pdu.pdu_type == PDU_GET_BULK_REQUEST:
+                # Reject large max_repetitions with SNMP tooBig (error_status=1)
+                if pdu.error_index > 4:
+                    self.toobig_count += 1
+                    resp = encode_get_response(
+                        msg.version, msg.community, pdu.request_id, 1, 0, []
+                    )
+                    self.transport.sendto(resp, addr)
+                    return
+                out = []
+                for vb in pdu.varbinds:
+                    if vb.oid == IF_HC_IN_OCTETS:
+                        out.append(
+                            VarBind(
+                                IF_HC_IN_OCTETS + (1,), SnmpValue(TAG_COUNTER64, 12345)
+                            )
+                        )
+                    else:
+                        out.append(VarBind(vb.oid, SnmpValue(TAG_END_OF_MIB_VIEW)))
+                resp = encode_get_response(
+                    msg.version, msg.community, pdu.request_id, 0, 0, out
+                )
+                self.transport.sendto(resp, addr)
+            elif pdu.pdu_type == PDU_GET_REQUEST:
+                # SNMPv1 returns noSuchName (error_status=2) if any OID in a batch is missing
+                oids = [vb.oid for vb in pdu.varbinds]
+                if missing_cpu in oids:
+                    resp = encode_get_response(
+                        msg.version, msg.community, pdu.request_id, 2, 2, pdu.varbinds
+                    )
+                    self.transport.sendto(resp, addr)
+                    return
+                out = [
+                    VarBind(good_cpu, SnmpValue(TAG_INTEGER, 55))
+                    for o in oids
+                    if o == good_cpu
+                ]
+                resp = encode_get_response(
+                    msg.version, msg.community, pdu.request_id, 0, 0, out
+                )
+                self.transport.sendto(resp, addr)
+
+    loop = asyncio.get_running_loop()
+    agent = _QuirkyAgent()
+    transport, _ = await loop.create_datagram_endpoint(
+        lambda: agent, local_addr=("127.0.0.1", 0)
+    )
+    udp_port = transport.get_extra_info("sockname")[1]
+
+    try:
+        adaptive = AdaptiveRegistry(
+            AdaptiveBounds(initial_max_repeaters=40, min_max_repeaters=5)
+        )
+        poller = SnmpPoller(adaptive, concurrency=4, max_retries=2)
+
+        v2_dev = DeviceInventory(
+            device_id=601,
+            hostname="toobig-sw.lab",
+            target_ip=ipaddress.IPv4Address("127.0.0.1"),
+            snmp_version=SnmpVersion.V2C,
+            community="public",
+            snmp_port=udp_port,
+            ports_by_index={
+                1: PortInventory(
+                    port_id=6001, device_id=601, if_index=1, if_name="eth0"
+                )
+            },
+        )
+        outcomes = await poller.poll_devices([v2_dev])
+        assert outcomes[0].error is None
+        assert agent.toobig_count >= 1
+        assert outcomes[0].max_repeaters_used <= 20
+        assert outcomes[0].samples[0].in_octets == 12345
+
+        v1_dev = DeviceInventory(
+            device_id=602,
+            hostname="v1-cpu.lab",
+            target_ip=ipaddress.IPv4Address("127.0.0.1"),
+            snmp_version=SnmpVersion.V1,
+            community="public",
+            snmp_port=udp_port,
+            processors=[
+                ProcessorInventory(1, 602, good_cpu, "1", "hr", "CPU0"),
+                ProcessorInventory(2, 602, missing_cpu, "2", "hr", "CPU99"),
+            ],
+        )
+        v1_out = await poller.poll_devices([v1_dev])
+        assert v1_out[0].error is None
+        usages = {p.processor_id: p.usage for p in v1_out[0].processor_samples}
+        assert usages[1] == 55.0
+        assert usages[2] is None
+    finally:
+        transport.close()
