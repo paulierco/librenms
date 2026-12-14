@@ -11,7 +11,7 @@ A lightweight **Rust** sidecar poller for **LibreNMS** that offloads high-freque
 | Ports + CPU + Memory numeric polling | Static numeric IF-MIB / `ifXTable` column walks + batched numeric `GET` for `processors` & `mempools` (with precision scaling & Linux available-RAM math) |
 | Per-device adaptive `max-repetitions` & RTT | `src/snmp/adaptive.rs`: EWMA RTT tracker, dynamic timeout, automatic `tooBig`/timeout backoff & ramp-up |
 | High-frequency raw ICMP sweep (15s) | `src/icmp/mod.rs`: single shared non-blocking ICMP socket (`SOCK_RAW` / `SOCK_DGRAM`) sweeping all devices concurrently |
-| Dual-schema MariaDB inventory & batched writes | `src/db/mod.rs`: supports both classic `devices` SNMP columns and modern `device_polling_methods` + Laravel `APP_KEY` encrypted `secrets`; dirty-only batched SQL flushes |
+| Dual-schema MariaDB inventory & batched writes | `src/db/mod.rs`: supports both classic `devices` SNMP columns and modern `device_polling_methods` + Laravel `APP_KEY` encrypted `secrets`; ghost-safe sorted `UPDATE ... INNER JOIN` batches, batched `eventlog`, and configurable `rate_flush_interval_secs` |
 | Block-compressed TSDB / batched RRD writes | `src/sink/influx.rs` (gzipped VictoriaMetrics / InfluxDB v2 batches) + `src/sink/rrdcached.rs` (pipelined `BATCH` writer for `port-id{id}.rrd`, `processor-*.rrd`, `mempool-*.rrd`, `icmp-perf.rrd`) |
 | Fail-safe LibreNMS PHP skip coordination | `src/sink/redis_state.rs` + `LibreNMS/Util/FastPoller.php`: per-module heartbeats (`:ports`, `:processors`, `:mempools`, `:icmp`) with automatic fallback on expiry |
 

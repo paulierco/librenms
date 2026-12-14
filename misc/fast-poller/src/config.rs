@@ -94,6 +94,12 @@ pub struct DatabaseConfig {
     pub write_back_enabled: bool,
     pub write_batch_size: usize,
     pub metadata_changes_only: bool,
+    /// Optional periodic SQL counter/rate flush interval (seconds) when `metadata_changes_only = true`.
+    /// Set to `0` to keep counters/rates strictly out of MariaDB (TSDB/RRD only).
+    /// Setting e.g. `300` keeps LibreNMS UI traffic tables & SQL bandwidth alerts fresh with 5x fewer writes.
+    pub rate_flush_interval_secs: u64,
+    /// Emit batched LibreNMS `eventlog` entries for port status/speed/alias changes.
+    pub emit_eventlog: bool,
     /// Optional Laravel `APP_KEY` (e.g. `base64:...`) used to decrypt `secrets.data` on
     /// LibreNMS installations using `device_polling_methods` + `secrets`.
     pub app_key: String,
@@ -107,6 +113,8 @@ impl Default for DatabaseConfig {
             write_back_enabled: false,
             write_batch_size: 500,
             metadata_changes_only: true,
+            rate_flush_interval_secs: 0,
+            emit_eventlog: true,
             app_key: String::new(),
         }
     }

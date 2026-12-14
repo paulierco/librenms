@@ -2,12 +2,12 @@
 //! - Periodic read of enabled devices (SNMPv1/v2c/v3), ports, processors, and mempools into RAM
 //! - Supports both classic `devices` SNMP columns and modern `device_polling_methods` + encrypted `secrets`
 //! - Cached schema column/table checks via INFORMATION_SCHEMA at startup
-//! - Dirty-only batched multi-row SQL upserts & CASE-batched CPU/memory updates
+//! - Ghost-safe, deadlock-safe sorted `UPDATE ... INNER JOIN` batches + batched `eventlog` emission
 
 use crate::config::DatabaseConfig;
 use crate::models::{
     parse_numeric_oid, DeviceInventory, DirtyPortUpdate, MempoolInventory, MempoolSample,
-    PortInventory, ProcessorInventory, ProcessorSample, SnmpV3AuthAlgo, SnmpV3AuthLevel,
+    PortEvent, PortInventory, ProcessorInventory, ProcessorSample, SnmpV3AuthAlgo, SnmpV3AuthLevel,
     SnmpV3Credentials, SnmpV3PrivAlgo, SnmpVersion,
 };
 use aes::{Aes128, Aes256};
@@ -18,9 +18,10 @@ use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockDecryptMut, KeyIvInit};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
+use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions};
 use sqlx::{QueryBuilder, Row};
 use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use tracing::{debug, info, warn};
@@ -34,6 +35,13 @@ pub struct SchemaCapabilities {
     pub has_processors_table: bool,
     pub has_mempools_table: bool,
     pub mempools_has_polling_method: bool,
+    pub has_eventlog_table: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PortFlushReport {
+    pub ports_updated: usize,
+    pub events_written: usize,
 }
 
 pub struct LibreNmsDb {
@@ -44,9 +52,14 @@ pub struct LibreNmsDb {
 
 impl LibreNmsDb {
     pub async fn connect(cfg: DatabaseConfig) -> Result<Self> {
+        let connect_opts = MySqlConnectOptions::from_str(&cfg.url)
+            .context("invalid MariaDB/MySQL connection URL")?
+            .charset("utf8mb4")
+            .collation("utf8mb4_unicode_ci");
+
         let pool = MySqlPoolOptions::new()
             .max_connections(cfg.max_connections.max(1))
-            .connect(&cfg.url)
+            .connect_with(connect_opts)
             .await
             .context("failed to connect to LibreNMS MariaDB/MySQL")?;
 
@@ -58,6 +71,7 @@ impl LibreNmsDb {
             polling_methods_secrets = schema_caps.has_polling_methods_and_secrets,
             processors = schema_caps.has_processors_table,
             mempools = schema_caps.has_mempools_table,
+            eventlog = schema_caps.has_eventlog_table,
             "connected to LibreNMS database and cached schema capabilities"
         );
 
@@ -73,7 +87,7 @@ impl LibreNmsDb {
         let rows = sqlx::query(
             "SELECT TABLE_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS \
              WHERE TABLE_SCHEMA = DATABASE() \
-             AND TABLE_NAME IN ('devices', 'ports', 'processors', 'mempools', 'device_polling_methods', 'secrets')",
+             AND TABLE_NAME IN ('devices', 'ports', 'processors', 'mempools', 'eventlog', 'device_polling_methods', 'secrets')",
         )
         .fetch_all(pool)
         .await
@@ -106,6 +120,7 @@ impl LibreNmsDb {
             has_processors_table: by_table.contains_key("processors"),
             has_mempools_table: by_table.contains_key("mempools"),
             mempools_has_polling_method: mem_cols.is_some_and(|c| c.contains("polling_method")),
+            has_eventlog_table: by_table.contains_key("eventlog"),
         })
     }
 
@@ -589,171 +604,443 @@ impl LibreNmsDb {
         Ok(devices_by_id)
     }
 
-    /// Flush dirty port updates using batched multi-row `INSERT ... ON DUPLICATE KEY UPDATE`.
+    /// Flush dirty port updates using the configured default mode (`!metadata_changes_only`).
     pub async fn flush_port_updates(&self, updates: &[DirtyPortUpdate]) -> Result<usize> {
+        let report = self
+            .flush_port_updates_with_mode(updates, !self.cfg.metadata_changes_only)
+            .await?;
+        Ok(report.ports_updated)
+    }
+
+    /// Flush port updates via ghost-safe, deadlock-safe sorted `UPDATE ports p INNER JOIN (...) v`
+    /// plus batched `eventlog` entries for status/speed/alias transitions.
+    ///
+    /// - Rows are sorted by `port_id ASC` before chunking so InnoDB acquires PK locks in deterministic order.
+    /// - `INNER JOIN ... WHERE p.deleted = 0` guarantees deleted/removed ports never insert ghost rows.
+    /// - When `include_rates == false`, only metadata-dirty ports are updated (0 SQL writes for unchanged ports).
+    /// - When `include_rates == true`, counters, deltas, rates, and timestamps are also flushed for all ports.
+    pub async fn flush_port_updates_with_mode(
+        &self,
+        updates: &[DirtyPortUpdate],
+        include_rates: bool,
+    ) -> Result<PortFlushReport> {
         if !self.cfg.write_back_enabled || updates.is_empty() {
-            return Ok(0);
+            return Ok(PortFlushReport::default());
         }
 
-        let filtered: Vec<&DirtyPortUpdate> = if self.cfg.metadata_changes_only {
-            updates.iter().filter(|u| u.metadata_changed).collect()
-        } else {
-            updates.iter().collect()
-        };
+        // Deduplicate by port_id (last wins) and sort ascending for deadlock-free InnoDB PK locking
+        let mut by_port: HashMap<u32, &DirtyPortUpdate> = HashMap::with_capacity(updates.len());
+        for u in updates {
+            if include_rates || u.metadata_changed {
+                by_port.insert(u.port_id, u);
+            }
+        }
+        let mut filtered: Vec<&DirtyPortUpdate> = by_port.into_values().collect();
+        filtered.sort_unstable_by_key(|u| u.port_id);
 
-        if filtered.is_empty() {
-            return Ok(0);
+        let mut events: Vec<&PortEvent> = Vec::new();
+        if self.cfg.emit_eventlog && self.schema_caps.has_eventlog_table {
+            for u in updates {
+                if !u.events.is_empty() {
+                    events.extend(u.events.iter());
+                }
+            }
+            events.sort_unstable_by_key(|e| (e.port_id, e.device_id));
         }
 
-        let chunk_size = self.cfg.write_batch_size.clamp(1, 2000);
-        let mut written = 0usize;
+        if filtered.is_empty() && events.is_empty() {
+            return Ok(PortFlushReport::default());
+        }
+
+        // Stay well below MySQL/MariaDB's 65,535 prepared statement placeholder limit
+        let max_chunk = if include_rates { 1000 } else { 2000 };
+        let chunk_size = self.cfg.write_batch_size.clamp(1, max_chunk);
+        let mut ports_updated = 0usize;
 
         for chunk in filtered.chunks(chunk_size) {
-            if self.cfg.metadata_changes_only {
-                let mut qb = QueryBuilder::new(
-                    "INSERT INTO ports (port_id, ifOperStatus, ifOperStatus_prev, \
-                     ifAdminStatus, ifAdminStatus_prev, ifSpeed, ifSpeed_prev, ifAlias, \
-                     poll_time, poll_prev, poll_period) ",
-                );
-                qb.push_values(chunk, |mut b, u| {
-                    b.push_bind(u.port_id)
-                        .push_bind(&u.if_oper_status)
-                        .push_bind(&u.if_oper_status_prev)
-                        .push_bind(&u.if_admin_status)
-                        .push_bind(&u.if_admin_status_prev)
-                        .push_bind(u.if_speed.map(|v| v as i64))
-                        .push_bind(u.if_speed_prev.map(|v| v as i64))
-                        .push_bind(&u.if_alias)
-                        .push_bind(u.timestamp)
-                        .push_bind(u.prev_timestamp)
-                        .push_bind(u.poll_period);
-                });
-                qb.push(
-                    " ON DUPLICATE KEY UPDATE \
-                     ifOperStatus = COALESCE(VALUES(ifOperStatus), ifOperStatus), \
-                     ifOperStatus_prev = COALESCE(VALUES(ifOperStatus_prev), ifOperStatus_prev), \
-                     ifAdminStatus = COALESCE(VALUES(ifAdminStatus), ifAdminStatus), \
-                     ifAdminStatus_prev = COALESCE(VALUES(ifAdminStatus_prev), ifAdminStatus_prev), \
-                     ifSpeed = COALESCE(VALUES(ifSpeed), ifSpeed), \
-                     ifSpeed_prev = COALESCE(VALUES(ifSpeed_prev), ifSpeed_prev), \
-                     ifAlias = COALESCE(VALUES(ifAlias), ifAlias), \
-                     poll_time = VALUES(poll_time), \
-                     poll_prev = VALUES(poll_prev), \
-                     poll_period = VALUES(poll_period)",
-                );
-                qb.build().execute(&self.pool).await?;
+            let res = if !include_rates {
+                self.exec_ports_metadata_join_update(chunk).await?
             } else {
-                let include_discards = self.schema_caps.ports_has_in_discards
-                    && self.schema_caps.ports_has_out_discards;
-
-                let mut qb = QueryBuilder::new(if include_discards {
-                    "INSERT INTO ports (port_id, ifOperStatus, ifAdminStatus, ifSpeed, ifAlias, \
-                     ifInOctets, ifInOctets_prev, ifInOctets_delta, ifInOctets_rate, \
-                     ifOutOctets, ifOutOctets_prev, ifOutOctets_delta, ifOutOctets_rate, \
-                     ifInErrors, ifInErrors_prev, ifInErrors_delta, ifInErrors_rate, \
-                     ifOutErrors, ifOutErrors_prev, ifOutErrors_delta, ifOutErrors_rate, \
-                     ifInUcastPkts, ifInUcastPkts_prev, ifInUcastPkts_delta, ifInUcastPkts_rate, \
-                     ifOutUcastPkts, ifOutUcastPkts_prev, ifOutUcastPkts_delta, ifOutUcastPkts_rate, \
-                     ifInDiscards, ifOutDiscards, poll_time, poll_prev, poll_period) "
-                } else {
-                    "INSERT INTO ports (port_id, ifOperStatus, ifAdminStatus, ifSpeed, ifAlias, \
-                     ifInOctets, ifInOctets_prev, ifInOctets_delta, ifInOctets_rate, \
-                     ifOutOctets, ifOutOctets_prev, ifOutOctets_delta, ifOutOctets_rate, \
-                     ifInErrors, ifInErrors_prev, ifInErrors_delta, ifInErrors_rate, \
-                     ifOutErrors, ifOutErrors_prev, ifOutErrors_delta, ifOutErrors_rate, \
-                     ifInUcastPkts, ifInUcastPkts_prev, ifInUcastPkts_delta, ifInUcastPkts_rate, \
-                     ifOutUcastPkts, ifOutUcastPkts_prev, ifOutUcastPkts_delta, ifOutUcastPkts_rate, \
-                     poll_time, poll_prev, poll_period) "
-                });
-
-                qb.push_values(chunk, |mut b, u| {
-                    b.push_bind(u.port_id)
-                        .push_bind(&u.if_oper_status)
-                        .push_bind(&u.if_admin_status)
-                        .push_bind(u.if_speed.map(|v| v as i64))
-                        .push_bind(&u.if_alias)
-                        .push_bind(u.in_octets)
-                        .push_bind(u.in_octets_prev)
-                        .push_bind(u.in_octets_delta)
-                        .push_bind(u.in_octets_rate)
-                        .push_bind(u.out_octets)
-                        .push_bind(u.out_octets_prev)
-                        .push_bind(u.out_octets_delta)
-                        .push_bind(u.out_octets_rate)
-                        .push_bind(u.in_errors)
-                        .push_bind(u.in_errors_prev)
-                        .push_bind(u.in_errors_delta)
-                        .push_bind(u.in_errors_rate)
-                        .push_bind(u.out_errors)
-                        .push_bind(u.out_errors_prev)
-                        .push_bind(u.out_errors_delta)
-                        .push_bind(u.out_errors_rate)
-                        .push_bind(u.in_ucast_pkts)
-                        .push_bind(u.in_ucast_pkts_prev)
-                        .push_bind(u.in_ucast_pkts_delta)
-                        .push_bind(u.in_ucast_pkts_rate)
-                        .push_bind(u.out_ucast_pkts)
-                        .push_bind(u.out_ucast_pkts_prev)
-                        .push_bind(u.out_ucast_pkts_delta)
-                        .push_bind(u.out_ucast_pkts_rate);
-                    if include_discards {
-                        b.push_bind(u.in_discards).push_bind(u.out_discards);
-                    }
-                    b.push_bind(u.timestamp)
-                        .push_bind(u.prev_timestamp)
-                        .push_bind(u.poll_period);
-                });
-
-                qb.push(
-                    " ON DUPLICATE KEY UPDATE \
-                     ifOperStatus = COALESCE(VALUES(ifOperStatus), ifOperStatus), \
-                     ifAdminStatus = COALESCE(VALUES(ifAdminStatus), ifAdminStatus), \
-                     ifSpeed = COALESCE(VALUES(ifSpeed), ifSpeed), \
-                     ifAlias = COALESCE(VALUES(ifAlias), ifAlias), \
-                     ifInOctets = VALUES(ifInOctets), ifInOctets_prev = VALUES(ifInOctets_prev), \
-                     ifInOctets_delta = VALUES(ifInOctets_delta), ifInOctets_rate = VALUES(ifInOctets_rate), \
-                     ifOutOctets = VALUES(ifOutOctets), ifOutOctets_prev = VALUES(ifOutOctets_prev), \
-                     ifOutOctets_delta = VALUES(ifOutOctets_delta), ifOutOctets_rate = VALUES(ifOutOctets_rate), \
-                     ifInErrors = VALUES(ifInErrors), ifInErrors_prev = VALUES(ifInErrors_prev), \
-                     ifInErrors_delta = VALUES(ifInErrors_delta), ifInErrors_rate = VALUES(ifInErrors_rate), \
-                     ifOutErrors = VALUES(ifOutErrors), ifOutErrors_prev = VALUES(ifOutErrors_prev), \
-                     ifOutErrors_delta = VALUES(ifOutErrors_delta), ifOutErrors_rate = VALUES(ifOutErrors_rate), \
-                     ifInUcastPkts = VALUES(ifInUcastPkts), ifInUcastPkts_prev = VALUES(ifInUcastPkts_prev), \
-                     ifInUcastPkts_delta = VALUES(ifInUcastPkts_delta), ifInUcastPkts_rate = VALUES(ifInUcastPkts_rate), \
-                     ifOutUcastPkts = VALUES(ifOutUcastPkts), ifOutUcastPkts_prev = VALUES(ifOutUcastPkts_prev), \
-                     ifOutUcastPkts_delta = VALUES(ifOutUcastPkts_delta), ifOutUcastPkts_rate = VALUES(ifOutUcastPkts_rate), ",
-                );
-                if include_discards {
-                    qb.push(
-                        "ifInDiscards = VALUES(ifInDiscards), ifOutDiscards = VALUES(ifOutDiscards), ",
-                    );
-                }
-                qb.push(
-                    "poll_time = VALUES(poll_time), poll_prev = VALUES(poll_prev), \
-                     poll_period = VALUES(poll_period)",
-                );
-                qb.build().execute(&self.pool).await?;
-            }
-            written += chunk.len();
+                self.exec_ports_full_join_update(chunk).await?
+            };
+            ports_updated += res.rows_affected() as usize;
         }
 
+        let events_written = if !events.is_empty() {
+            self.flush_port_events_refs(&events).await?
+        } else {
+            0
+        };
+
         debug!(
-            written,
-            total = updates.len(),
-            "flushed batched port updates to MariaDB"
+            ports_updated,
+            events_written,
+            include_rates,
+            candidates = filtered.len(),
+            "flushed sorted ghost-safe port updates to MariaDB"
         );
+        Ok(PortFlushReport {
+            ports_updated,
+            events_written,
+        })
+    }
+
+    async fn exec_ports_metadata_join_update(
+        &self,
+        chunk: &[&DirtyPortUpdate],
+    ) -> Result<sqlx::mysql::MySqlQueryResult> {
+        let mut qb = QueryBuilder::new("UPDATE ports p INNER JOIN (");
+        for (idx, u) in chunk.iter().enumerate() {
+            if idx == 0 {
+                qb.push("SELECT CAST(")
+                    .push_bind(u.port_id)
+                    .push(" AS UNSIGNED) AS port_id, CAST(")
+                    .push_bind(&u.if_oper_status)
+                    .push(" AS CHAR(16)) AS ifOperStatus, CAST(")
+                    .push_bind(&u.if_oper_status_prev)
+                    .push(" AS CHAR(16)) AS ifOperStatus_prev, CAST(")
+                    .push_bind(&u.if_admin_status)
+                    .push(" AS CHAR(16)) AS ifAdminStatus, CAST(")
+                    .push_bind(&u.if_admin_status_prev)
+                    .push(" AS CHAR(16)) AS ifAdminStatus_prev, CAST(")
+                    .push_bind(u.if_speed.map(|v| v as i64))
+                    .push(" AS SIGNED) AS ifSpeed, CAST(")
+                    .push_bind(u.if_speed_prev.map(|v| v as i64))
+                    .push(" AS SIGNED) AS ifSpeed_prev, CAST(")
+                    .push_bind(&u.if_alias)
+                    .push(" AS CHAR(255)) AS ifAlias, CAST(")
+                    .push_bind(u.timestamp)
+                    .push(" AS UNSIGNED) AS poll_time, CAST(")
+                    .push_bind(u.prev_timestamp)
+                    .push(" AS UNSIGNED) AS poll_prev, CAST(")
+                    .push_bind(u.poll_period)
+                    .push(" AS UNSIGNED) AS poll_period");
+            } else {
+                qb.push(" UNION ALL SELECT ")
+                    .push_bind(u.port_id)
+                    .push(", ")
+                    .push_bind(&u.if_oper_status)
+                    .push(", ")
+                    .push_bind(&u.if_oper_status_prev)
+                    .push(", ")
+                    .push_bind(&u.if_admin_status)
+                    .push(", ")
+                    .push_bind(&u.if_admin_status_prev)
+                    .push(", ")
+                    .push_bind(u.if_speed.map(|v| v as i64))
+                    .push(", ")
+                    .push_bind(u.if_speed_prev.map(|v| v as i64))
+                    .push(", ")
+                    .push_bind(&u.if_alias)
+                    .push(", ")
+                    .push_bind(u.timestamp)
+                    .push(", ")
+                    .push_bind(u.prev_timestamp)
+                    .push(", ")
+                    .push_bind(u.poll_period);
+            }
+        }
+        qb.push(
+            ") v ON p.port_id = v.port_id SET \
+             p.ifOperStatus = COALESCE(v.ifOperStatus, p.ifOperStatus), \
+             p.ifOperStatus_prev = COALESCE(v.ifOperStatus_prev, p.ifOperStatus_prev), \
+             p.ifAdminStatus = COALESCE(v.ifAdminStatus, p.ifAdminStatus), \
+             p.ifAdminStatus_prev = COALESCE(v.ifAdminStatus_prev, p.ifAdminStatus_prev), \
+             p.ifSpeed = COALESCE(v.ifSpeed, p.ifSpeed), \
+             p.ifSpeed_prev = COALESCE(v.ifSpeed_prev, p.ifSpeed_prev), \
+             p.ifAlias = COALESCE(v.ifAlias, p.ifAlias), \
+             p.poll_time = v.poll_time, \
+             p.poll_prev = COALESCE(v.poll_prev, p.poll_prev), \
+             p.poll_period = COALESCE(v.poll_period, p.poll_period) \
+             WHERE p.deleted = 0",
+        );
+        Ok(qb.build().execute(&self.pool).await?)
+    }
+
+    async fn exec_ports_full_join_update(
+        &self,
+        chunk: &[&DirtyPortUpdate],
+    ) -> Result<sqlx::mysql::MySqlQueryResult> {
+        let include_discards =
+            self.schema_caps.ports_has_in_discards && self.schema_caps.ports_has_out_discards;
+
+        let mut qb = QueryBuilder::new("UPDATE ports p INNER JOIN (");
+        for (idx, u) in chunk.iter().enumerate() {
+            if idx == 0 {
+                qb.push("SELECT CAST(")
+                    .push_bind(u.port_id)
+                    .push(" AS UNSIGNED) AS port_id, CAST(")
+                    .push_bind(&u.if_oper_status)
+                    .push(" AS CHAR(16)) AS ifOperStatus, CAST(")
+                    .push_bind(&u.if_oper_status_prev)
+                    .push(" AS CHAR(16)) AS ifOperStatus_prev, CAST(")
+                    .push_bind(&u.if_admin_status)
+                    .push(" AS CHAR(16)) AS ifAdminStatus, CAST(")
+                    .push_bind(&u.if_admin_status_prev)
+                    .push(" AS CHAR(16)) AS ifAdminStatus_prev, CAST(")
+                    .push_bind(u.if_speed.map(|v| v as i64))
+                    .push(" AS SIGNED) AS ifSpeed, CAST(")
+                    .push_bind(u.if_speed_prev.map(|v| v as i64))
+                    .push(" AS SIGNED) AS ifSpeed_prev, CAST(")
+                    .push_bind(&u.if_alias)
+                    .push(" AS CHAR(255)) AS ifAlias, CAST(")
+                    .push_bind(u.in_octets)
+                    .push(" AS UNSIGNED) AS ifInOctets, CAST(")
+                    .push_bind(u.in_octets_prev)
+                    .push(" AS UNSIGNED) AS ifInOctets_prev, CAST(")
+                    .push_bind(u.in_octets_delta)
+                    .push(" AS UNSIGNED) AS ifInOctets_delta, CAST(")
+                    .push_bind(u.in_octets_rate)
+                    .push(" AS UNSIGNED) AS ifInOctets_rate, CAST(")
+                    .push_bind(u.out_octets)
+                    .push(" AS UNSIGNED) AS ifOutOctets, CAST(")
+                    .push_bind(u.out_octets_prev)
+                    .push(" AS UNSIGNED) AS ifOutOctets_prev, CAST(")
+                    .push_bind(u.out_octets_delta)
+                    .push(" AS UNSIGNED) AS ifOutOctets_delta, CAST(")
+                    .push_bind(u.out_octets_rate)
+                    .push(" AS UNSIGNED) AS ifOutOctets_rate, CAST(")
+                    .push_bind(u.in_errors)
+                    .push(" AS UNSIGNED) AS ifInErrors, CAST(")
+                    .push_bind(u.in_errors_prev)
+                    .push(" AS UNSIGNED) AS ifInErrors_prev, CAST(")
+                    .push_bind(u.in_errors_delta)
+                    .push(" AS UNSIGNED) AS ifInErrors_delta, CAST(")
+                    .push_bind(u.in_errors_rate)
+                    .push(" AS UNSIGNED) AS ifInErrors_rate, CAST(")
+                    .push_bind(u.out_errors)
+                    .push(" AS UNSIGNED) AS ifOutErrors, CAST(")
+                    .push_bind(u.out_errors_prev)
+                    .push(" AS UNSIGNED) AS ifOutErrors_prev, CAST(")
+                    .push_bind(u.out_errors_delta)
+                    .push(" AS UNSIGNED) AS ifOutErrors_delta, CAST(")
+                    .push_bind(u.out_errors_rate)
+                    .push(" AS UNSIGNED) AS ifOutErrors_rate, CAST(")
+                    .push_bind(u.in_ucast_pkts)
+                    .push(" AS UNSIGNED) AS ifInUcastPkts, CAST(")
+                    .push_bind(u.in_ucast_pkts_prev)
+                    .push(" AS UNSIGNED) AS ifInUcastPkts_prev, CAST(")
+                    .push_bind(u.in_ucast_pkts_delta)
+                    .push(" AS UNSIGNED) AS ifInUcastPkts_delta, CAST(")
+                    .push_bind(u.in_ucast_pkts_rate)
+                    .push(" AS UNSIGNED) AS ifInUcastPkts_rate, CAST(")
+                    .push_bind(u.out_ucast_pkts)
+                    .push(" AS UNSIGNED) AS ifOutUcastPkts, CAST(")
+                    .push_bind(u.out_ucast_pkts_prev)
+                    .push(" AS UNSIGNED) AS ifOutUcastPkts_prev, CAST(")
+                    .push_bind(u.out_ucast_pkts_delta)
+                    .push(" AS UNSIGNED) AS ifOutUcastPkts_delta, CAST(")
+                    .push_bind(u.out_ucast_pkts_rate)
+                    .push(" AS UNSIGNED) AS ifOutUcastPkts_rate");
+                if include_discards {
+                    qb.push(", CAST(")
+                        .push_bind(u.in_discards)
+                        .push(" AS UNSIGNED) AS ifInDiscards, CAST(")
+                        .push_bind(u.out_discards)
+                        .push(" AS UNSIGNED) AS ifOutDiscards");
+                }
+                qb.push(", CAST(")
+                    .push_bind(u.timestamp)
+                    .push(" AS UNSIGNED) AS poll_time, CAST(")
+                    .push_bind(u.prev_timestamp)
+                    .push(" AS UNSIGNED) AS poll_prev, CAST(")
+                    .push_bind(u.poll_period)
+                    .push(" AS UNSIGNED) AS poll_period");
+            } else {
+                qb.push(" UNION ALL SELECT ")
+                    .push_bind(u.port_id)
+                    .push(", ")
+                    .push_bind(&u.if_oper_status)
+                    .push(", ")
+                    .push_bind(&u.if_oper_status_prev)
+                    .push(", ")
+                    .push_bind(&u.if_admin_status)
+                    .push(", ")
+                    .push_bind(&u.if_admin_status_prev)
+                    .push(", ")
+                    .push_bind(u.if_speed.map(|v| v as i64))
+                    .push(", ")
+                    .push_bind(u.if_speed_prev.map(|v| v as i64))
+                    .push(", ")
+                    .push_bind(&u.if_alias)
+                    .push(", ")
+                    .push_bind(u.in_octets)
+                    .push(", ")
+                    .push_bind(u.in_octets_prev)
+                    .push(", ")
+                    .push_bind(u.in_octets_delta)
+                    .push(", ")
+                    .push_bind(u.in_octets_rate)
+                    .push(", ")
+                    .push_bind(u.out_octets)
+                    .push(", ")
+                    .push_bind(u.out_octets_prev)
+                    .push(", ")
+                    .push_bind(u.out_octets_delta)
+                    .push(", ")
+                    .push_bind(u.out_octets_rate)
+                    .push(", ")
+                    .push_bind(u.in_errors)
+                    .push(", ")
+                    .push_bind(u.in_errors_prev)
+                    .push(", ")
+                    .push_bind(u.in_errors_delta)
+                    .push(", ")
+                    .push_bind(u.in_errors_rate)
+                    .push(", ")
+                    .push_bind(u.out_errors)
+                    .push(", ")
+                    .push_bind(u.out_errors_prev)
+                    .push(", ")
+                    .push_bind(u.out_errors_delta)
+                    .push(", ")
+                    .push_bind(u.out_errors_rate)
+                    .push(", ")
+                    .push_bind(u.in_ucast_pkts)
+                    .push(", ")
+                    .push_bind(u.in_ucast_pkts_prev)
+                    .push(", ")
+                    .push_bind(u.in_ucast_pkts_delta)
+                    .push(", ")
+                    .push_bind(u.in_ucast_pkts_rate)
+                    .push(", ")
+                    .push_bind(u.out_ucast_pkts)
+                    .push(", ")
+                    .push_bind(u.out_ucast_pkts_prev)
+                    .push(", ")
+                    .push_bind(u.out_ucast_pkts_delta)
+                    .push(", ")
+                    .push_bind(u.out_ucast_pkts_rate);
+                if include_discards {
+                    qb.push(", ")
+                        .push_bind(u.in_discards)
+                        .push(", ")
+                        .push_bind(u.out_discards);
+                }
+                qb.push(", ")
+                    .push_bind(u.timestamp)
+                    .push(", ")
+                    .push_bind(u.prev_timestamp)
+                    .push(", ")
+                    .push_bind(u.poll_period);
+            }
+        }
+        qb.push(
+            ") v ON p.port_id = v.port_id SET \
+             p.ifOperStatus = COALESCE(v.ifOperStatus, p.ifOperStatus), \
+             p.ifOperStatus_prev = COALESCE(v.ifOperStatus_prev, p.ifOperStatus_prev), \
+             p.ifAdminStatus = COALESCE(v.ifAdminStatus, p.ifAdminStatus), \
+             p.ifAdminStatus_prev = COALESCE(v.ifAdminStatus_prev, p.ifAdminStatus_prev), \
+             p.ifSpeed = COALESCE(v.ifSpeed, p.ifSpeed), \
+             p.ifSpeed_prev = COALESCE(v.ifSpeed_prev, p.ifSpeed_prev), \
+             p.ifAlias = COALESCE(v.ifAlias, p.ifAlias), \
+             p.ifInOctets = COALESCE(v.ifInOctets, p.ifInOctets), \
+             p.ifInOctets_prev = COALESCE(v.ifInOctets_prev, p.ifInOctets_prev), \
+             p.ifInOctets_delta = COALESCE(v.ifInOctets_delta, p.ifInOctets_delta), \
+             p.ifInOctets_rate = COALESCE(v.ifInOctets_rate, p.ifInOctets_rate), \
+             p.ifOutOctets = COALESCE(v.ifOutOctets, p.ifOutOctets), \
+             p.ifOutOctets_prev = COALESCE(v.ifOutOctets_prev, p.ifOutOctets_prev), \
+             p.ifOutOctets_delta = COALESCE(v.ifOutOctets_delta, p.ifOutOctets_delta), \
+             p.ifOutOctets_rate = COALESCE(v.ifOutOctets_rate, p.ifOutOctets_rate), \
+             p.ifInErrors = COALESCE(v.ifInErrors, p.ifInErrors), \
+             p.ifInErrors_prev = COALESCE(v.ifInErrors_prev, p.ifInErrors_prev), \
+             p.ifInErrors_delta = COALESCE(v.ifInErrors_delta, p.ifInErrors_delta), \
+             p.ifInErrors_rate = COALESCE(v.ifInErrors_rate, p.ifInErrors_rate), \
+             p.ifOutErrors = COALESCE(v.ifOutErrors, p.ifOutErrors), \
+             p.ifOutErrors_prev = COALESCE(v.ifOutErrors_prev, p.ifOutErrors_prev), \
+             p.ifOutErrors_delta = COALESCE(v.ifOutErrors_delta, p.ifOutErrors_delta), \
+             p.ifOutErrors_rate = COALESCE(v.ifOutErrors_rate, p.ifOutErrors_rate), \
+             p.ifInUcastPkts = COALESCE(v.ifInUcastPkts, p.ifInUcastPkts), \
+             p.ifInUcastPkts_prev = COALESCE(v.ifInUcastPkts_prev, p.ifInUcastPkts_prev), \
+             p.ifInUcastPkts_delta = COALESCE(v.ifInUcastPkts_delta, p.ifInUcastPkts_delta), \
+             p.ifInUcastPkts_rate = COALESCE(v.ifInUcastPkts_rate, p.ifInUcastPkts_rate), \
+             p.ifOutUcastPkts = COALESCE(v.ifOutUcastPkts, p.ifOutUcastPkts), \
+             p.ifOutUcastPkts_prev = COALESCE(v.ifOutUcastPkts_prev, p.ifOutUcastPkts_prev), \
+             p.ifOutUcastPkts_delta = COALESCE(v.ifOutUcastPkts_delta, p.ifOutUcastPkts_delta), \
+             p.ifOutUcastPkts_rate = COALESCE(v.ifOutUcastPkts_rate, p.ifOutUcastPkts_rate), ",
+        );
+        if include_discards {
+            qb.push(
+                "p.ifInDiscards = COALESCE(v.ifInDiscards, p.ifInDiscards), \
+                 p.ifOutDiscards = COALESCE(v.ifOutDiscards, p.ifOutDiscards), ",
+            );
+        }
+        qb.push(
+            "p.poll_time = v.poll_time, \
+             p.poll_prev = COALESCE(v.poll_prev, p.poll_prev), \
+             p.poll_period = COALESCE(v.poll_period, p.poll_period) \
+             WHERE p.deleted = 0",
+        );
+        Ok(qb.build().execute(&self.pool).await?)
+    }
+
+    /// Flush batched LibreNMS `eventlog` entries for port status/speed/alias changes.
+    /// Joins against `ports WHERE deleted = 0` so deleted/removed ports never emit orphan events.
+    pub async fn flush_port_events(&self, events: &[PortEvent]) -> Result<usize> {
+        let refs: Vec<&PortEvent> = events.iter().collect();
+        self.flush_port_events_refs(&refs).await
+    }
+
+    async fn flush_port_events_refs(&self, events: &[&PortEvent]) -> Result<usize> {
+        if !self.cfg.write_back_enabled
+            || !self.cfg.emit_eventlog
+            || !self.schema_caps.has_eventlog_table
+            || events.is_empty()
+        {
+            return Ok(0);
+        }
+
+        let chunk_size = self.cfg.write_batch_size.clamp(1, 1000);
+        let mut written = 0usize;
+
+        for chunk in events.chunks(chunk_size) {
+            let mut qb = QueryBuilder::new(
+                "INSERT INTO eventlog (device_id, datetime, message, type, reference, username, severity) \
+                 SELECT v.device_id, NOW(), v.message, 'interface', CAST(v.port_id AS CHAR(64)), '', v.severity \
+                 FROM (",
+            );
+            for (idx, e) in chunk.iter().enumerate() {
+                if idx == 0 {
+                    qb.push("SELECT CAST(")
+                        .push_bind(e.device_id)
+                        .push(" AS UNSIGNED) AS device_id, CAST(")
+                        .push_bind(e.port_id)
+                        .push(" AS UNSIGNED) AS port_id, CAST(")
+                        .push_bind(&e.message)
+                        .push(" AS CHAR(512)) AS message, CAST(")
+                        .push_bind(e.severity)
+                        .push(" AS SIGNED) AS severity");
+                } else {
+                    qb.push(" UNION ALL SELECT ")
+                        .push_bind(e.device_id)
+                        .push(", ")
+                        .push_bind(e.port_id)
+                        .push(", ")
+                        .push_bind(&e.message)
+                        .push(", ")
+                        .push_bind(e.severity);
+                }
+            }
+            qb.push(") v INNER JOIN ports p ON p.port_id = v.port_id AND p.deleted = 0");
+            let res = qb.build().execute(&self.pool).await?;
+            written += res.rows_affected() as usize;
+        }
+
+        debug!(written, "flushed batched port eventlog entries to MariaDB");
         Ok(written)
     }
 
-    /// Flush polled CPU usage to LibreNMS `processors` via strict-mode-safe batched `CASE` updates.
+    /// Flush polled CPU usage to LibreNMS `processors` via sorted strict-mode-safe batched `CASE` updates.
     pub async fn flush_processor_updates(&self, samples: &[ProcessorSample]) -> Result<usize> {
         if !self.cfg.write_back_enabled || !self.schema_caps.has_processors_table {
             return Ok(0);
         }
-        let valid: Vec<&ProcessorSample> = samples.iter().filter(|s| s.usage.is_some()).collect();
+        let mut valid: Vec<&ProcessorSample> =
+            samples.iter().filter(|s| s.usage.is_some()).collect();
         if valid.is_empty() {
             return Ok(0);
         }
+        valid.sort_unstable_by_key(|s| s.processor_id);
 
         let chunk_size = self.cfg.write_batch_size.clamp(1, 1000);
         let mut written = 0usize;
@@ -774,15 +1061,15 @@ impl LibreNmsDb {
                 sep.push_bind(s.processor_id);
             }
             qb.push(")");
-            qb.build().execute(&self.pool).await?;
-            written += chunk.len();
+            let res = qb.build().execute(&self.pool).await?;
+            written += res.rows_affected() as usize;
         }
 
         debug!(written, "flushed batched processor updates to MariaDB");
         Ok(written)
     }
 
-    /// Flush polled memory usage to LibreNMS `mempools` via strict-mode-safe batched `CASE` updates.
+    /// Flush polled memory usage to LibreNMS `mempools` via sorted strict-mode-safe batched `CASE` updates.
     pub async fn flush_mempool_updates(&self, samples: &[MempoolSample]) -> Result<usize> {
         if !self.cfg.write_back_enabled
             || !self.schema_caps.has_mempools_table
@@ -790,11 +1077,13 @@ impl LibreNmsDb {
         {
             return Ok(0);
         }
+        let mut sorted: Vec<&MempoolSample> = samples.iter().collect();
+        sorted.sort_unstable_by_key(|s| s.mempool_id);
 
         let chunk_size = self.cfg.write_batch_size.clamp(1, 500);
         let mut written = 0usize;
 
-        for chunk in samples.chunks(chunk_size) {
+        for chunk in sorted.chunks(chunk_size) {
             let mut qb = QueryBuilder::new("UPDATE mempools SET mempool_perc = CASE mempool_id ");
             for s in chunk {
                 qb.push("WHEN ")
@@ -833,8 +1122,8 @@ impl LibreNmsDb {
                 sep.push_bind(s.mempool_id);
             }
             qb.push(")");
-            qb.build().execute(&self.pool).await?;
-            written += chunk.len();
+            let res = qb.build().execute(&self.pool).await?;
+            written += res.rows_affected() as usize;
         }
 
         debug!(written, "flushed batched mempool updates to MariaDB");

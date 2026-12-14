@@ -48,12 +48,18 @@ max_retries = 2
 # MariaDB / MySQL connection URI (or set LIBRENMS_DB_URL env var)
 url = "mysql://librenms:CHANGE_ME@127.0.0.1:3306/librenms"
 max_connections = 8
-# Write dirty-only batched port status/counter updates back to MariaDB
+# Write ghost-safe sorted batched port/CPU/memory updates back to MariaDB
 write_back_enabled = false
-# Number of rows per multi-row INSERT ... ON DUPLICATE KEY UPDATE batch
+# Number of rows per sorted UPDATE ... INNER JOIN batch
 write_batch_size = 500
-# Only update MariaDB ports rows when status/speed/alias changes (never write raw counters to SQL)
+# Only update MariaDB ports rows when status/speed/alias changes (never write raw counters every cycle)
 metadata_changes_only = true
+# Optional periodic SQL counter/rate flush interval (seconds) when metadata_changes_only = true.
+# 0 = keep counters/rates strictly in rrdcached/TSDB; 300 = refresh SQL traffic rates every 5 minutes
+# so LibreNMS UI port traffic tables and SQL bandwidth alerts stay current with 5x fewer SQL writes.
+rate_flush_interval_secs = 0
+# Emit batched LibreNMS eventlog rows for port status/speed/alias changes (ghost-safe against deleted ports)
+emit_eventlog = true
 # Optional Laravel APP_KEY (e.g. "base64:...") required only on LibreNMS schemas that store
 # SNMP credentials in the encrypted `secrets` table instead of `devices`.
 # Can also be passed via LIBRENMS_APP_KEY or APP_KEY environment variable.

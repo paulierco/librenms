@@ -2,8 +2,9 @@ use flate2::read::GzDecoder;
 use librenms_fast_poller::config::{Config, RrdcachedConfig, TsdbConfig};
 use librenms_fast_poller::models::{
     compute_dirty_update, compute_mempool_usage, compute_processor_usage, counter_delta,
-    DeviceInventory, MempoolInventory, PingResult, PortInventory, PortSample, ProcessorInventory,
-    SnmpV3AuthAlgo, SnmpV3AuthLevel, SnmpV3Credentials, SnmpV3PrivAlgo, SnmpVersion,
+    format_si_bps, CachedPortState, DeviceInventory, MempoolInventory, PingResult, PortInventory,
+    PortSample, ProcessorInventory, SnmpV3AuthAlgo, SnmpV3AuthLevel, SnmpV3Credentials,
+    SnmpV3PrivAlgo, SnmpVersion,
 };
 use librenms_fast_poller::sink::influx::{format_mempool_line, format_processor_line, TsdbSink};
 use librenms_fast_poller::sink::rrdcached::RrdcachedSink;
@@ -736,10 +737,70 @@ async fn rrdcached_sink_drains_item_errors_cleanly() {
 }
 
 #[test]
+fn port_event_generation_and_si_speed_formatting() {
+    assert_eq!(format_si_bps(100_000_000), "100 Mbps");
+    assert_eq!(format_si_bps(1_000_000_000), "1 Gbps");
+    assert_eq!(format_si_bps(10_000_000_000), "10 Gbps");
+    assert_eq!(format_si_bps(2_500_000_000), "2.50 Gbps");
+
+    let prev = CachedPortState {
+        timestamp: 1_750_000_000,
+        if_oper_status: Some("down".into()),
+        if_admin_status: Some("up".into()),
+        if_speed: Some(1_000_000_000),
+        if_alias: Some("Old-Link".into()),
+        in_octets: Some(1000),
+        out_octets: Some(2000),
+        in_errors: Some(0),
+        out_errors: Some(0),
+        in_ucast_pkts: Some(10),
+        out_ucast_pkts: Some(20),
+        in_discards: Some(0),
+        out_discards: Some(0),
+    };
+
+    let changed = PortSample {
+        device_id: 7,
+        port_id: 1001,
+        hostname: "sw01.lab".into(),
+        if_index: 1,
+        if_name: "Et1/1".into(),
+        timestamp: 1_750_000_060,
+        if_oper_status: Some("up".into()),
+        if_admin_status: Some("up".into()),
+        if_speed: Some(10_000_000_000),
+        if_alias: Some("Core-Uplink".into()),
+        in_octets: Some(61_000),
+        out_octets: Some(122_000),
+        is_hc_octets: true,
+        ..Default::default()
+    };
+
+    let (upd, state_after) = compute_dirty_update(Some(&prev), &changed);
+    assert!(upd.metadata_changed);
+    assert_eq!(upd.events.len(), 3);
+    assert_eq!(upd.events[0].message, "ifOperStatus: down -> up");
+    assert_eq!(upd.events[1].message, "ifSpeed: 1 Gbps -> 10 Gbps");
+    assert_eq!(upd.events[2].message, "ifAlias: Old-Link -> Core-Uplink");
+    assert_eq!(upd.in_octets_rate, Some(1_000));
+    assert_eq!(upd.out_octets_rate, Some(2_000));
+
+    // Subsequent cycle with identical metadata emits 0 events and metadata_changed = false
+    let mut unchanged = changed.clone();
+    unchanged.timestamp += 60;
+    unchanged.in_octets = Some(121_000);
+    let (upd2, _) = compute_dirty_update(Some(&state_after), &unchanged);
+    assert!(!upd2.metadata_changed);
+    assert!(upd2.events.is_empty());
+}
+
+#[test]
 fn example_config_parses_and_validates() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.toml");
     let cfg = Config::load(&path).expect("config.example.toml must parse and validate");
     assert_eq!(cfg.polling.snmp_interval_secs, 60);
     assert_eq!(cfg.polling.icmp_interval_secs, 15);
     assert!(cfg.database.metadata_changes_only);
+    assert_eq!(cfg.database.rate_flush_interval_secs, 0);
+    assert!(cfg.database.emit_eventlog);
 }

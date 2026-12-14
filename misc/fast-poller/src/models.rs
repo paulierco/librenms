@@ -543,14 +543,46 @@ pub struct CachedPortState {
     pub out_discards: Option<u64>,
 }
 
-/// Dirty row ready for batched multi-row SQL upsert into LibreNMS `ports`.
+/// LibreNMS `eventlog` row generated when a port's status, speed, or alias changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortEvent {
+    pub device_id: u32,
+    pub port_id: u32,
+    pub message: String,
+    /// Matches `LibreNMS\Enum\Severity` (`3` = Notice, `4` = Warning).
+    pub severity: i8,
+}
+
+/// Format an interface speed in bps using SI units (matching `LibreNMS\Util\Number::formatSi`).
+pub fn format_si_bps(bps: u64) -> String {
+    const UNITS: &[(u64, &str)] = &[
+        (1_000_000_000_000, "Tbps"),
+        (1_000_000_000, "Gbps"),
+        (1_000_000, "Mbps"),
+        (1_000, "kbps"),
+    ];
+    for &(divisor, suffix) in UNITS {
+        if bps >= divisor {
+            let val = bps as f64 / divisor as f64;
+            if (val - val.round()).abs() < 1e-6 {
+                return format!("{} {suffix}", val.round() as u64);
+            }
+            return format!("{val:.2} {suffix}");
+        }
+    }
+    format!("{bps} bps")
+}
+
+/// Dirty row ready for ghost-safe sorted batched SQL `UPDATE ... INNER JOIN` on LibreNMS `ports`.
 #[derive(Debug, Clone)]
 pub struct DirtyPortUpdate {
+    pub device_id: u32,
     pub port_id: u32,
     pub timestamp: u32,
     pub prev_timestamp: Option<u32>,
     pub poll_period: Option<u32>,
     pub metadata_changed: bool,
+    pub events: Vec<PortEvent>,
     pub if_oper_status: Option<String>,
     pub if_oper_status_prev: Option<String>,
     pub if_admin_status: Option<String>,
@@ -626,6 +658,50 @@ pub fn compute_dirty_update(
         }
     };
 
+    let mut events = Vec::new();
+    if let Some(p) = prev {
+        if let (Some(old), Some(new)) = (&p.if_oper_status, &sample.if_oper_status) {
+            if old != new {
+                events.push(PortEvent {
+                    device_id: sample.device_id,
+                    port_id: sample.port_id,
+                    message: format!("ifOperStatus: {old} -> {new}"),
+                    severity: 3, // Severity::Notice
+                });
+            }
+        }
+        if let (Some(old), Some(new)) = (&p.if_admin_status, &sample.if_admin_status) {
+            if old != new {
+                events.push(PortEvent {
+                    device_id: sample.device_id,
+                    port_id: sample.port_id,
+                    message: format!("ifAdminStatus: {old} -> {new}"),
+                    severity: 3,
+                });
+            }
+        }
+        if let (Some(old), Some(new)) = (p.if_speed, sample.if_speed) {
+            if old != new {
+                events.push(PortEvent {
+                    device_id: sample.device_id,
+                    port_id: sample.port_id,
+                    message: format!("ifSpeed: {} -> {}", format_si_bps(old), format_si_bps(new)),
+                    severity: 3,
+                });
+            }
+        }
+        if let (Some(old), Some(new)) = (&p.if_alias, &sample.if_alias) {
+            if old != new {
+                events.push(PortEvent {
+                    device_id: sample.device_id,
+                    port_id: sample.port_id,
+                    message: format!("ifAlias: {old} -> {new}"),
+                    severity: 3,
+                });
+            }
+        }
+    }
+
     let rate = |delta: Option<u64>| -> Option<u64> {
         let d = delta?;
         let secs = period? as u64;
@@ -656,11 +732,13 @@ pub fn compute_dirty_update(
     );
 
     let update = DirtyPortUpdate {
+        device_id: sample.device_id,
         port_id: sample.port_id,
         timestamp: curr_ts,
         prev_timestamp: prev_ts,
         poll_period: period,
         metadata_changed,
+        events,
         if_oper_status: sample.if_oper_status.clone(),
         if_oper_status_prev: prev.and_then(|p| p.if_oper_status.clone()),
         if_admin_status: sample.if_admin_status.clone(),

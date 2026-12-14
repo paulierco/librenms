@@ -18,11 +18,51 @@ use crate::snmp::adaptive::{AdaptiveBounds, AdaptiveRegistry};
 use crate::snmp::{SnmpPollFeatures, SnmpPoller};
 use anyhow::Result;
 use dashmap::DashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tokio::time::MissedTickBehavior;
 use tracing::{error, info, warn};
+
+/// Decides per SNMP cycle whether MariaDB should receive full counter/rate columns
+/// (either because `metadata_changes_only = false` or because `rate_flush_interval_secs` elapsed).
+#[derive(Debug)]
+pub struct RateFlushGate {
+    metadata_changes_only: bool,
+    interval: Option<Duration>,
+    last_flush: Option<Instant>,
+}
+
+impl RateFlushGate {
+    pub fn new(metadata_changes_only: bool, rate_flush_interval_secs: u64) -> Self {
+        Self {
+            metadata_changes_only,
+            interval: (rate_flush_interval_secs > 0)
+                .then(|| Duration::from_secs(rate_flush_interval_secs)),
+            last_flush: None,
+        }
+    }
+
+    pub fn should_flush_rates(&mut self, now: Instant) -> bool {
+        if !self.metadata_changes_only {
+            return true;
+        }
+        let Some(interval) = self.interval else {
+            return false;
+        };
+        match self.last_flush {
+            None => {
+                self.last_flush = Some(now);
+                false
+            }
+            Some(prev) if now.saturating_duration_since(prev) >= interval => {
+                self.last_flush = Some(now);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+}
 
 pub struct FastPollerEngine {
     cfg: Config,
@@ -39,6 +79,8 @@ pub struct FastPollerEngine {
     icmp_up_state: Arc<DashMap<u32, bool>>,
     /// Previous per-port state in RAM for wrap-safe deltas & dirty-only SQL detection.
     port_state_cache: Arc<DashMap<u32, CachedPortState>>,
+    /// Tracks periodic SQL rate-flush cadence when `metadata_changes_only = true`.
+    rate_flush_gate: Mutex<RateFlushGate>,
 }
 
 impl FastPollerEngine {
@@ -91,6 +133,11 @@ impl FastPollerEngine {
             None
         };
 
+        let rate_flush_gate = Mutex::new(RateFlushGate::new(
+            cfg.database.metadata_changes_only,
+            cfg.database.rate_flush_interval_secs,
+        ));
+
         let engine = Self {
             cfg,
             db,
@@ -102,6 +149,7 @@ impl FastPollerEngine {
             inventory: Arc::new(RwLock::new(Vec::new())),
             icmp_up_state: Arc::new(DashMap::new()),
             port_state_cache: Arc::new(DashMap::new()),
+            rate_flush_gate,
         };
 
         engine.refresh_inventory().await?;
@@ -282,14 +330,28 @@ impl FastPollerEngine {
         }
 
         let mut db_written = 0usize;
+        let mut events_written = 0usize;
         let mut rrd_written = 0usize;
         let mut tsdb_written = 0usize;
+        let include_rates = self
+            .rate_flush_gate
+            .lock()
+            .expect("rate_flush_gate lock")
+            .should_flush_rates(Instant::now());
 
         if !self.cfg.general.dry_run {
             let db_fut = async {
                 let mut total = 0usize;
-                match self.db.flush_port_updates(&dirty_updates).await {
-                    Ok(n) => total += n,
+                let mut ev_total = 0usize;
+                match self
+                    .db
+                    .flush_port_updates_with_mode(&dirty_updates, include_rates)
+                    .await
+                {
+                    Ok(report) => {
+                        total += report.ports_updated;
+                        ev_total += report.events_written;
+                    }
                     Err(e) => error!("MariaDB batched port flush failed: {e:#}"),
                 }
                 match self.db.flush_processor_updates(&all_processors).await {
@@ -300,7 +362,7 @@ impl FastPollerEngine {
                     Ok(n) => total += n,
                     Err(e) => error!("MariaDB batched mempool flush failed: {e:#}"),
                 }
-                total
+                (total, ev_total)
             };
             let rrd_fut = async {
                 if let Some(rrd) = &self.rrdcached {
@@ -370,9 +432,10 @@ impl FastPollerEngine {
                 }
             };
 
-            let (db_n, rrd_n, tsdb_n, _redis_n) =
+            let ((db_n, ev_n), rrd_n, tsdb_n, _redis_n) =
                 tokio::join!(db_fut, rrd_fut, tsdb_fut, redis_fut);
             db_written = db_n;
+            events_written = ev_n;
             rrd_written = rrd_n;
             tsdb_written = tsdb_n;
         }
@@ -385,9 +448,11 @@ impl FastPollerEngine {
             processors_polled = all_processors.len(),
             mempools_polled = all_mempools.len(),
             metadata_dirty = metadata_dirty_count,
+            rate_flush = include_rates,
             snmp_packets = total_packets,
             snmp_retries = total_retries,
             db_written,
+            events_written,
             rrd_written,
             tsdb_written,
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -451,5 +516,34 @@ impl FastPollerEngine {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_flush_gate_respects_interval_and_mode() {
+        let t0 = Instant::now();
+
+        // Full mode: always flushes rates
+        let mut full = RateFlushGate::new(false, 0);
+        assert!(full.should_flush_rates(t0));
+        assert!(full.should_flush_rates(t0 + Duration::from_secs(60)));
+
+        // Metadata-only mode with interval=0: never flushes rates
+        let mut meta_only = RateFlushGate::new(true, 0);
+        assert!(!meta_only.should_flush_rates(t0));
+        assert!(!meta_only.should_flush_rates(t0 + Duration::from_secs(600)));
+
+        // Hybrid mode (metadata_changes_only=true, interval=300s): flushes once every 300s
+        let mut hybrid = RateFlushGate::new(true, 300);
+        assert!(!hybrid.should_flush_rates(t0));
+        assert!(!hybrid.should_flush_rates(t0 + Duration::from_secs(60)));
+        assert!(!hybrid.should_flush_rates(t0 + Duration::from_secs(240)));
+        assert!(hybrid.should_flush_rates(t0 + Duration::from_secs(300)));
+        assert!(!hybrid.should_flush_rates(t0 + Duration::from_secs(360)));
+        assert!(hybrid.should_flush_rates(t0 + Duration::from_secs(600)));
     }
 }
