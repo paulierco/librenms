@@ -52,7 +52,7 @@ final class SnmpAdaptiveProfile
 
         $maxRep = (int) $data['optimal_max_rep'];
         $timeoutMs = (int) $data['timeout_ms'];
-        if ($maxRep <= 0 || $timeoutMs <= 0) {
+        if ($maxRep <= 0 || $timeoutMs < 0) {
             return null;
         }
 

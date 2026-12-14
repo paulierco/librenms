@@ -11,12 +11,15 @@ use App\Listeners\PersistAdaptiveSnmpProfile;
 use App\Listeners\RecordAdaptiveSnmpMetrics;
 use App\Models\Device;
 use App\Models\DevicePollingMethod;
+use App\Models\Secret;
 use Illuminate\Support\Facades\Cache;
 use LibreNMS\Data\Source\Snmp\SnmpQueryOptions;
 use LibreNMS\Data\Source\Snmp\SnmpResponse;
+use LibreNMS\Enum\SecretType;
 use LibreNMS\Polling\Method\Config\SnmpConfig;
 use LibreNMS\Polling\Method\Methods\SnmpPollingMethod;
 use LibreNMS\Polling\Secrets\Data\SnmpCommunitySecretData;
+use LibreNMS\Polling\Secrets\Data\SnmpV3SecretData;
 use LibreNMS\Polling\SnmpAdaptiveProfile;
 use LibreNMS\Polling\SnmpAdaptiveProfiler;
 use LibreNMS\Tests\TestCase;
@@ -262,6 +265,73 @@ final class SnmpAdaptiveProfilerTest extends TestCase
         $this->assertSame(50, $config->maxRepeaters);
         // 3.0 * 600ms = 1800ms -> 1.8s
         $this->assertSame(1.8, $config->timeout);
+    }
+
+    public function testWalkOnlyCycleWithoutRttSamplesDoesNotPoisonTimeoutOrEwma(): void
+    {
+        LibrenmsConfig::set('snmp.adaptive.enable', true);
+
+        $device = $this->makeDevice(106);
+        Cache::forget('snmp:adaptive:device:106');
+        $defaults = (new SnmpPollingMethod)->defaults($device);
+
+        // Cycle 1: walk succeeds, but zero single-PDU RTT samples observed
+        $this->profiler->recordQuery($this->makeEvent($device, 'snmpwalk', 0.250, new SnmpResponse(['ifDescr.1' => 'eth0'])));
+        $profile1 = $this->profiler->finalizePoll($device, 1_750_000_000);
+        $this->assertInstanceOf(SnmpAdaptiveProfile::class, $profile1);
+        $this->assertSame(0.0, $profile1->avgRttMs);
+        $this->assertSame(0, $profile1->timeoutMs);
+
+        // Next poll must NOT force min_timeout_ms without a real RTT measurement
+        $overrides = $this->profiler->configOverrides($device, [], $defaults);
+        $this->assertArrayNotHasKey('timeout', $overrides);
+
+        // Cycle 2: first real single-PDU RTT (600ms) seeds EWMA directly (NOT diluted by 0.0)
+        $this->profiler->recordQuery($this->makeEvent($device, 'snmpget', 0.600, new SnmpResponse(['sysName.0' => 'wan01'])));
+        $profile2 = $this->profiler->finalizePoll($device, 1_750_000_060);
+        $this->assertInstanceOf(SnmpAdaptiveProfile::class, $profile2);
+        $this->assertEqualsWithDelta(600.0, $profile2->avgRttMs, 0.01);
+        $this->assertSame(1800, $profile2->timeoutMs);
+    }
+
+    public function testNonBulkWalkIsIgnoredAndSnmpV3SecretOverridesStaleV1Setting(): void
+    {
+        LibrenmsConfig::set('snmp.adaptive.enable', true);
+
+        $device = $this->makeDevice(107);
+        Cache::forget('snmp:adaptive:device:107');
+
+        // A walk with allowBulk=false must NOT trigger bulk backoff on timeout
+        $this->profiler->recordQuery($this->makeEvent($device, 'snmpget', 0.020, new SnmpResponse(['sysName.0' => 'sw107'])));
+        $nonBulkEvent = new SnmpQueryExecuted(
+            target: $device->hostname,
+            method: 'snmpwalk',
+            oids: ['1.3.6.1.2.1.2.2.1.2'],
+            duration: 3.0,
+            response: new SnmpResponse([], 'Timeout: No Response from 192.0.2.107', 1),
+            options: new SnmpQueryOptions(allowBulk: false),
+            config: SnmpConfig::make((new SnmpPollingMethod)->defaults(), new SnmpCommunitySecretData),
+            backend: 'NetSnmp',
+            device: $device,
+        );
+        $this->profiler->recordQuery($nonBulkEvent);
+        $profile = $this->profiler->finalizePoll($device, 1_750_000_000);
+        $this->assertInstanceOf(SnmpAdaptiveProfile::class, $profile);
+        $this->assertSame(50, $profile->optimalMaxRep);
+        $this->assertSame(0, $profile->timeouts);
+
+        // Effective v3 secret overrides stale version='v1' in settings so adaptive max_repeaters applies
+        $v3Secret = new Secret;
+        $v3Secret->secret_type = SecretType::SnmpV3;
+        $v3Method = new DevicePollingMethod(['settings' => ['version' => 'v1']]);
+        $v3Method->setRelation('secret', $v3Secret);
+        $method = new SnmpPollingMethod(adaptiveProfiler: $this->profiler);
+        $this->assertSame('v3', $method->version($v3Method));
+        $overrides = $this->profiler->configOverrides($device, ['version' => 'v1'], $method->defaults($device), $method->version($v3Method));
+        $this->assertSame(50, $overrides['max_repeaters']);
+
+        // Also ensure SnmpV3SecretData is imported cleanly for static analysis
+        $this->assertInstanceOf(SnmpV3SecretData::class, new SnmpV3SecretData);
     }
 
     private function makeDevice(int $id): Device

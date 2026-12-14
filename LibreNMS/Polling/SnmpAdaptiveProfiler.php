@@ -8,7 +8,10 @@ use App\Events\SnmpQueryExecuted;
 use App\Facades\LibrenmsConfig;
 use App\Models\Device;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use LibreNMS\Data\Source\Snmp\SnmpResponse;
+use LibreNMS\Polling\Method\Config\SnmpConfig;
 
 /**
  * Tracks per-device SNMP RTT and bulk-walk health to dynamically tune `max_repeaters`
@@ -24,6 +27,7 @@ class SnmpAdaptiveProfiler
     private const int RAMP_UP_STEP = 5;
     private const float RAMP_UP_MAX_RTT_MS = 250.0;
     private const int MAX_RTT_SAMPLES_PER_CYCLE = 64;
+    private const int MAX_TRACKED_DEVICES = 256;
 
     /** @var array<int, SnmpAdaptiveProfile> */
     private array $activeProfiles = [];
@@ -34,7 +38,7 @@ class SnmpAdaptiveProfiler
     /**
      * Per-poll-cycle accumulator keyed by device_id.
      *
-     * @var array<int, array{rtt_ms: float[], saw_success: bool, saw_walk_success: bool, walk_timeouts: int, too_big: int, backed_off_mid_poll: bool}>
+     * @var array<int, array{rtt_ms: float[], saw_success: bool, saw_walk_success: bool, walk_timeouts: int, mid_poll_timeout_backoffs: int, too_big: int, backed_off_mid_poll: bool}>
      */
     private array $cycleStats = [];
 
@@ -51,8 +55,12 @@ class SnmpAdaptiveProfiler
      * @param  array<string, mixed>  $defaults
      * @return array<string, int|float>
      */
-    public function configOverrides(Device $device, array $explicitSettings, array $defaults): array
-    {
+    public function configOverrides(
+        Device $device,
+        array $explicitSettings,
+        array $defaults,
+        ?string $effectiveVersion = null,
+    ): array {
         if (! self::isEnabled() || $device->device_id <= 0) {
             return [];
         }
@@ -60,7 +68,7 @@ class SnmpAdaptiveProfiler
         $profile = $this->getOrLoadProfile($device);
         $overrides = [];
 
-        $version = (string) ($explicitSettings['version'] ?? $defaults['version'] ?? 'v2c');
+        $version = $effectiveVersion ?? (string) ($explicitSettings['version'] ?? $defaults['version'] ?? 'v2c');
         $bulkEnabled = (bool) ($explicitSettings['bulk'] ?? $defaults['bulk'] ?? true);
 
         if (
@@ -71,15 +79,38 @@ class SnmpAdaptiveProfiler
             $overrides['max_repeaters'] = $profile->optimalMaxRep;
         }
 
-        // Only apply dynamic timeout once we have at least one measured RTT cycle
+        // Only apply dynamic timeout once we have at least one measured RTT sample
         if (
             $profile->updatedAt > 0
+            && $profile->avgRttMs > 0.0
+            && $profile->timeoutMs > 0
             && (! isset($explicitSettings['timeout']) || (float) $explicitSettings['timeout'] <= 0.0)
         ) {
             $overrides['timeout'] = $profile->timeoutSeconds();
         }
 
         return $overrides;
+    }
+
+    /**
+     * Record RTT from `SnmpPollingMethod::probe()` (`sysObjectID.0`), which calls the backend directly.
+     */
+    public function recordProbe(Device $device, SnmpConfig $config, SnmpResponse $response, float $duration): void
+    {
+        if (! self::isEnabled() || $device->device_id <= 0 || $duration <= 0.0) {
+            return;
+        }
+
+        if ($response->exitCode !== 0 || ! $response->isValid()) {
+            return;
+        }
+
+        $deviceId = $device->device_id;
+        $this->ensureCycleStats($deviceId);
+        $this->cycleStats[$deviceId]['saw_success'] = true;
+        if (count($this->cycleStats[$deviceId]['rtt_ms']) < self::MAX_RTT_SAMPLES_PER_CYCLE) {
+            $this->cycleStats[$deviceId]['rtt_ms'][] = $duration * 1000.0;
+        }
     }
 
     /**
@@ -93,53 +124,52 @@ class SnmpAdaptiveProfiler
 
         $device = $event->device;
         $deviceId = $device->device_id;
-        $this->cycleStats[$deviceId] ??= [
-            'rtt_ms' => [],
-            'saw_success' => false,
-            'saw_walk_success' => false,
-            'walk_timeouts' => 0,
-            'too_big' => 0,
-            'backed_off_mid_poll' => false,
-        ];
+        $this->ensureCycleStats($deviceId);
 
         $method = strtolower($event->method);
         $isWalk = $method === 'snmpwalk' || $method === 'snmpbulkwalk';
+        $isBulkWalk = $isWalk
+            && $event->config->bulk
+            && $event->options->allowBulk
+            && $event->config->version !== 'v1';
         $isSinglePdu = $method === 'snmpget' || $method === 'snmpgetnext';
         $stderr = $event->response->stderr;
         $exitCode = $event->response->exitCode;
 
         if ($this->isTooBigError($stderr)) {
             $this->cycleStats[$deviceId]['too_big']++;
-            $this->backoffInMemory($device, isTooBig: true);
-            $this->cycleStats[$deviceId]['backed_off_mid_poll'] = true;
+            if ($isBulkWalk) {
+                $this->backoffInMemory($device, isTooBig: true);
+                $this->cycleStats[$deviceId]['backed_off_mid_poll'] = true;
+            }
 
             return;
         }
 
-        if ($exitCode === 0) {
+        if ($exitCode === 0 && $event->response->isValid()) {
             $this->cycleStats[$deviceId]['saw_success'] = true;
 
             if (
                 $isSinglePdu
                 && $event->duration > 0.0
-                && $event->response->isValid()
                 && count($this->cycleStats[$deviceId]['rtt_ms']) < self::MAX_RTT_SAMPLES_PER_CYCLE
             ) {
                 $this->cycleStats[$deviceId]['rtt_ms'][] = $event->duration * 1000.0;
-            } elseif ($isWalk) {
+            } elseif ($isBulkWalk) {
                 $this->cycleStats[$deviceId]['saw_walk_success'] = true;
             }
 
             return;
         }
 
-        if ($isWalk && $this->isTimeoutError($stderr)) {
+        if ($isBulkWalk && $this->isTimeoutError($stderr)) {
             $this->cycleStats[$deviceId]['walk_timeouts']++;
 
             // Only auto-halve mid-poll if we already know the device is reachable (e.g. sysObjectID succeeded)
             if ($this->cycleStats[$deviceId]['saw_success'] && ! $this->cycleStats[$deviceId]['backed_off_mid_poll']) {
                 $this->backoffInMemory($device, isTooBig: false);
                 $this->cycleStats[$deviceId]['backed_off_mid_poll'] = true;
+                $this->cycleStats[$deviceId]['mid_poll_timeout_backoffs']++;
             }
         }
     }
@@ -171,26 +201,31 @@ class SnmpAdaptiveProfiler
         $profile = $this->getOrLoadProfile($device);
         $baseline = $this->persistedBaseline[$deviceId] ?? null;
 
-        // 1. Update EWMA RTT from single-PDU median (resilient to occasional OS jitter)
+        // 1. Update EWMA RTT and dynamic timeout ONLY when real single-PDU RTT samples were observed
         if ($stats['rtt_ms'] !== []) {
             $cycleRttMs = self::median($stats['rtt_ms']);
-            $profile->avgRttMs = $profile->updatedAt === 0
+            $profile->avgRttMs = $profile->avgRttMs <= 0.0
                 ? $cycleRttMs
                 : (self::EWMA_ALPHA * $cycleRttMs) + ((1.0 - self::EWMA_ALPHA) * $profile->avgRttMs);
+            $profile->timeoutMs = $this->computeTimeoutMs($profile->avgRttMs, $bounds);
+        } elseif ($profile->avgRttMs <= 0.0) {
+            $profile->timeoutMs = 0;
         }
 
-        // 2. Dynamic timeout: max(min_timeout_ms, rtt_multiplier * avg_rtt_ms), rounded to 100ms
-        $profile->timeoutMs = $this->computeTimeoutMs($profile->avgRttMs, $bounds);
+        // 2. Account for walk timeouts without losing counts when mid-poll backoff already ran
+        $uncountedTimeouts = max(0, $stats['walk_timeouts'] - $stats['mid_poll_timeout_backoffs']);
+        if ($uncountedTimeouts > 0) {
+            $profile->timeouts += $uncountedTimeouts;
+        }
 
-        // 3. Apply deferred walk-timeout backoff if timeout happened before first single-PDU success
         if ($stats['walk_timeouts'] > 0 && ! $stats['backed_off_mid_poll']) {
-            $profile->timeouts += $stats['walk_timeouts'];
             $profile->cleanCycles = 0;
             $profile->optimalMaxRep = max($bounds['min_max_rep'], intdiv($profile->optimalMaxRep, 2));
         } elseif ($stats['walk_timeouts'] === 0 && $stats['too_big'] === 0 && $stats['saw_walk_success']) {
             $profile->cleanCycles++;
             if (
                 $profile->cleanCycles >= self::RAMP_UP_CLEAN_CYCLES
+                && $profile->avgRttMs > 0.0
                 && $profile->avgRttMs <= self::RAMP_UP_MAX_RTT_MS
                 && $profile->optimalMaxRep < $bounds['max_max_rep']
             ) {
@@ -249,11 +284,43 @@ class SnmpAdaptiveProfiler
         $this->cycleStats = [];
     }
 
+    private function ensureCycleStats(int $deviceId): void
+    {
+        if (isset($this->cycleStats[$deviceId])) {
+            return;
+        }
+
+        // Bound in-memory tracking for long-running CLI utilities that do not fire DevicePolled
+        if (count($this->cycleStats) >= self::MAX_TRACKED_DEVICES) {
+            $oldest = array_key_first($this->cycleStats);
+            if ($oldest !== null) {
+                unset($this->cycleStats[$oldest], $this->activeProfiles[$oldest], $this->persistedBaseline[$oldest]);
+            }
+        }
+
+        $this->cycleStats[$deviceId] = [
+            'rtt_ms' => [],
+            'saw_success' => false,
+            'saw_walk_success' => false,
+            'walk_timeouts' => 0,
+            'mid_poll_timeout_backoffs' => 0,
+            'too_big' => 0,
+            'backed_off_mid_poll' => false,
+        ];
+    }
+
     private function getOrLoadProfile(Device $device): SnmpAdaptiveProfile
     {
         $deviceId = $device->device_id;
         if (isset($this->activeProfiles[$deviceId])) {
             return $this->activeProfiles[$deviceId];
+        }
+
+        if (count($this->activeProfiles) >= self::MAX_TRACKED_DEVICES) {
+            $oldest = array_key_first($this->activeProfiles);
+            if ($oldest !== null) {
+                unset($this->activeProfiles[$oldest], $this->persistedBaseline[$oldest]);
+            }
         }
 
         $bounds = $this->bounds();
@@ -262,7 +329,9 @@ class SnmpAdaptiveProfiler
 
         if ($loaded instanceof SnmpAdaptiveProfile) {
             $loaded->optimalMaxRep = max($bounds['min_max_rep'], min($bounds['max_max_rep'], $loaded->optimalMaxRep));
-            $loaded->timeoutMs = max($bounds['min_timeout_ms'], min($bounds['max_timeout_ms'], $loaded->timeoutMs));
+            if ($loaded->timeoutMs > 0) {
+                $loaded->timeoutMs = max($bounds['min_timeout_ms'], min($bounds['max_timeout_ms'], $loaded->timeoutMs));
+            }
             $this->activeProfiles[$deviceId] = $loaded;
 
             return $loaded;
@@ -271,7 +340,7 @@ class SnmpAdaptiveProfiler
         $fresh = new SnmpAdaptiveProfile(
             avgRttMs: 0.0,
             optimalMaxRep: $bounds['initial_max_rep'],
-            timeoutMs: $bounds['min_timeout_ms'],
+            timeoutMs: 0,
         );
         $this->activeProfiles[$deviceId] = $fresh;
 
@@ -304,14 +373,22 @@ class SnmpAdaptiveProfiler
 
     private function persistProfile(Device $device, SnmpAdaptiveProfile $profile, ?SnmpAdaptiveProfile $baseline): void
     {
-        if ($this->storageMode() === 'attribs') {
-            if (! $profile->isSignificantlyDifferentFrom($baseline)) {
-                return;
-            }
+        if (! $profile->isSignificantlyDifferentFrom($baseline)) {
+            return;
+        }
 
+        if ($this->storageMode() === 'attribs') {
             try {
                 $encoded = json_encode($profile->toArray(), JSON_THROW_ON_ERROR);
-                $device->setAttrib(self::ATTRIB_KEY, $encoded);
+                if ($device::class === Device::class) {
+                    DB::table('devices_attribs')->updateOrInsert(
+                        ['device_id' => $device->device_id, 'attrib_type' => self::ATTRIB_KEY],
+                        ['attrib_value' => $encoded],
+                    );
+                    $device->unsetRelation('attribs');
+                } else {
+                    $device->setAttrib(self::ATTRIB_KEY, $encoded);
+                }
             } catch (\Throwable $throwable) {
                 Log::debug('Adaptive SNMP devices_attribs write failed: ' . $throwable->getMessage());
             }

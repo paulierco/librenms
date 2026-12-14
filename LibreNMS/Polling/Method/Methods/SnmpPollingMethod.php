@@ -78,8 +78,9 @@ final class SnmpPollingMethod extends PollingMethod
             ARRAY_FILTER_USE_BOTH,
         );
         $defaults = $this->defaults($device);
+        $effectiveVersion = $this->version($deviceMethod);
         $adaptive = SnmpAdaptiveProfiler::isEnabled()
-            ? ($this->adaptiveProfiler ?? app(SnmpAdaptiveProfiler::class))->configOverrides($device, $explicitSettings, $defaults)
+            ? ($this->adaptiveProfiler ?? app(SnmpAdaptiveProfiler::class))->configOverrides($device, $explicitSettings, $defaults, $effectiveVersion)
             : [];
 
         return SnmpConfig::make($explicitSettings + $adaptive + $defaults, $secret);
@@ -110,6 +111,7 @@ final class SnmpPollingMethod extends PollingMethod
         assert($config instanceof SnmpConfig);
 
         $backend = $this->backend ?? resolve(SnmpBackendInterface::class);
+        $startedAt = microtime(true);
 
         $response = $backend->get(
             $device->pollerTarget(),
@@ -117,6 +119,15 @@ final class SnmpPollingMethod extends PollingMethod
             $config,
             SnmpQueryOptions::quickPrint()
         );
+
+        if (SnmpAdaptiveProfiler::isEnabled()) {
+            ($this->adaptiveProfiler ?? app(SnmpAdaptiveProfiler::class))->recordProbe(
+                $device,
+                $config,
+                $response,
+                microtime(true) - $startedAt,
+            );
+        }
 
         $success = $response->getExitCode() === 0
             || $response->getExitCode() === 2
