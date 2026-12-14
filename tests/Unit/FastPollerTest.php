@@ -146,7 +146,9 @@ final class FastPollerTest extends TestCase
         ];
         $writes = [];
         FastPoller::setTestReaders(
-            fn (string $key, string $field): ?string => $store["$key:$field"] ?? null,
+            function (string $key, string $field) use (&$store): ?string {
+                return $store["$key:$field"] ?? null;
+            },
             null,
             function (string $key, string $field, string $val, int $ttl) use (&$store, &$writes): void {
                 $store["$key:$field"] = $val;
