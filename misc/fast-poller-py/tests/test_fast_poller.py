@@ -601,9 +601,11 @@ async def test_live_udp_snmpv3_authpriv_poller_and_sinks() -> None:
         assert await tsdb_sink.write_ports(o.samples) == 1
         assert await tsdb_sink.write_processors(o.processor_samples) == 1
         assert await tsdb_sink.write_mempools(o.mempool_samples) == 1
-        assert "INOCTETS=55000000u" in tsdb_bodies[0]
+        assert "INOCTETS=55000000" in tsdb_bodies[0]
+        assert "INOCTETS=55000000u" not in tsdb_bodies[0]
         assert "usage=37.00" in tsdb_bodies[1]
-        assert "perc=25i" in tsdb_bodies[2]
+        assert "perc=25" in tsdb_bodies[2]
+        assert "perc=25i" not in tsdb_bodies[2]
     finally:
         transport.close()
         rrd_server.close()
@@ -746,3 +748,72 @@ async def test_snmp_toobig_adaptive_backoff_and_v1_nosuchname_fallback() -> None
         assert usages[2] is None
     finally:
         transport.close()
+
+
+def test_cycle1_prev_preservation_v1_alias_ucast_wrap_and_ipv6_brackets() -> None:
+    from fast_poller.models import CachedPortState
+    from fast_poller.sink.influx import escape_tag
+
+    seeded = CachedPortState(
+        timestamp=0,
+        if_oper_status="up",
+        if_admin_status="up",
+        if_speed=10_000_000_000,
+        if_alias="Core-Uplink",
+        in_octets=None,
+        out_octets=None,
+        in_errors=None,
+        out_errors=None,
+        in_ucast_pkts=None,
+        out_ucast_pkts=None,
+    )
+    sample1 = PortSample(
+        device_id=1,
+        port_id=10,
+        hostname="sw01.lab",
+        if_index=1,
+        if_name="Et1/1",
+        timestamp=1_750_000_060,
+        if_oper_status="up",
+        if_admin_status="up",
+        if_speed=10_000_000_000,
+        if_alias="Core-Uplink",
+        in_octets=1000,
+        in_ucast_pkts=0xFFFFFFFF - 5,
+        is_hc_octets=True,
+        is_hc_ucast_pkts=False,
+    )
+    upd1, state1 = compute_dirty_update(seeded, sample1)
+    assert upd1.prev_timestamp is None
+    assert upd1.poll_period is None
+    assert not upd1.metadata_changed
+    assert upd1.if_oper_status_prev is None
+
+    # SNMPv1 missing ifAlias (None) must not trigger churn, and 32-bit ucast wrap works with 64-bit octets
+    sample2 = PortSample(
+        device_id=1,
+        port_id=10,
+        hostname="sw01.lab",
+        if_index=1,
+        if_name="Et1/1",
+        timestamp=1_750_000_120,
+        if_oper_status="up",
+        if_admin_status="up",
+        if_speed=10_000_000_000,
+        if_alias=None,
+        in_octets=7000,
+        in_ucast_pkts=10,
+        is_hc_octets=True,
+        is_hc_ucast_pkts=False,
+    )
+    upd2, state2 = compute_dirty_update(state1, sample2)
+    assert not upd2.metadata_changed
+    assert upd2.if_oper_status_prev is None
+    assert state2.if_alias == "Core-Uplink"
+    assert upd2.in_ucast_pkts_delta == 16
+
+    assert DeviceInventory.resolve_ip(None, None, "[2001:db8::99]") == (
+        ipaddress.IPv6Address("2001:db8::99")
+    )
+    assert escape_tag("") == "_blank_"
+    assert escape_tag(r"a\b,c=d e") == r"a\\b\,c\=d\ e"

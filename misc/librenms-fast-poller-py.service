@@ -23,7 +23,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/run/rrdcached /var/run/rrdcached
+ReadWritePaths=-/run/rrdcached -/var/run/rrdcached -/run/rrdcached.sock -/var/run/rrdcached.sock
 
 Environment=PYTHONUNBUFFERED=1
 Environment=LOG_LEVEL=INFO

@@ -103,10 +103,26 @@ class FastPollerDaemon:
         self.devices = await self.db.load_inventory(
             self.cfg.general.poller_groups, self.cfg.polling.only_active_ports
         )
+        for dev in self.devices:
+            for p in dev.ports_by_index.values():
+                if p.port_id not in self.port_cache:
+                    self.port_cache[p.port_id] = CachedPortState(
+                        timestamp=0,
+                        if_oper_status=p.if_oper_status,
+                        if_admin_status=p.if_admin_status,
+                        if_speed=p.if_speed,
+                        if_alias=p.if_alias,
+                        in_octets=None,
+                        out_octets=None,
+                        in_errors=None,
+                        out_errors=None,
+                        in_ucast_pkts=None,
+                        out_ucast_pkts=None,
+                    )
 
     async def run_icmp_cycle(self) -> None:
         started = time.monotonic()
-        devices = list(self.devices)
+        devices = [d for d in self.devices if d.icmp_enabled]
         if not devices:
             return
         results = await self.icmp.sweep(devices)
@@ -138,7 +154,13 @@ class FastPollerDaemon:
     async def run_snmp_cycle(self) -> None:
         started = time.monotonic()
         if self.cfg.general.skip_snmp_when_icmp_down and self.icmp_down_ids:
-            targets = [d for d in self.devices if d.device_id not in self.icmp_down_ids]
+            targets = [
+                d
+                for d in self.devices
+                if not (
+                    d.icmp_affects_availability and d.device_id in self.icmp_down_ids
+                )
+            ]
             skipped = len(self.devices) - len(targets)
         else:
             targets = list(self.devices)
@@ -163,7 +185,8 @@ class FastPollerDaemon:
                 errors += 1
                 continue
             if o.samples:
-                ports_hb.append((o.device_id, len(o.samples)))
+                if o.ports_complete:
+                    ports_hb.append((o.device_id, len(o.samples)))
                 for s in o.samples:
                     upd, next_st = compute_dirty_update(
                         self.port_cache.get(s.port_id), s
@@ -171,14 +194,12 @@ class FastPollerDaemon:
                     self.port_cache[s.port_id] = next_st
                     dirty_updates.append(upd)
                     all_ports.append(s)
-            if o.processor_samples:
+            if o.processor_samples and o.processors_complete:
                 all_procs.extend(o.processor_samples)
-                if o.processors_complete:
-                    procs_hb.append((o.device_id, len(o.processor_samples)))
-            if o.mempool_samples:
+                procs_hb.append((o.device_id, len(o.processor_samples)))
+            if o.mempool_samples and o.mempools_complete:
                 all_mems.extend(o.mempool_samples)
-                if o.mempools_complete:
-                    mems_hb.append((o.device_id, len(o.mempool_samples)))
+                mems_hb.append((o.device_id, len(o.mempool_samples)))
 
         now_ts = int(time.time())
         force_full_rates = self.rate_flush_gate.should_flush_rates(now_ts)

@@ -45,6 +45,7 @@ from .oids import (
     oid_starts_with,
 )
 from .v3 import (
+    MSG_FLAG_AUTH,
     OID_USM_NOT_IN_TIME_WINDOWS,
     OID_USM_UNKNOWN_ENGINE_IDS,
     EngineState,
@@ -340,7 +341,14 @@ class SnmpPoller:
                     timeout_secs,
                 )
                 decoded = decode_v3_message(raw, None)
-                if decoded.engine_id:
+                is_unknown_eng = any(
+                    vb.oid == OID_USM_UNKNOWN_ENGINE_IDS for vb in decoded.pdu.varbinds
+                )
+                if (
+                    decoded.pdu.pdu_type == PDU_REPORT
+                    and decoded.engine_id
+                    and is_unknown_eng
+                ):
                     st = EngineState(
                         engine_id=decoded.engine_id,
                         engine_boots=decoded.engine_boots,
@@ -398,8 +406,26 @@ class SnmpPoller:
                 )
                 decoded = decode_v3_message(raw, creds)
                 if decoded.pdu.pdu_type == PDU_REPORT:
-                    # Resync engine parameters and retry on NotInTimeWindows or UnknownEngineIDs
-                    if decoded.engine_id:
+                    has_auth = bool(decoded.msg_flags & MSG_FLAG_AUTH)
+                    is_not_in_time = any(
+                        vb.oid == OID_USM_NOT_IN_TIME_WINDOWS
+                        for vb in decoded.pdu.varbinds
+                    )
+                    is_unknown_eng = any(
+                        vb.oid == OID_USM_UNKNOWN_ENGINE_IDS
+                        for vb in decoded.pdu.varbinds
+                    )
+                    # RFC 3414: NotInTimeWindows MUST be authenticated when auth is configured;
+                    # UnknownEngineIDs is only accepted unauthenticated when engine_id genuinely changed.
+                    allow_resync = False
+                    if is_not_in_time:
+                        allow_resync = has_auth or not creds.auth_level.requires_auth()
+                    elif is_unknown_eng:
+                        allow_resync = bool(
+                            decoded.engine_id and decoded.engine_id != engine.engine_id
+                        )
+
+                    if allow_resync and decoded.engine_id and attempt < max_retries + 1:
                         engine = EngineState(
                             engine_id=decoded.engine_id,
                             engine_boots=decoded.engine_boots,
@@ -407,15 +433,9 @@ class SnmpPoller:
                             synced_at=time.monotonic(),
                         )
                         self._v3_engines[dev.device_id] = engine
-                    recoverable_report = any(
-                        vb.oid
-                        in (OID_USM_NOT_IN_TIME_WINDOWS, OID_USM_UNKNOWN_ENGINE_IDS)
-                        for vb in decoded.pdu.varbinds
-                    )
-                    if recoverable_report and attempt < max_retries + 1:
                         continue
                     raise BerError(
-                        f"SNMPv3 USM Report PDU received: {decoded.pdu.varbinds}"
+                        f"SNMPv3 USM Report PDU rejected/unrecoverable: {decoded.pdu.varbinds}"
                     )
 
                 if decoded.engine_id:
@@ -477,9 +497,11 @@ class SnmpPoller:
 
         try:
             if self.options.poll_ports and dev.ports_by_index:
-                outcome.samples = await self._poll_ports(
+                samples, ports_ok = await self._poll_ports(
                     dev, transport, pending, peer_ip, now_ts, counters
                 )
+                outcome.samples = samples
+                outcome.ports_complete = ports_ok and bool(samples)
             if self.options.poll_processors and dev.processors:
                 procs, complete = await self._poll_processors(
                     dev, transport, pending, peer_ip, now_ts, counters
@@ -509,20 +531,28 @@ class SnmpPoller:
         peer_ip: str,
         now_ts: int,
         counters: list[int],
-    ) -> list[PortSample]:
+    ) -> tuple[list[PortSample], bool]:
         groups = (
             WALK_GROUPS_V1 if dev.snmp_version == SnmpVersion.V1 else WALK_GROUPS_V2C
         )
         samples_by_idx: dict[int, PortSample] = {}
+        high_speed_seen: set[int] = set()
+        ports_complete = True
 
         for base_cols in groups:
             active_bases = list(base_cols)
             cursors = list(base_cols)
+            deferred: list[tuple[Oid, Oid]] = []
             max_iters = 512
 
             for _ in range(max_iters):
                 if not active_bases:
-                    break
+                    if deferred:
+                        b, c = deferred.pop()
+                        active_bases = [b]
+                        cursors = [c]
+                    else:
+                        break
                 max_tb_attempts = 7
                 local_per_col_cap: int | None = None
                 resp: SnmpPdu | None = None
@@ -563,13 +593,46 @@ class SnmpPoller:
                             local_per_col_cap = max(1, per_col_rep // 2)
                             counters[1] += 1
                             continue
-                        raise RuntimeError(
-                            f"SNMP tooBig on {dev.hostname} even after adaptive backoff"
-                        )
+                        break
                     break
 
-                if resp is None or not resp.varbinds:
+                if resp is None:
+                    ports_complete = False
                     break
+
+                if resp.error_status == SNMP_ERR_TOO_BIG:
+                    if len(active_bases) > 1:
+                        mid = len(active_bases) // 2
+                        for b, c in zip(active_bases[mid:], cursors[mid:]):
+                            deferred.append((b, c))
+                        active_bases = active_bases[:mid]
+                        cursors = cursors[:mid]
+                        counters[1] += 1
+                        continue
+                    raise RuntimeError(
+                        f"SNMP tooBig on {dev.hostname} even with single column and 1 repetition"
+                    )
+
+                if resp.error_status == SNMP_ERR_NO_SUCH_NAME:
+                    err_idx = resp.error_index
+                    if 1 <= err_idx <= len(active_bases):
+                        del active_bases[err_idx - 1]
+                        del cursors[err_idx - 1]
+                        continue
+                    active_bases = []
+                    cursors = []
+                    continue
+
+                if resp.error_status != 0:
+                    raise RuntimeError(
+                        f"SNMP walk failed on {dev.hostname} error_status={resp.error_status} "
+                        f"error_index={resp.error_index}"
+                    )
+
+                if not resp.varbinds:
+                    active_bases = []
+                    cursors = []
+                    continue
 
                 num_cols = len(active_bases)
                 next_bases: list[Oid] = []
@@ -594,7 +657,9 @@ class SnmpPoller:
                             break
                         newest_oid = vb.oid
                         still_in_subtree = True
-                        _apply_port_varbind(dev, samples_by_idx, vb, now_ts)
+                        _apply_port_varbind(
+                            dev, samples_by_idx, high_speed_seen, vb, now_ts
+                        )
 
                     if still_in_subtree:
                         next_bases.append(base)
@@ -603,7 +668,7 @@ class SnmpPoller:
                 active_bases = next_bases
                 cursors = next_cursors
 
-        return list(samples_by_idx.values())
+        return list(samples_by_idx.values()), ports_complete
 
     async def _get_oids_batched(
         self,
@@ -692,7 +757,7 @@ class SnmpPoller:
                     usage=usage,
                 )
             )
-        return out, all_ok
+        return out, bool(out) and all_ok
 
     async def _poll_mempools(
         self,
@@ -760,6 +825,7 @@ class SnmpPoller:
 def _apply_port_varbind(
     dev: DeviceInventory,
     samples_by_idx: dict[int, PortSample],
+    high_speed_seen: set[int],
     vb: VarBind,
     now_ts: int,
 ) -> None:
@@ -802,9 +868,11 @@ def _apply_port_varbind(
     elif kind == PortOidKind.IF_HC_IN_UCAST_PKTS:
         if (n := val.as_u64()) is not None:
             sample.in_ucast_pkts = n
+            sample.is_hc_ucast_pkts = True
     elif kind == PortOidKind.IF_HC_OUT_UCAST_PKTS:
         if (n := val.as_u64()) is not None:
             sample.out_ucast_pkts = n
+            sample.is_hc_ucast_pkts = True
     elif kind == PortOidKind.IF_IN_UCAST_PKTS and sample.in_ucast_pkts is None:
         sample.in_ucast_pkts = val.as_u64()
     elif kind == PortOidKind.IF_OUT_UCAST_PKTS and sample.out_ucast_pkts is None:
@@ -854,9 +922,17 @@ def _apply_port_varbind(
         if (c := val.as_i64()) is not None:
             sample.if_admin_status = map_if_status(c)
     elif kind == PortOidKind.IF_HIGH_SPEED:
-        if (mbps := val.as_u64()) is not None and mbps > 0:
-            sample.if_speed = mbps * 1_000_000
-    elif kind == PortOidKind.IF_SPEED and sample.if_speed is None:
-        sample.if_speed = val.as_u64()
+        if (mbps := val.as_u64()) is not None:
+            high_speed_seen.add(if_index)
+            if mbps > 0:
+                sample.if_speed = mbps * 1_000_000
+            elif sample.if_speed is None or sample.if_speed >= 1_000_000:
+                sample.if_speed = 0
+    elif kind == PortOidKind.IF_SPEED:
+        if (bps := val.as_u64()) is not None:
+            if if_index not in high_speed_seen:
+                sample.if_speed = bps
+            elif sample.if_speed == 0 and bps < 1_000_000:
+                sample.if_speed = bps
     elif kind == PortOidKind.IF_ALIAS:
         sample.if_alias = val.as_string()

@@ -13,8 +13,11 @@ from ..models import MempoolSample, PingResult, PortSample, ProcessorSample
 
 
 def escape_tag(val: str) -> str:
+    if not val:
+        return "_blank_"
     return (
-        val.replace("\r", "_")
+        val.replace("\\", r"\\")
+        .replace("\r", "_")
         .replace("\n", "_")
         .replace(",", r"\,")
         .replace("=", r"\=")
@@ -41,7 +44,7 @@ def format_port_line(s: PortSample) -> str | None:
         ("OUTMULTICASTPKTS", s.out_multicast_pkts),
         ("ifSpeed", s.if_speed),
     )
-    fields = ",".join(f"{k}={v}u" for k, v in pairs if v is not None)
+    fields = ",".join(f"{k}={v}" for k, v in pairs if v is not None)
     if not fields:
         return None
     return (
@@ -68,12 +71,12 @@ def format_mempool_line(s: MempoolSample) -> str:
         f"mempool_class={escape_tag(s.mempool_class)},"
         f"mempool_index={escape_tag(s.mempool_index)},"
         f"mempool_id={s.mempool_id} "
-        f"used={s.used}i,free={s.free}i,total={s.total}i,perc={s.perc}i {s.timestamp}"
+        f"used={s.used},free={s.free},total={s.total},perc={s.perc} {s.timestamp}"
     )
 
 
 def format_ping_line(p: PingResult) -> str:
-    parts = [f"xmt={p.xmt}u", f"rcv={p.rcv}u", f"loss={p.loss_pct:.2f}"]
+    parts = [f"xmt={p.xmt}", f"rcv={p.rcv}", f"loss={p.loss_pct:.2f}"]
     if p.avg_ms is not None:
         parts.append(f"avg={p.avg_ms:.3f}")
     if p.min_ms is not None:

@@ -13,7 +13,7 @@ import struct
 import time
 from typing import TypeVar
 
-from .models import DeviceInventory, IpAddr, PingResult
+from .models import DeviceInventory, IpAddr, PingResult, strip_ip_brackets
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +112,12 @@ class IcmpSweeper:
         self.socket_buffer_bytes = max(262_144, socket_buffer_bytes)
         self.count = max(1, count)
         self.timeout_secs = max(50, timeout_ms) / 1000.0
+        self._sweep_counter = 0
+
+    def _next_ident(self, salt: int) -> int:
+        seq = self._sweep_counter & 0xFFFF
+        self._sweep_counter = (self._sweep_counter + 1) & 0xFFFF
+        return ((os.getpid() & 0xFFFF) ^ salt ^ ((seq * 0x9E37) & 0xFFFF)) & 0xFFFF
 
     def _open_socket(self, family: int, proto: int) -> tuple[socket.socket, bool]:
         raw_err: OSError | None = None
@@ -160,7 +166,7 @@ class IcmpSweeper:
                 async with dns_sem:
                     try:
                         infos = await loop.getaddrinfo(
-                            d.hostname, None, type=socket.SOCK_DGRAM
+                            strip_ip_brackets(d.hostname), None, type=socket.SOCK_DGRAM
                         )
                         if infos:
                             return d, ipaddress.ip_address(
@@ -170,11 +176,19 @@ class IcmpSweeper:
                         pass
                 return d, None
 
+            failed_dns = 0
             for d, ip in await asyncio.gather(*(_res(x) for x in unresolved)):
                 if isinstance(ip, ipaddress.IPv4Address):
                     v4.append((d, ip))
                 elif isinstance(ip, ipaddress.IPv6Address):
                     v6.append((d, ip))
+                else:
+                    failed_dns += 1
+            if failed_dns:
+                logger.warning(
+                    "skipped %d ICMP target(s) whose hostname could not be resolved",
+                    failed_dns,
+                )
 
         tasks = []
         if v4:
@@ -202,10 +216,10 @@ class IcmpSweeper:
         loop = asyncio.get_running_loop()
         if is_v6:
             sock, is_raw = self._open_socket(socket.AF_INET6, socket.IPPROTO_ICMPV6)
-            base_ident = (os.getpid() & 0xFFFF) ^ 0x4C36
+            base_ident = self._next_ident(0x4C36)
         else:
             sock, is_raw = self._open_socket(socket.AF_INET, socket.IPPROTO_ICMP)
-            base_ident = (os.getpid() & 0xFFFF) ^ 0x4C4E
+            base_ident = self._next_ident(0x4C4E)
 
         grouped = group_indices_by_ip([str(ip) for _, ip in targets])
         inflight: dict[tuple[str, int], _InflightProbe] = {}

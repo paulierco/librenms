@@ -79,7 +79,8 @@ rrd_dir = "/opt/librenms/rrd"
 
 [tsdb]
 enabled = false
-write_url = "http://127.0.0.1:8428/api/v2/write?bucket=librenms"
+# VictoriaMetrics or InfluxDB v2 Line Protocol endpoint (precision=s matches Unix-second timestamps)
+write_url = "http://127.0.0.1:8428/api/v2/write?bucket=librenms&precision=s"
 token = ""
 batch_lines = 2000
 timeout_ms = 5000

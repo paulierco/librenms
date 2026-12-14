@@ -222,10 +222,27 @@ class LibreNmsDb:
     ) -> list[DeviceInventory]:
         conn = pymysql.connect(**self._conn_kwargs)
         try:
-            if self.schema_caps.devices_has_legacy_snmp:
-                devices_by_id = self._load_devices_legacy(conn, poller_groups)
+            # Transitional schema precedence: when both legacy devices.snmpver and modern
+            # device_polling_methods+secrets exist, prefer modern whenever SNMP rows exist.
+            use_modern = False
+            if (
+                self.schema_caps.has_polling_methods_and_secrets
+                and self.schema_caps.devices_has_legacy_snmp
+            ):
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT COUNT(*) AS cnt FROM device_polling_methods "
+                        "WHERE method_type = 'snmp'"
+                    )
+                    cnt_row = cur.fetchone()
+                    use_modern = bool(cnt_row and int(cnt_row["cnt"]) > 0)
             elif self.schema_caps.has_polling_methods_and_secrets:
+                use_modern = True
+
+            if use_modern:
                 devices_by_id = self._load_devices_modern(conn, poller_groups)
+            elif self.schema_caps.devices_has_legacy_snmp:
+                devices_by_id = self._load_devices_legacy(conn, poller_groups)
             else:
                 raise RuntimeError(
                     "unsupported LibreNMS schema: neither devices.snmpver nor "
@@ -446,10 +463,15 @@ class LibreNmsDb:
     ) -> dict[int, DeviceInventory]:
         sql = (
             "SELECT d.device_id, d.hostname, d.overwrite_ip, d.ip, d.poller_group, "
-            "dpm.settings AS snmp_settings, s.id AS secret_id, s.secret_type, s.data AS secret_data "
+            "CAST(dpm.settings AS CHAR) AS snmp_settings, "
+            "s.id AS secret_id, s.secret_type, s.data AS secret_data, "
+            "COALESCE(im.enabled, 0) AS icmp_enabled, "
+            "COALESCE(im.affects_availability, 0) AS icmp_affects_availability "
             "FROM devices d "
             "INNER JOIN device_polling_methods dpm "
             "  ON dpm.device_id = d.device_id AND dpm.method_type = 'snmp' AND dpm.enabled = 1 "
+            "LEFT JOIN device_polling_methods im "
+            "  ON im.device_id = d.device_id AND im.method_type = 'icmp' "
             "LEFT JOIN secrets s ON s.id = dpm.secret_id "
             "WHERE d.disabled = 0"
         )
@@ -483,18 +505,17 @@ class LibreNmsDb:
                 except (ValueError, TypeError):
                     settings = {}
 
-                port = int(settings.get("port") or 161)
-                t_val = settings.get("timeout")
+                port_raw = _parse_int(settings.get("port"))
+                port = port_raw if (port_raw is not None and port_raw > 0) else 161
+                t_val = _parse_float(settings.get("timeout"))
                 timeout_ms = (
-                    int(float(t_val) * 1000)
-                    if isinstance(t_val, (int, float)) and float(t_val) > 0
-                    else None
+                    int(t_val * 1000) if (t_val is not None and t_val > 0) else None
                 )
-                r_val = settings.get("retries")
-                retries = (
-                    min(10, int(r_val))
-                    if isinstance(r_val, int) and r_val >= 0
-                    else None
+                r_val = _parse_int(settings.get("retries"))
+                retries = min(10, r_val) if (r_val is not None and r_val >= 0) else None
+                icmp_enabled = bool(int(r.get("icmp_enabled") or 0))
+                icmp_affects_availability = icmp_enabled and bool(
+                    int(r.get("icmp_affects_availability") or 0)
                 )
                 context_name = str(settings.get("context") or "")
 
@@ -563,6 +584,8 @@ class LibreNmsDb:
                     timeout_ms=timeout_ms,
                     retries=retries,
                     poller_group=int(r.get("poller_group") or 0),
+                    icmp_enabled=icmp_enabled,
+                    icmp_affects_availability=icmp_affects_availability,
                 )
         return devices
 
@@ -790,28 +813,28 @@ class LibreNmsDb:
             "p.ifAlias = COALESCE(v.ifAlias, p.ifAlias), "
             "p.ifInOctets = COALESCE(v.ifInOctets, p.ifInOctets), "
             "p.ifInOctets_prev = COALESCE(v.ifInOctets_prev, p.ifInOctets_prev), "
-            "p.ifInOctets_delta = COALESCE(v.ifInOctets_delta, p.ifInOctets_delta), "
-            "p.ifInOctets_rate = COALESCE(v.ifInOctets_rate, p.ifInOctets_rate), "
+            "p.ifInOctets_delta = CASE WHEN v.ifInOctets IS NOT NULL AND v.ifInOctets_prev IS NOT NULL THEN COALESCE(v.ifInOctets_delta, 0) ELSE COALESCE(v.ifInOctets_delta, p.ifInOctets_delta) END, "
+            "p.ifInOctets_rate = CASE WHEN v.ifInOctets IS NOT NULL AND v.ifInOctets_prev IS NOT NULL THEN COALESCE(v.ifInOctets_rate, 0) ELSE COALESCE(v.ifInOctets_rate, p.ifInOctets_rate) END, "
             "p.ifOutOctets = COALESCE(v.ifOutOctets, p.ifOutOctets), "
             "p.ifOutOctets_prev = COALESCE(v.ifOutOctets_prev, p.ifOutOctets_prev), "
-            "p.ifOutOctets_delta = COALESCE(v.ifOutOctets_delta, p.ifOutOctets_delta), "
-            "p.ifOutOctets_rate = COALESCE(v.ifOutOctets_rate, p.ifOutOctets_rate), "
+            "p.ifOutOctets_delta = CASE WHEN v.ifOutOctets IS NOT NULL AND v.ifOutOctets_prev IS NOT NULL THEN COALESCE(v.ifOutOctets_delta, 0) ELSE COALESCE(v.ifOutOctets_delta, p.ifOutOctets_delta) END, "
+            "p.ifOutOctets_rate = CASE WHEN v.ifOutOctets IS NOT NULL AND v.ifOutOctets_prev IS NOT NULL THEN COALESCE(v.ifOutOctets_rate, 0) ELSE COALESCE(v.ifOutOctets_rate, p.ifOutOctets_rate) END, "
             "p.ifInErrors = COALESCE(v.ifInErrors, p.ifInErrors), "
             "p.ifInErrors_prev = COALESCE(v.ifInErrors_prev, p.ifInErrors_prev), "
-            "p.ifInErrors_delta = COALESCE(v.ifInErrors_delta, p.ifInErrors_delta), "
-            "p.ifInErrors_rate = COALESCE(v.ifInErrors_rate, p.ifInErrors_rate), "
+            "p.ifInErrors_delta = CASE WHEN v.ifInErrors IS NOT NULL AND v.ifInErrors_prev IS NOT NULL THEN COALESCE(v.ifInErrors_delta, 0) ELSE COALESCE(v.ifInErrors_delta, p.ifInErrors_delta) END, "
+            "p.ifInErrors_rate = CASE WHEN v.ifInErrors IS NOT NULL AND v.ifInErrors_prev IS NOT NULL THEN COALESCE(v.ifInErrors_rate, 0) ELSE COALESCE(v.ifInErrors_rate, p.ifInErrors_rate) END, "
             "p.ifOutErrors = COALESCE(v.ifOutErrors, p.ifOutErrors), "
             "p.ifOutErrors_prev = COALESCE(v.ifOutErrors_prev, p.ifOutErrors_prev), "
-            "p.ifOutErrors_delta = COALESCE(v.ifOutErrors_delta, p.ifOutErrors_delta), "
-            "p.ifOutErrors_rate = COALESCE(v.ifOutErrors_rate, p.ifOutErrors_rate), "
+            "p.ifOutErrors_delta = CASE WHEN v.ifOutErrors IS NOT NULL AND v.ifOutErrors_prev IS NOT NULL THEN COALESCE(v.ifOutErrors_delta, 0) ELSE COALESCE(v.ifOutErrors_delta, p.ifOutErrors_delta) END, "
+            "p.ifOutErrors_rate = CASE WHEN v.ifOutErrors IS NOT NULL AND v.ifOutErrors_prev IS NOT NULL THEN COALESCE(v.ifOutErrors_rate, 0) ELSE COALESCE(v.ifOutErrors_rate, p.ifOutErrors_rate) END, "
             "p.ifInUcastPkts = COALESCE(v.ifInUcastPkts, p.ifInUcastPkts), "
             "p.ifInUcastPkts_prev = COALESCE(v.ifInUcastPkts_prev, p.ifInUcastPkts_prev), "
-            "p.ifInUcastPkts_delta = COALESCE(v.ifInUcastPkts_delta, p.ifInUcastPkts_delta), "
-            "p.ifInUcastPkts_rate = COALESCE(v.ifInUcastPkts_rate, p.ifInUcastPkts_rate), "
+            "p.ifInUcastPkts_delta = CASE WHEN v.ifInUcastPkts IS NOT NULL AND v.ifInUcastPkts_prev IS NOT NULL THEN COALESCE(v.ifInUcastPkts_delta, 0) ELSE COALESCE(v.ifInUcastPkts_delta, p.ifInUcastPkts_delta) END, "
+            "p.ifInUcastPkts_rate = CASE WHEN v.ifInUcastPkts IS NOT NULL AND v.ifInUcastPkts_prev IS NOT NULL THEN COALESCE(v.ifInUcastPkts_rate, 0) ELSE COALESCE(v.ifInUcastPkts_rate, p.ifInUcastPkts_rate) END, "
             "p.ifOutUcastPkts = COALESCE(v.ifOutUcastPkts, p.ifOutUcastPkts), "
             "p.ifOutUcastPkts_prev = COALESCE(v.ifOutUcastPkts_prev, p.ifOutUcastPkts_prev), "
-            "p.ifOutUcastPkts_delta = COALESCE(v.ifOutUcastPkts_delta, p.ifOutUcastPkts_delta), "
-            "p.ifOutUcastPkts_rate = COALESCE(v.ifOutUcastPkts_rate, p.ifOutUcastPkts_rate), "
+            "p.ifOutUcastPkts_delta = CASE WHEN v.ifOutUcastPkts IS NOT NULL AND v.ifOutUcastPkts_prev IS NOT NULL THEN COALESCE(v.ifOutUcastPkts_delta, 0) ELSE COALESCE(v.ifOutUcastPkts_delta, p.ifOutUcastPkts_delta) END, "
+            "p.ifOutUcastPkts_rate = CASE WHEN v.ifOutUcastPkts IS NOT NULL AND v.ifOutUcastPkts_prev IS NOT NULL THEN COALESCE(v.ifOutUcastPkts_rate, 0) ELSE COALESCE(v.ifOutUcastPkts_rate, p.ifOutUcastPkts_rate) END, "
             f"{disc_set}"
             "p.poll_time = v.poll_time, "
             "p.poll_prev = COALESCE(v.poll_prev, p.poll_prev), "
@@ -933,4 +956,34 @@ def _as_bytes(raw: Any) -> bytes | None:
         return bytes(raw)
     if isinstance(raw, memoryview):
         return raw.tobytes()
+    return None
+
+
+def _parse_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if s:
+            try:
+                return int(s)
+            except ValueError:
+                return None
+    return None
+
+
+def _parse_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if s:
+            try:
+                return float(s)
+            except ValueError:
+                return None
     return None

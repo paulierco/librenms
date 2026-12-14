@@ -119,17 +119,21 @@ class RrdcachedSink:
                     (await reader.readline()).decode("utf-8", errors="replace").strip()
                 )
                 try:
-                    errs = int(summary.split()[0])
-                except (IndexError, ValueError):
-                    errs = 0
-                for _ in range(max(0, errs)):
+                    status = int(summary.split()[0])
+                except (IndexError, ValueError) as exc:
+                    raise RuntimeError(
+                        f"unexpected rrdcached BATCH summary: {summary!r}"
+                    ) from exc
+                if status < 0:
+                    raise RuntimeError(f"rrdcached BATCH failed: {summary}")
+                for _ in range(status):
                     err_line = (
                         (await reader.readline())
                         .decode("utf-8", errors="replace")
                         .strip()
                     )
                     logger.warning("rrdcached item error: %s", err_line)
-                sent += max(0, len(chunk) - errs)
+                sent += max(0, len(chunk) - status)
         finally:
             writer.close()
             try:
@@ -139,13 +143,33 @@ class RrdcachedSink:
         return sent
 
     async def write_ports(self, samples: list[PortSample]) -> int:
-        return await self.send_batches(self.build_port_commands(samples))
+        cmds = (
+            await asyncio.to_thread(self.build_port_commands, samples)
+            if self.cfg.only_existing_files
+            else self.build_port_commands(samples)
+        )
+        return await self.send_batches(cmds)
 
     async def write_pings(self, pings: list[PingResult]) -> int:
-        return await self.send_batches(self.build_ping_commands(pings))
+        cmds = (
+            await asyncio.to_thread(self.build_ping_commands, pings)
+            if self.cfg.only_existing_files
+            else self.build_ping_commands(pings)
+        )
+        return await self.send_batches(cmds)
 
     async def write_processors(self, samples: list[ProcessorSample]) -> int:
-        return await self.send_batches(self.build_processor_commands(samples))
+        cmds = (
+            await asyncio.to_thread(self.build_processor_commands, samples)
+            if self.cfg.only_existing_files
+            else self.build_processor_commands(samples)
+        )
+        return await self.send_batches(cmds)
 
     async def write_mempools(self, samples: list[MempoolSample]) -> int:
-        return await self.send_batches(self.build_mempool_commands(samples))
+        cmds = (
+            await asyncio.to_thread(self.build_mempool_commands, samples)
+            if self.cfg.only_existing_files
+            else self.build_mempool_commands(samples)
+        )
+        return await self.send_batches(cmds)

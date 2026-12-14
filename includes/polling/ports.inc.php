@@ -11,7 +11,7 @@ use LibreNMS\Util\FastPoller;
 use LibreNMS\Util\Mac;
 use LibreNMS\Util\Number;
 
-if (FastPoller::shouldSkipPhpPorts((int) ($device['device_id'] ?? 0))) {
+if (FastPoller::shouldSkipPhpPorts((int) ($device['device_id'] ?? 0), device: $device)) {
     Log::info('Skipping PHP ports polling: freshly handled by librenms-fast-poller');
 
     return;
@@ -883,6 +883,8 @@ foreach ($ports as $port) {
 $updated = DB::table('ports')->whereIntegerInRaw('port_id', $globally_updated_port_ids)->update($device_global_ports);
 
 d_echo("$updated updated\n");
+
+FastPoller::markPhpPortsSynced((int) ($device['device_id'] ?? 0));
 
 // Clear Variables Here
 unset($port_stats, $ports_found, $data_oids, $stat_oids, $stat_oids_db, $stat_oids_db_extended, $cisco_oids, $pagp_oids, $ifmib_oids, $hc_test, $ports_mapped, $ports, $_stat_oids, $rrd_def);

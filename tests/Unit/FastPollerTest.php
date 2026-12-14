@@ -131,4 +131,51 @@ final class FastPollerTest extends TestCase
         $this->assertFalse(FastPoller::shouldSkipPhpProcessors(42, $now));
         $this->assertFalse(FastPoller::shouldSkipPhpMempools(42, $now));
     }
+
+    public function testRequiresPhpPortsGuardsCustomOsHandlersAndPeriodicSync(): void
+    {
+        LibrenmsConfig::set('fast_poller.enable', true);
+        LibrenmsConfig::set('fast_poller.skip_php_ports', true);
+        LibrenmsConfig::set('fast_poller.stale_seconds', 180);
+        LibrenmsConfig::set('fast_poller.full_php_ports_interval', 3600);
+        LibrenmsConfig::set('fast_poller.redis_prefix', 'librenms:fastpoller');
+
+        $now = 1_750_000_000;
+        $store = [
+            'librenms:fastpoller:device:42:ports:ts' => (string) ($now - 20),
+        ];
+        $writes = [];
+        FastPoller::setTestReaders(
+            fn (string $key, string $field): ?string => $store["$key:$field"] ?? null,
+            null,
+            function (string $key, string $field, string $val, int $ttl) use (&$store, &$writes): void {
+                $store["$key:$field"] = $val;
+                $writes[] = [$key, $field, $val, $ttl];
+            },
+        );
+
+        $genericDevice = ['device_id' => 42, 'os' => 'generic', 'hardware' => 'SwitchX'];
+
+        // Before periodic full PHP sync has run -> must NOT skip PHP ports yet
+        $this->assertFalse(FastPoller::shouldSkipPhpPorts(42, $now, $genericDevice));
+
+        // After PHP ports completes and records sync marker -> skips subsequent polls
+        FastPoller::markPhpPortsSynced(42, $now);
+        $this->assertCount(1, $writes);
+        $this->assertSame('librenms:fastpoller:device:42:ports_php_sync', $writes[0][0]);
+        $this->assertTrue(FastPoller::shouldSkipPhpPorts(42, $now + 60, $genericDevice));
+
+        // Once full_php_ports_interval expires (even with fresh ports heartbeat) -> runs PHP ports again
+        $store['librenms:fastpoller:device:42:ports:ts'] = (string) ($now + 3680);
+        $this->assertFalse(FastPoller::shouldSkipPhpPorts(42, $now + 3700, $genericDevice));
+
+        // Special OS handlers (f5, exalink-fusion, custom includes/polling/ports/os/*.inc.php, bad_ifXEntry) never skip
+        $store['librenms:fastpoller:device:42:ports:ts'] = (string) ($now + 40);
+        $this->assertFalse(FastPoller::shouldSkipPhpPorts(42, $now + 60, ['device_id' => 42, 'os' => 'f5']));
+        $this->assertFalse(FastPoller::shouldSkipPhpPorts(42, $now + 60, ['device_id' => 42, 'os' => 'exalink-fusion']));
+        $this->assertFalse(FastPoller::shouldSkipPhpPorts(42, $now + 60, ['device_id' => 42, 'os' => 'ciscosb']));
+
+        LibrenmsConfig::set('os.generic.bad_ifXEntry', ['BadSwitch1000']);
+        $this->assertFalse(FastPoller::shouldSkipPhpPorts(42, $now + 60, ['device_id' => 42, 'os' => 'generic', 'hardware' => 'badswitch1000']));
+    }
 }

@@ -368,6 +368,13 @@ class PortInventory:
     if_speed: int | None = None
 
 
+def strip_ip_brackets(value: str) -> str:
+    trimmed = value.strip()
+    if trimmed.startswith("[") and trimmed.endswith("]"):
+        return trimmed[1:-1]
+    return trimmed
+
+
 @dataclass(slots=True)
 class DeviceInventory:
     device_id: int
@@ -380,6 +387,8 @@ class DeviceInventory:
     timeout_ms: int | None = None
     retries: int | None = None
     poller_group: int = 0
+    icmp_enabled: bool = True
+    icmp_affects_availability: bool = True
     ports_by_index: dict[int, PortInventory] = field(default_factory=dict)
     processors: list[ProcessorInventory] = field(default_factory=list)
     all_processors_numeric: bool = True
@@ -391,7 +400,7 @@ class DeviceInventory:
         overwrite_ip: str | None, raw_ip: bytes | None, hostname: str
     ) -> IpAddr | None:
         if overwrite_ip:
-            trimmed = overwrite_ip.strip()
+            trimmed = strip_ip_brackets(overwrite_ip)
             if trimmed:
                 try:
                     return ipaddress.ip_address(trimmed)
@@ -403,7 +412,7 @@ class DeviceInventory:
             if len(raw_ip) == 16:
                 v6 = ipaddress.IPv6Address(raw_ip)
                 return v6.ipv4_mapped if v6.ipv4_mapped is not None else v6
-        trimmed_host = hostname.strip()
+        trimmed_host = strip_ip_brackets(hostname)
         if trimmed_host:
             try:
                 return ipaddress.ip_address(trimmed_host)
@@ -440,6 +449,7 @@ class PortSample:
     in_multicast_pkts: int | None = None
     out_multicast_pkts: int | None = None
     is_hc_octets: bool = False
+    is_hc_ucast_pkts: bool = False
 
     def to_rrd_values(self) -> str:
         vals = (
@@ -565,17 +575,36 @@ def compute_dirty_update(
     prev: CachedPortState | None, sample: PortSample
 ) -> tuple[DirtyPortUpdate, CachedPortState]:
     curr_ts = max(0, sample.timestamp)
-    prev_ts = max(0, prev.timestamp) if prev is not None else None
+    # Ignore DB-seeded initial cache entries (timestamp == 0) so Cycle 1 never computes a bogus period
+    prev_ts = prev.timestamp if (prev is not None and prev.timestamp > 0) else None
     period = curr_ts - prev_ts if prev_ts is not None and curr_ts > prev_ts else None
+
+    oper_changed = (
+        prev is not None
+        and sample.if_oper_status is not None
+        and prev.if_oper_status != sample.if_oper_status
+    )
+    admin_changed = (
+        prev is not None
+        and sample.if_admin_status is not None
+        and prev.if_admin_status != sample.if_admin_status
+    )
+    speed_changed = (
+        prev is not None
+        and sample.if_speed is not None
+        and prev.if_speed != sample.if_speed
+    )
+    alias_changed = (
+        prev is not None
+        and sample.if_alias is not None
+        and prev.if_alias != sample.if_alias
+    )
 
     if prev is None:
         metadata_changed = True
     else:
         metadata_changed = (
-            prev.if_oper_status != sample.if_oper_status
-            or prev.if_admin_status != sample.if_admin_status
-            or prev.if_speed != sample.if_speed
-            or prev.if_alias != sample.if_alias
+            oper_changed or admin_changed or speed_changed or alias_changed
         )
 
     events: list[PortEvent] = []
@@ -648,12 +677,14 @@ def compute_dirty_update(
         prev.out_errors if prev else None, sample.out_errors, False
     )
     in_uc_d = counter_delta(
-        prev.in_ucast_pkts if prev else None, sample.in_ucast_pkts, sample.is_hc_octets
+        prev.in_ucast_pkts if prev else None,
+        sample.in_ucast_pkts,
+        sample.is_hc_ucast_pkts,
     )
     out_uc_d = counter_delta(
         prev.out_ucast_pkts if prev else None,
         sample.out_ucast_pkts,
-        sample.is_hc_octets,
+        sample.is_hc_ucast_pkts,
     )
 
     update = DirtyPortUpdate(
@@ -665,11 +696,11 @@ def compute_dirty_update(
         metadata_changed=metadata_changed,
         events=events,
         if_oper_status=sample.if_oper_status,
-        if_oper_status_prev=prev.if_oper_status if prev else None,
+        if_oper_status_prev=prev.if_oper_status if (prev and oper_changed) else None,
         if_admin_status=sample.if_admin_status,
-        if_admin_status_prev=prev.if_admin_status if prev else None,
+        if_admin_status_prev=prev.if_admin_status if (prev and admin_changed) else None,
         if_speed=sample.if_speed,
-        if_speed_prev=prev.if_speed if prev else None,
+        if_speed_prev=prev.if_speed if (prev and speed_changed) else None,
         if_alias=sample.if_alias,
         in_octets=sample.in_octets,
         in_octets_prev=prev.in_octets if prev else None,
@@ -701,10 +732,26 @@ def compute_dirty_update(
 
     next_state = CachedPortState(
         timestamp=sample.timestamp,
-        if_oper_status=sample.if_oper_status,
-        if_admin_status=sample.if_admin_status,
-        if_speed=sample.if_speed,
-        if_alias=sample.if_alias,
+        if_oper_status=(
+            sample.if_oper_status
+            if sample.if_oper_status is not None
+            else (prev.if_oper_status if prev else None)
+        ),
+        if_admin_status=(
+            sample.if_admin_status
+            if sample.if_admin_status is not None
+            else (prev.if_admin_status if prev else None)
+        ),
+        if_speed=(
+            sample.if_speed
+            if sample.if_speed is not None
+            else (prev.if_speed if prev else None)
+        ),
+        if_alias=(
+            sample.if_alias
+            if sample.if_alias is not None
+            else (prev.if_alias if prev else None)
+        ),
         in_octets=sample.in_octets,
         out_octets=sample.out_octets,
         in_errors=sample.in_errors,
@@ -743,6 +790,7 @@ class DevicePollOutcome:
     device_id: int
     hostname: str
     samples: list[PortSample] = field(default_factory=list)
+    ports_complete: bool = False
     processor_samples: list[ProcessorSample] = field(default_factory=list)
     processors_complete: bool = False
     mempool_samples: list[MempoolSample] = field(default_factory=list)

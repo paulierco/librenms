@@ -62,11 +62,13 @@ class RedisStateSink:
             for p in pings:
                 key = f"{prefix}:device:{p.device_id}:icmp"
                 avg = f"{p.avg_ms:.3f}" if p.avg_ms is not None else "NaN"
+                loss_pct = min(99.0, p.loss_pct) if p.is_up() else 100.0
                 pipe.hset(
                     key,
                     mapping={
                         "up": "1" if p.is_up() else "0",
-                        "loss_pct": f"{p.loss_pct:.2f}",
+                        "loss_pct": f"{loss_pct:.2f}",
+                        "target": str(p.target_ip),
                         "avg_ms": avg,
                         "ts": str(p.timestamp),
                     },
