@@ -3,11 +3,19 @@
 use App\Facades\DeviceCache;
 use App\Facades\LibrenmsConfig;
 use App\Models\Eventlog;
+use Illuminate\Support\Facades\Log;
 use LibreNMS\Enum\Severity;
 use LibreNMS\RRD\RrdDefinition;
 use LibreNMS\Util\Debug;
+use LibreNMS\Util\FastPoller;
 use LibreNMS\Util\Mac;
 use LibreNMS\Util\Number;
+
+if (FastPoller::shouldSkipPhpPorts((int) ($device['device_id'] ?? 0))) {
+    Log::info('Skipping PHP ports polling: freshly handled by librenms-fast-poller');
+
+    return;
+}
 
 // Build SNMP Cache Array
 $data_oids = [

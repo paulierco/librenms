@@ -1,0 +1,104 @@
+<?php
+
+declare(strict_types=1);
+
+namespace LibreNMS\Tests\Unit;
+
+use App\Facades\LibrenmsConfig;
+use LibreNMS\Tests\TestCase;
+use LibreNMS\Util\FastPoller;
+
+final class FastPollerTest extends TestCase
+{
+    protected function tearDown(): void
+    {
+        FastPoller::setTestReaders(null);
+        parent::tearDown();
+    }
+
+    public function testDisabledByDefaultNeverSkipsPhpPorts(): void
+    {
+        LibrenmsConfig::set('fast_poller.enable', false);
+        LibrenmsConfig::set('fast_poller.skip_php_ports', true);
+
+        FastPoller::setTestReaders(fn (): string => (string) time());
+
+        $this->assertFalse(FastPoller::shouldSkipPhpPorts(42));
+    }
+
+    public function testFreshRedisHeartbeatSkipsPhpPorts(): void
+    {
+        LibrenmsConfig::set('fast_poller.enable', true);
+        LibrenmsConfig::set('fast_poller.skip_php_ports', true);
+        LibrenmsConfig::set('fast_poller.stale_seconds', 180);
+        LibrenmsConfig::set('fast_poller.redis_prefix', 'librenms:fastpoller');
+
+        $now = 1_750_000_000;
+        $seenKey = null;
+        FastPoller::setTestReaders(function (string $key, string $field) use (&$seenKey, $now): string {
+            $seenKey = "$key:$field";
+
+            return (string) ($now - 45);
+        });
+
+        $this->assertTrue(FastPoller::shouldSkipPhpPorts(42, $now));
+        $this->assertSame('librenms:fastpoller:device:42:ports:ts', $seenKey);
+    }
+
+    public function testStaleRedisHeartbeatFallsBackToPhpPorts(): void
+    {
+        LibrenmsConfig::set('fast_poller.enable', true);
+        LibrenmsConfig::set('fast_poller.skip_php_ports', true);
+        LibrenmsConfig::set('fast_poller.stale_seconds', 180);
+        LibrenmsConfig::set('fast_poller.use_db_fallback', false);
+
+        $now = 1_750_000_000;
+        FastPoller::setTestReaders(fn (): string => (string) ($now - 300));
+
+        $this->assertFalse(FastPoller::shouldSkipPhpPorts(42, $now));
+    }
+
+    public function testDbFallbackUsedOnlyWhenEnabled(): void
+    {
+        LibrenmsConfig::set('fast_poller.enable', true);
+        LibrenmsConfig::set('fast_poller.skip_php_ports', true);
+        LibrenmsConfig::set('fast_poller.stale_seconds', 180);
+        LibrenmsConfig::set('fast_poller.use_db_fallback', true);
+
+        $now = 1_750_000_000;
+        FastPoller::setTestReaders(
+            fn (): null => null,
+            fn (int $deviceId): ?int => $deviceId === 99 ? ($now - 20) : null
+        );
+
+        $this->assertTrue(FastPoller::shouldSkipPhpPorts(99, $now));
+        $this->assertFalse(FastPoller::shouldSkipPhpPorts(100, $now));
+    }
+
+    public function testTimestampFreshnessBounds(): void
+    {
+        $now = 1_750_000_000;
+
+        $this->assertFalse(FastPoller::isFreshTimestamp(null, 180, $now));
+        $this->assertFalse(FastPoller::isFreshTimestamp(0, 180, $now));
+        $this->assertTrue(FastPoller::isFreshTimestamp($now - 180, 180, $now));
+        $this->assertFalse(FastPoller::isFreshTimestamp($now - 181, 180, $now));
+        $this->assertTrue(FastPoller::isFreshTimestamp($now + 30, 180, $now));
+        $this->assertFalse(FastPoller::isFreshTimestamp($now + 120, 180, $now));
+    }
+
+    public function testIcmpDownCheckRespectsFreshness(): void
+    {
+        LibrenmsConfig::set('fast_poller.enable', true);
+        LibrenmsConfig::set('fast_poller.stale_seconds', 180);
+
+        $now = 1_750_000_000;
+        FastPoller::setTestReaders(fn (string $key, string $field): ?string => match ($field) {
+            'ts' => (string) ($now - 10),
+            'up' => '0',
+            default => null,
+        });
+
+        $this->assertTrue(FastPoller::isIcmpDown(7, $now));
+    }
+}

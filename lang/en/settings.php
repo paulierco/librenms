@@ -90,6 +90,7 @@ return [
             'dispatcherservice' => ['name' => 'Dispatcher Service'],
             'poller_modules' => ['name' => 'Poller Modules'],
             'ports' => ['name' => 'Ports Poller Module'],
+            'fast_poller' => ['name' => 'Rust Fast Poller Sidecar'],
         ],
         'system' => [
             'billing' => ['name' => 'Billing'],
@@ -1026,6 +1027,28 @@ return [
                     'description' => 'Top Ports',
                     'help' => 'Number of top ports to show on the front page',
                 ],
+            ],
+        ],
+        'fast_poller' => [
+            'enable' => [
+                'description' => 'Enable Rust Fast Poller integration',
+                'help' => 'Enable coordination with the optional librenms-fast-poller Rust sidecar daemon (misc/fast-poller).',
+            ],
+            'skip_php_ports' => [
+                'description' => 'Skip PHP ports polling when handled by Fast Poller',
+                'help' => 'Skip includes/polling/ports.inc.php for devices with a fresh sidecar heartbeat. Automatically falls back to PHP polling if the sidecar stops or goes stale.',
+            ],
+            'stale_seconds' => [
+                'description' => 'Sidecar heartbeat stale threshold',
+                'help' => 'Maximum age (in seconds) of a sidecar heartbeat before LibreNMS falls back to standard PHP ports polling.',
+            ],
+            'redis_prefix' => [
+                'description' => 'Sidecar Redis key prefix',
+                'help' => 'Must match [redis].key_prefix in librenms-fast-poller config.toml (default: librenms:fastpoller).',
+            ],
+            'use_db_fallback' => [
+                'description' => 'Use MariaDB ports.poll_time fallback when Redis is unavailable',
+                'help' => 'If Redis has no fresh sidecar heartbeat, also check MAX(ports.poll_time) when sidecar MariaDB write-back is enabled.',
             ],
         ],
         'fping_options' => [

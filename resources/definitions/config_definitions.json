@@ -2492,6 +2492,42 @@
             "order": 0,
             "type": "integer"
         },
+        "fast_poller.enable": {
+            "default": false,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 0,
+            "type": "boolean"
+        },
+        "fast_poller.skip_php_ports": {
+            "default": false,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 1,
+            "type": "boolean"
+        },
+        "fast_poller.stale_seconds": {
+            "default": 180,
+            "units": "seconds",
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 2,
+            "type": "integer"
+        },
+        "fast_poller.redis_prefix": {
+            "default": "librenms:fastpoller",
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 3,
+            "type": "text"
+        },
+        "fast_poller.use_db_fallback": {
+            "default": false,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 4,
+            "type": "boolean"
+        },
         "favicon": {
             "default": "",
             "group": "webui",

@@ -1,0 +1,80 @@
+# librenms-fast-poller configuration example
+# Copy to config.toml and fill in your LibreNMS environment details.
+# Sensitive values can also be supplied via environment variables:
+#   LIBRENMS_DB_URL, LIBRENMS_REDIS_URL, LIBRENMS_TSDB_TOKEN
+
+[general]
+# Optional LibreNMS poller_group IDs to poll (empty = poll all enabled devices)
+poller_groups = []
+# How often to refresh device & port inventory from MariaDB (seconds)
+inventory_refresh_secs = 300
+# Number of concurrent SNMP device polls in flight
+snmp_concurrency = 256
+# Number of concurrent ICMP probes in flight
+icmp_concurrency = 512
+# UDP/ICMP OS socket buffer size in bytes (default: 8 MiB)
+socket_buffer_bytes = 8388608
+# Skip SNMP polling for devices marked down by the 15s ICMP engine
+skip_snmp_when_icmp_down = true
+# Dry-run mode: poll and log stats without writing to MariaDB/rrdcached/TSDB
+dry_run = false
+
+[polling]
+# High-frequency SNMP port polling interval (seconds)
+snmp_interval_secs = 60
+# High-frequency ICMP ping sweep interval (seconds)
+icmp_interval_secs = 15
+# Number of ICMP echo packets per device per sweep
+icmp_count = 3
+# Per-packet ICMP timeout in milliseconds
+icmp_timeout_ms = 1000
+# Enable selected-port polling (ignore disabled/deleted ports)
+only_active_ports = false
+# Adaptive SNMP GETBULK settings
+initial_max_repeaters = 40
+min_max_repeaters = 5
+max_max_repeaters = 64
+min_timeout_ms = 500
+max_timeout_ms = 5000
+max_retries = 2
+
+[database]
+# MariaDB / MySQL connection URI (or set LIBRENMS_DB_URL env var)
+url = "mysql://librenms:CHANGE_ME@127.0.0.1:3306/librenms"
+max_connections = 8
+# Write dirty-only batched port status/counter updates back to MariaDB
+write_back_enabled = false
+# Number of rows per multi-row INSERT ... ON DUPLICATE KEY UPDATE batch
+write_batch_size = 500
+# Only update MariaDB ports rows when status/speed/alias changes (never write raw counters to SQL)
+metadata_changes_only = true
+
+[redis]
+enabled = false
+# Redis URL (or set LIBRENMS_REDIS_URL env var)
+url = "redis://127.0.0.1:6379/0"
+key_prefix = "librenms:fastpoller"
+ttl_secs = 120
+
+[rrdcached]
+enabled = false
+# Supports unix:/run/rrdcached.sock or tcp:127.0.0.1:42217
+address = "unix:/run/rrdcached.sock"
+# Maximum UPDATE commands per rrdcached BATCH transaction
+batch_size = 500
+# Skip RRD files that do not exist yet (let LibreNMS discovery create RRD headers)
+only_existing_files = true
+rrd_dir = "/opt/librenms/rrd"
+
+[tsdb]
+# VictoriaMetrics or InfluxDB v2 Line Protocol endpoint (gzip compressed batches)
+enabled = false
+# Examples:
+#   VictoriaMetrics: "http://127.0.0.1:8428/api/v2/write?bucket=librenms"
+#   InfluxDB v2:     "http://127.0.0.1:8086/api/v2/write?org=myorg&bucket=librenms&precision=s"
+write_url = "http://127.0.0.1:8428/api/v2/write?bucket=librenms"
+# Bearer/Token header (or set LIBRENMS_TSDB_TOKEN env var; leave empty for VictoriaMetrics without auth)
+token = ""
+batch_lines = 2000
+timeout_ms = 5000
+gzip = true

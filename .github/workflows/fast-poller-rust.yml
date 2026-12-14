@@ -1,0 +1,177 @@
+name: Rust Fast Poller CI
+
+on:
+  push:
+    paths:
+      - 'misc/fast-poller/**'
+      - 'misc/librenms-fast-poller.service'
+      - 'LibreNMS/Util/FastPoller.php'
+      - 'includes/polling/ports.inc.php'
+      - 'tests/Unit/FastPollerTest.php'
+      - '.github/workflows/fast-poller-rust.yml'
+  pull_request:
+    paths:
+      - 'misc/fast-poller/**'
+      - 'misc/librenms-fast-poller.service'
+      - 'LibreNMS/Util/FastPoller.php'
+      - 'includes/polling/ports.inc.php'
+      - 'tests/Unit/FastPollerTest.php'
+      - '.github/workflows/fast-poller-rust.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-lint-and-test:
+    name: Rust fmt, clippy, tests & bench-mock
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: misc/fast-poller
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable + rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: misc/fast-poller
+
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy lints (deny warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust unit & protocol integration tests
+        run: cargo test --all-targets -- --nocapture
+
+      - name: Build optimized release binary
+        run: cargo build --release
+
+      - name: Run local UDP mock scale benchmark & assert invariants
+        run: |
+          OUT=$(./target/release/librenms-fast-poller bench-mock --devices 50 --ports-per-device 48 --concurrency 64 --rounds 2)
+          echo "$OUT"
+          echo "$OUT" | grep -q "Round 1/2: devices=50 (err=0) | ports=2400"
+          echo "$OUT" | grep -q "Round 2/2: devices=50 (err=0) | ports=2400"
+          echo "$OUT" | grep "Round 2/2:" | grep -q "dirty_meta_rows=0"
+
+  live-mariadb-redis-e2e:
+    name: Live MariaDB + Redis + Rust→PHP E2E
+    runs-on: ubuntu-latest
+    services:
+      mariadb:
+        image: mariadb:10.11
+        env:
+          MYSQL_ROOT_PASSWORD: rootpassword
+          MYSQL_DATABASE: librenms
+          MYSQL_USER: librenms
+          MYSQL_PASSWORD: librenms_ci_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: misc/fast-poller
+
+      - name: Load LibreNMS MariaDB schema
+        run: |
+          mysql -h 127.0.0.1 -P 3306 -u librenms -plibrenms_ci_password librenms < database/schema/mysql-schema.sql
+
+      - name: Run Rust live MariaDB & Redis integration tests
+        working-directory: misc/fast-poller
+        env:
+          TEST_LIBRENMS_DB_URL: mysql://librenms:librenms_ci_password@127.0.0.1:3306/librenms
+          TEST_REDIS_URL: redis://127.0.0.1:6379/0
+          TEST_REDIS_PREFIX: librenms:fastpoller
+        run: cargo test --test live_services_tests -- --nocapture
+
+      - name: Setup PHP 8.4 + phpredis for cross-language Rust→Redis→PHP test
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: redis
+          tools: none
+
+      - name: Verify LibreNMS PHP FastPoller reads raw Rust Redis keys despite OPT_PREFIX
+        run: |
+          php -r '
+          namespace App\Facades {
+              class LibrenmsConfig {
+                  public static array $data = [];
+                  public static function get(string $k, mixed $d = null): mixed { return self::$data[$k] ?? $d; }
+              }
+          }
+          namespace Illuminate\Support\Facades {
+              class Log {
+                  public static function debug(string $m): void {}
+              }
+              class Redis {
+                  public static \Redis $client;
+                  public static function connection(): object {
+                      return new class(self::$client) {
+                          public function __construct(private \Redis $c) {}
+                          public function client(): \Redis { return $this->c; }
+                      };
+                  }
+                  public static function hGet(string $k, string $f): mixed { return self::$client->hGet($k, $f); }
+              }
+          }
+          namespace {
+              require "LibreNMS/Util/FastPoller.php";
+              use App\Facades\LibrenmsConfig;
+              use Illuminate\Support\Facades\Redis;
+              use LibreNMS\Util\FastPoller;
+
+              $client = new \Redis();
+              $client->connect("127.0.0.1", 6379);
+              // Simulate Laravel default REDIS_PREFIX to prove rawCommand bypass works
+              $client->setOption(\Redis::OPT_PREFIX, "librenms_database_");
+              Redis::$client = $client;
+
+              LibrenmsConfig::$data = [
+                  "fast_poller.enable" => true,
+                  "fast_poller.skip_php_ports" => true,
+                  "fast_poller.stale_seconds" => 180,
+                  "fast_poller.redis_prefix" => "librenms:fastpoller",
+                  "fast_poller.use_db_fallback" => false,
+              ];
+
+              // Device 9001 was published by Rust live_redis_heartbeat_and_icmp_publish
+              assert(FastPoller::shouldSkipPhpPorts(9001) === true, "expected device 9001 fresh in Redis");
+              // Device 9999 was never published -> must fall back to PHP polling
+              assert(FastPoller::shouldSkipPhpPorts(9999) === false, "expected device 9999 fallback");
+              // Device 9002 was marked ICMP down by Rust
+              assert(FastPoller::isIcmpDown(9002) === true, "expected device 9002 ICMP down");
+              assert(FastPoller::isIcmpDown(9001) === false, "expected device 9001 not ICMP down");
+
+              echo "Cross-language Rust -> Redis (with OPT_PREFIX) -> PHP FastPoller E2E PASSED\n";
+          }
+          '
