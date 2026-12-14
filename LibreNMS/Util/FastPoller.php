@@ -274,7 +274,7 @@ final class FastPoller
             if (is_object($client) && method_exists($client, 'rawCommand')) {
                 // PhpRedis \RedisCluster requires the routing key as the first argument to rawCommand()
                 if (is_a($client, 'RedisCluster')) {
-                    return $client->rawCommand($key, 'HGET', $key, $field);
+                    return $client->rawcommand($key, 'HGET', $key, $field);
                 }
 
                 return $client->rawCommand('HGET', $key, $field);
@@ -306,8 +306,8 @@ final class FastPoller
             }
             if (is_object($client) && method_exists($client, 'rawCommand')) {
                 if (is_a($client, 'RedisCluster')) {
-                    $client->rawCommand($key, 'HSET', $key, $field, $value);
-                    $client->rawCommand($key, 'EXPIRE', $key, $ttlSeconds);
+                    $client->rawcommand($key, 'HSET', $key, $field, $value);
+                    $client->rawcommand($key, 'EXPIRE', $key, $ttlSeconds);
                 } else {
                     $client->rawCommand('HSET', $key, $field, $value);
                     $client->rawCommand('EXPIRE', $key, $ttlSeconds);
