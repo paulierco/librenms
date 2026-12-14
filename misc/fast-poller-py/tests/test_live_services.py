@@ -68,16 +68,23 @@ async def test_live_mariadb_ghost_safe_sql_and_redis_heartbeats() -> None:
     conn = pymysql.connect(**kwargs)
     try:
         with conn.cursor() as cur:
-            # Seed 2 devices, 2 ports (one active, one soft-deleted), 1 processor, 1 mempool
+            cur.execute("DELETE FROM eventlog WHERE device_id IN (9001, 9002)")
+            cur.execute("DELETE FROM ports WHERE port_id IN (9101, 9102, 999999)")
+            cur.execute("DELETE FROM processors WHERE processor_id = 9201")
+            cur.execute("DELETE FROM mempools WHERE mempool_id = 9301")
+            cur.execute("DELETE FROM devices WHERE device_id IN (9001, 9002)")
+
+            # Seed 2 devices (9001 with SNMPv3 authPriv, 9002 with SNMPv2c)
             cur.execute(
-                "INSERT INTO devices (device_id, hostname, ip, status, disabled) "
-                "VALUES (9001, 'fp-py-core.lab', %s, 1, 0), "
-                "(9002, 'fp-py-down.lab', %s, 1, 0) "
-                "ON DUPLICATE KEY UPDATE hostname=VALUES(hostname), disabled=0",
-                (
-                    ipaddress.IPv4Address("127.0.0.1").packed,
-                    ipaddress.IPv4Address("192.0.2.55").packed,
-                ),
+                "INSERT INTO devices (device_id, hostname, overwrite_ip, ip, community, "
+                "snmpver, authlevel, authname, authpass, authalgo, cryptopass, cryptoalgo, "
+                "port, transport, snmp_disable, disabled, status, status_reason, "
+                "poller_group, type) VALUES "
+                "(9001, 'fp-py-core.lab', '127.0.0.1', INET6_ATON('127.0.0.1'), '', "
+                "'v3', 'authPriv', 'pyv3user', 'pyauthpass123', 'SHA-256', "
+                "'pyprivpass123', 'AES', 161, 'udp', 0, 0, 1, '', 0, 'network'), "
+                "(9002, 'fp-py-down.lab', '192.0.2.55', INET6_ATON('192.0.2.55'), 'public', "
+                "'v2c', '', '', '', '', '', '', 161, 'udp', 0, 0, 1, '', 0, 'network')"
             )
 
             # Populate modern secrets + device_polling_methods if present on this schema
@@ -112,20 +119,18 @@ async def test_live_mariadb_ghost_safe_sql_and_redis_heartbeats() -> None:
                 )
 
             cur.execute(
-                "INSERT INTO ports (port_id, device_id, ifIndex, ifName, ifDescr, ifOperStatus, ifAdminStatus, ifSpeed, deleted) "
-                "VALUES (9101, 9001, 1, 'et-0/0/1', 'Ethernet1', 'up', 'up', 10000000000, 0), "
-                "(9102, 9001, 2, 'et-0/0/2', 'Ethernet2', 'up', 'up', 1000000000, 1) "
-                "ON DUPLICATE KEY UPDATE ifOperStatus=VALUES(ifOperStatus), deleted=VALUES(deleted)"
+                "INSERT INTO ports (port_id, device_id, ifIndex, ifName, ifDescr, ifAlias, "
+                "ifOperStatus, ifAdminStatus, ifSpeed, deleted, disabled, `ignore`) "
+                "VALUES (9101, 9001, 1, 'et-0/0/1', 'Ethernet1', 'Old', 'up', 'up', 10000000000, 0, 0, 0), "
+                "(9102, 9001, 2, 'et-0/0/2', 'Ethernet2', 'Deleted', 'up', 'up', 1000000000, 1, 0, 0)"
             )
             cur.execute(
                 "INSERT INTO processors (processor_id, device_id, processor_oid, processor_index, processor_type, processor_descr, processor_usage, processor_precision) "
-                "VALUES (9201, 9001, '.1.3.6.1.2.1.25.3.3.1.2.1', '1', 'hr', 'CPU0', 0, 1) "
-                "ON DUPLICATE KEY UPDATE processor_usage=0"
+                "VALUES (9201, 9001, '.1.3.6.1.2.1.25.3.3.1.2.1', '1', 'hr', 'CPU0', 0, 1)"
             )
             cur.execute(
                 "INSERT INTO mempools (mempool_id, device_id, mempool_index, mempool_type, mempool_class, mempool_precision, mempool_descr, mempool_perc, mempool_used, mempool_free, mempool_total, mempool_used_oid, mempool_total_oid, mempool_deleted) "
-                "VALUES (9301, 9001, '1', 'hrstorage', 'system', 1024, 'RAM', 0, 0, 0, 8388608, '.1.3.6.1.2.1.25.2.3.1.6.1', '.1.3.6.1.2.1.25.2.3.1.5.1', 0) "
-                "ON DUPLICATE KEY UPDATE mempool_perc=0, mempool_deleted=0"
+                "VALUES (9301, 9001, '1', 'hrstorage', 'system', 1024, 'RAM', 0, 0, 0, 8388608, '.1.3.6.1.2.1.25.2.3.1.6.1', '.1.3.6.1.2.1.25.2.3.1.5.1', 0)"
             )
     finally:
         conn.close()
