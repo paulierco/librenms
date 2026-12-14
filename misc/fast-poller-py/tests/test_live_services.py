@@ -84,7 +84,7 @@ async def test_live_mariadb_ghost_safe_sql_and_redis_heartbeats() -> None:
                 "'v3', 'authPriv', 'pyv3user', 'pyauthpass123', 'SHA-256', "
                 "'pyprivpass123', 'AES', 161, 'udp', 0, 0, 1, '', 0, 'network'), "
                 "(9002, 'fp-py-down.lab', '192.0.2.55', INET6_ATON('192.0.2.55'), 'public', "
-                "'v2c', '', '', '', '', '', '', 161, 'udp', 0, 0, 1, '', 0, 'network')"
+                "'v2c', NULL, NULL, NULL, NULL, NULL, NULL, 161, 'udp', 0, 0, 1, '', 0, 'network')"
             )
 
             # Populate modern secrets + device_polling_methods if present on this schema
