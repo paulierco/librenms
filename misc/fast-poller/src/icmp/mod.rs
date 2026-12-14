@@ -3,17 +3,19 @@
 //! `SOCK_DGRAM` fallback when Linux `ping_group_range` permits) to sweep thousands
 //! of devices concurrently with zero `fping` subprocess forks and shared-IP deduplication.
 
-use crate::models::{DeviceInventory, PingResult};
+use crate::models::{strip_ip_brackets, DeviceInventory, PingResult};
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
 const ICMP_ECHO_REQUEST: u8 = 8;
@@ -132,6 +134,7 @@ pub struct IcmpPinger {
     socket_buffer_bytes: usize,
     count: u16,
     timeout: Duration,
+    sweep_counter: AtomicU16,
 }
 
 impl IcmpPinger {
@@ -146,7 +149,13 @@ impl IcmpPinger {
             socket_buffer_bytes,
             count: count.max(1),
             timeout: Duration::from_millis(timeout_ms.max(100)),
+            sweep_counter: AtomicU16::new(0),
         }
+    }
+
+    fn next_ident(&self, salt: u16) -> u16 {
+        let seq = self.sweep_counter.fetch_add(1, Ordering::Relaxed);
+        (std::process::id() as u16) ^ salt ^ seq.wrapping_mul(0x9E37)
     }
 
     fn open_socket(&self, domain: Domain, proto: Protocol) -> Result<(Socket, SocketMode)> {
@@ -171,23 +180,53 @@ impl IcmpPinger {
         }
     }
 
-    /// Sweep all IPv4 and IPv6 devices concurrently (with async DNS fallback when `target_ip` is unset).
+    /// Sweep all IPv4 and IPv6 devices concurrently (with parallel async DNS fallback when `target_ip` is unset).
     pub async fn ping_devices(&self, devices: &[Arc<DeviceInventory>]) -> Result<Vec<PingResult>> {
         let mut v4_targets: Vec<(Arc<DeviceInventory>, Ipv4Addr)> = Vec::new();
         let mut v6_targets: Vec<(Arc<DeviceInventory>, Ipv6Addr)> = Vec::new();
+        let mut unresolved: Vec<Arc<DeviceInventory>> = Vec::new();
 
         for d in devices {
-            let ip = match d.target_ip {
-                Some(ip) => Some(ip),
-                None => tokio::net::lookup_host((d.hostname.as_str(), 0))
-                    .await
-                    .ok()
-                    .and_then(|mut it| it.next().map(|sa| sa.ip())),
-            };
-            match ip {
+            match d.target_ip {
                 Some(IpAddr::V4(v4)) => v4_targets.push((Arc::clone(d), v4)),
                 Some(IpAddr::V6(v6)) => v6_targets.push((Arc::clone(d), v6)),
-                None => debug!(device = %d.hostname, "skipping ICMP target with unresolved IP"),
+                None => unresolved.push(Arc::clone(d)),
+            }
+        }
+
+        if !unresolved.is_empty() {
+            let dns_sem = Arc::new(Semaphore::new(64));
+            let mut set = JoinSet::new();
+            for d in unresolved {
+                let sem = Arc::clone(&dns_sem);
+                set.spawn(async move {
+                    let _permit = sem.acquire_owned().await.ok();
+                    let host = strip_ip_brackets(&d.hostname).to_string();
+                    let resolved = tokio::net::lookup_host((host.as_str(), 0))
+                        .await
+                        .ok()
+                        .and_then(|mut it| it.next().map(|sa| sa.ip()));
+                    (d, resolved)
+                });
+            }
+            let mut failed_dns = 0usize;
+            while let Some(res) = set.join_next().await {
+                if let Ok((d, ip)) = res {
+                    match ip {
+                        Some(IpAddr::V4(v4)) => v4_targets.push((d, v4)),
+                        Some(IpAddr::V6(v6)) => v6_targets.push((d, v6)),
+                        None => {
+                            failed_dns += 1;
+                            debug!(device = %d.hostname, "skipping ICMP target with unresolved IP");
+                        }
+                    }
+                }
+            }
+            if failed_dns > 0 {
+                warn!(
+                    unresolved = failed_dns,
+                    "skipped ICMP targets whose hostname could not be resolved"
+                );
             }
         }
 
@@ -225,7 +264,7 @@ impl IcmpPinger {
         // SAFETY: `sock` is exclusively owned by `AsyncFd`, non-blocking, and lives as long as `async_fd`.
         let async_fd = Arc::new(unsafe { AsyncFd::register(sock)? });
 
-        let base_ident: u16 = (std::process::id() as u16) ^ 0x4C4E;
+        let base_ident: u16 = self.next_ident(0x4C4E);
         let ips: Vec<Ipv4Addr> = targets.iter().map(|(_, ip)| *ip).collect();
         let grouped = group_indices_by_ip(&ips);
 
@@ -242,9 +281,11 @@ impl IcmpPinger {
                 let Ok(mut guard) = rx_fd.readable().await else {
                     break;
                 };
+                let mut consecutive_errs = 0u32;
                 loop {
                     match rx_fd.get_ref().recv_from(&mut raw_buf) {
                         Ok((n, peer)) => {
+                            consecutive_errs = 0;
                             let bytes: &[u8] = unsafe {
                                 std::slice::from_raw_parts(raw_buf.as_ptr() as *const u8, n)
                             };
@@ -271,33 +312,44 @@ impl IcmpPinger {
                             guard.clear_ready();
                             break;
                         }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(e) => {
                             debug!("ICMPv4 recv error: {e}");
-                            guard.clear_ready();
-                            break;
+                            consecutive_errs += 1;
+                            if consecutive_errs >= 8 {
+                                tokio::task::yield_now().await;
+                                break;
+                            }
                         }
                     }
                 }
             }
         });
 
-        let sem = Arc::new(Semaphore::new(self.concurrency));
+        let batch_yield = self.concurrency.max(64);
         for round in 0..self.count {
             let seq = round + 1;
             let pkt = build_echo_request(base_ident, seq);
+            let mut sent_in_batch = 0usize;
             for (ip, dev_indices) in &grouped {
-                let _permit = sem.acquire().await?;
-                inflight.insert(
-                    (*ip, seq),
-                    InflightProbe {
-                        dev_indices: dev_indices.clone(),
-                        sent_at: Instant::now(),
-                    },
-                );
                 let dest = SocketAddr::V4(SocketAddrV4::new(*ip, 0));
-                if let Err(e) = send_nonblocking(&async_fd, &pkt, &dest).await {
+                if let Err(e) = send_probe_nonblocking(
+                    &async_fd,
+                    &pkt,
+                    &dest,
+                    &inflight,
+                    (*ip, seq),
+                    dev_indices,
+                )
+                .await
+                {
                     inflight.remove(&(*ip, seq));
                     warn!("ICMPv4 send to {ip} failed: {e}");
+                }
+                sent_in_batch += 1;
+                if sent_in_batch >= batch_yield {
+                    sent_in_batch = 0;
+                    tokio::task::yield_now().await;
                 }
             }
             if round + 1 < self.count {
@@ -330,7 +382,7 @@ impl IcmpPinger {
         // SAFETY: `sock` is exclusively owned by `AsyncFd`, non-blocking, and lives as long as `async_fd`.
         let async_fd = Arc::new(unsafe { AsyncFd::register(sock)? });
 
-        let base_ident: u16 = (std::process::id() as u16) ^ 0x4C36;
+        let base_ident: u16 = self.next_ident(0x4C36);
         let ips: Vec<Ipv6Addr> = targets.iter().map(|(_, ip)| *ip).collect();
         let grouped = group_indices_by_ip(&ips);
 
@@ -346,9 +398,11 @@ impl IcmpPinger {
                 let Ok(mut guard) = rx_fd.readable().await else {
                     break;
                 };
+                let mut consecutive_errs = 0u32;
                 loop {
                     match rx_fd.get_ref().recv_from(&mut raw_buf) {
                         Ok((n, peer)) => {
+                            consecutive_errs = 0;
                             let bytes: &[u8] = unsafe {
                                 std::slice::from_raw_parts(raw_buf.as_ptr() as *const u8, n)
                             };
@@ -373,33 +427,44 @@ impl IcmpPinger {
                             guard.clear_ready();
                             break;
                         }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(e) => {
                             debug!("ICMPv6 recv error: {e}");
-                            guard.clear_ready();
-                            break;
+                            consecutive_errs += 1;
+                            if consecutive_errs >= 8 {
+                                tokio::task::yield_now().await;
+                                break;
+                            }
                         }
                     }
                 }
             }
         });
 
-        let sem = Arc::new(Semaphore::new(self.concurrency));
+        let batch_yield = self.concurrency.max(64);
         for round in 0..self.count {
             let seq = round + 1;
             let pkt = build_icmpv6_echo_request(base_ident, seq);
+            let mut sent_in_batch = 0usize;
             for (ip, dev_indices) in &grouped {
-                let _permit = sem.acquire().await?;
-                inflight.insert(
-                    (*ip, seq),
-                    InflightProbe {
-                        dev_indices: dev_indices.clone(),
-                        sent_at: Instant::now(),
-                    },
-                );
                 let dest = SocketAddr::V6(SocketAddrV6::new(*ip, 0, 0, 0));
-                if let Err(e) = send_nonblocking(&async_fd, &pkt, &dest).await {
+                if let Err(e) = send_probe_nonblocking(
+                    &async_fd,
+                    &pkt,
+                    &dest,
+                    &inflight,
+                    (*ip, seq),
+                    dev_indices,
+                )
+                .await
+                {
                     inflight.remove(&(*ip, seq));
                     warn!("ICMPv6 send to {ip} failed: {e}");
+                }
+                sent_in_batch += 1;
+                if sent_in_batch >= batch_yield {
+                    sent_in_batch = 0;
+                    tokio::task::yield_now().await;
                 }
             }
             if round + 1 < self.count {
@@ -470,16 +535,34 @@ fn build_ping_results(
         .collect()
 }
 
-async fn send_nonblocking(fd: &AsyncFd<Socket>, pkt: &[u8], dest: &SocketAddr) -> Result<()> {
+async fn send_probe_nonblocking<Ip: Copy + Eq + Hash>(
+    fd: &AsyncFd<Socket>,
+    pkt: &[u8],
+    dest: &SocketAddr,
+    inflight: &InflightMap<Ip>,
+    key: (Ip, u16),
+    dev_indices: &[usize],
+) -> Result<()> {
     let sock_addr: socket2::SockAddr = (*dest).into();
     loop {
         let mut guard = fd.writable().await?;
+        inflight.insert(
+            key,
+            InflightProbe {
+                dev_indices: dev_indices.to_vec(),
+                sent_at: Instant::now(),
+            },
+        );
         match fd.get_ref().send_to(pkt, &sock_addr) {
             Ok(_) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                inflight.remove(&key);
                 guard.clear_ready();
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                inflight.remove(&key);
+                return Err(e.into());
+            }
         }
     }
 }

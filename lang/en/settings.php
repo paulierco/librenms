@@ -1056,7 +1056,11 @@ return [
             ],
             'use_db_fallback' => [
                 'description' => 'Use MariaDB ports.poll_time fallback when Redis is unavailable',
-                'help' => 'If Redis has no fresh sidecar heartbeat, also check MAX(ports.poll_time) when sidecar MariaDB write-back is enabled.',
+                'help' => 'If Redis has no fresh sidecar heartbeat, also check MAX(ports.poll_time) when sidecar MariaDB write-back is enabled (requires periodic SQL poll_time writes).',
+            ],
+            'full_php_ports_interval' => [
+                'description' => 'Periodic full PHP ports sync interval',
+                'help' => 'Maximum seconds between full PHP ports.inc.php runs (for port discovery, RRD limit tuning, VLAN/PAgP, and ports_statistics) when skip_php_ports is enabled. Set to 0 to disable periodic full sync.',
             ],
         ],
         'fping_options' => [

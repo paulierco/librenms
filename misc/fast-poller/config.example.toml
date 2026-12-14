@@ -86,9 +86,9 @@ rrd_dir = "/opt/librenms/rrd"
 # VictoriaMetrics or InfluxDB v2 Line Protocol endpoint (gzip compressed batches)
 enabled = false
 # Examples:
-#   VictoriaMetrics: "http://127.0.0.1:8428/api/v2/write?bucket=librenms"
+#   VictoriaMetrics: "http://127.0.0.1:8428/api/v2/write?bucket=librenms&precision=s"
 #   InfluxDB v2:     "http://127.0.0.1:8086/api/v2/write?org=myorg&bucket=librenms&precision=s"
-write_url = "http://127.0.0.1:8428/api/v2/write?bucket=librenms"
+write_url = "http://127.0.0.1:8428/api/v2/write?bucket=librenms&precision=s"
 # Bearer/Token header (or set LIBRENMS_TSDB_TOKEN env var; leave empty for VictoriaMetrics without auth)
 token = ""
 batch_lines = 2000

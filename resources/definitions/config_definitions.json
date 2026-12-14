@@ -2542,6 +2542,14 @@
             "order": 6,
             "type": "boolean"
         },
+        "fast_poller.full_php_ports_interval": {
+            "default": 3600,
+            "units": "seconds",
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 7,
+            "type": "integer"
+        },
         "favicon": {
             "default": "",
             "group": "webui",

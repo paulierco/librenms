@@ -148,6 +148,8 @@ async fn run_bench_mock(
             timeout_ms: None,
             retries: Some(1),
             poller_group: 0,
+            icmp_enabled: true,
+            icmp_affects_availability: true,
             ports_by_index,
             processors: vec![
                 ProcessorInventory {

@@ -26,7 +26,7 @@ use tokio::time::timeout;
 use tracing::{debug, warn};
 use v3::{
     build_v3_discovery, decode_v3_message, encode_v3_message, CachedV3Engine, V3EngineCache,
-    V3EngineParams,
+    V3EngineParams, MSG_FLAG_AUTH, USM_STATS_NOT_IN_TIME_WINDOWS, USM_STATS_UNKNOWN_ENGINE_IDS,
 };
 
 const MAX_WALK_ITERATIONS: usize = 4096;
@@ -242,6 +242,7 @@ impl SnmpPoller {
                 _ => WALK_GROUPS_V2C,
             };
 
+            let mut ports_had_error = false;
             for group in groups {
                 if let Err(e) = self
                     .walk_column_group(
@@ -254,6 +255,7 @@ impl SnmpPoller {
                     )
                     .await
                 {
+                    ports_had_error = true;
                     debug!(
                         device = %device.hostname,
                         error = %e,
@@ -278,6 +280,7 @@ impl SnmpPoller {
                     (Some(i), Some(o)) => (Some(i), Some(o), true),
                     _ => (raw.in_octets, raw.out_octets, false),
                 };
+                let is_hc_ucast = raw.hc_in_ucast_pkts.is_some() && raw.hc_out_ucast_pkts.is_some();
                 let in_ucast = raw.hc_in_ucast_pkts.or(raw.in_ucast_pkts);
                 let out_ucast = raw.hc_out_ucast_pkts.or(raw.out_ucast_pkts);
                 let in_mcast = raw.hc_in_multicast_pkts.or(raw.in_multicast_pkts);
@@ -285,9 +288,11 @@ impl SnmpPoller {
                 let in_bcast = raw.hc_in_broadcast_pkts.or(raw.in_broadcast_pkts);
                 let out_bcast = raw.hc_out_broadcast_pkts.or(raw.out_broadcast_pkts);
 
+                // When ifHighSpeed == 0, only fall back to ifSpeed for valid sub-Mbps links
                 let speed = match raw.high_speed {
-                    Some(mbps) if mbps > 0 => Some(mbps.saturating_mul(1_000_000)),
-                    _ => raw.speed,
+                    Some(0) => raw.speed.filter(|&bps| bps < 1_000_000).or(Some(0)),
+                    Some(mbps) => Some(mbps.saturating_mul(1_000_000)),
+                    None => raw.speed,
                 };
 
                 samples.push(PortSample {
@@ -325,8 +330,10 @@ impl SnmpPoller {
                     in_multicast_pkts: in_mcast,
                     out_multicast_pkts: out_mcast,
                     is_hc_octets: is_hc,
+                    is_hc_ucast_pkts: is_hc_ucast,
                 });
             }
+            outcome.ports_complete = !ports_had_error && !samples.is_empty();
             outcome.samples = samples;
         }
 
@@ -368,8 +375,9 @@ impl SnmpPoller {
                             usage,
                         });
                     }
-                    let any_polled = proc_samples.iter().any(|s| s.usage.is_some());
-                    outcome.processors_complete = device.all_processors_numeric && any_polled;
+                    let all_polled =
+                        !proc_samples.is_empty() && proc_samples.iter().all(|s| s.usage.is_some());
+                    outcome.processors_complete = device.all_processors_numeric && all_polled;
                     outcome.processor_samples = proc_samples;
                 }
                 Err(e) => {
@@ -513,7 +521,14 @@ impl SnmpPoller {
                 match timeout(deadline - now, sock.recv(recv_buf)).await {
                     Ok(Ok(n)) => {
                         if let Ok(dec) = decode_v3_message(&recv_buf[..n], None, &[], &[]) {
-                            if !dec.engine_id.is_empty()
+                            let is_unknown_eng = dec
+                                .pdu
+                                .varbinds
+                                .iter()
+                                .any(|vb| vb.oid.as_slice() == USM_STATS_UNKNOWN_ENGINE_IDS);
+                            if dec.pdu.pdu_type == PDU_REPORT
+                                && !dec.engine_id.is_empty()
+                                && is_unknown_eng
                                 && (dec.msg_id == msg_id || dec.pdu.request_id == req_id)
                             {
                                 break Some(dec);
@@ -608,7 +623,8 @@ impl SnmpPoller {
         Ok(results)
     }
 
-    /// Multi-column parallel GETBULK / GETNEXT walker with cycle protection & adaptive max-repetitions.
+    /// Multi-column parallel GETBULK / GETNEXT walker with cycle protection, SNMPv1 `noSuchName`
+    /// column skipping, `tooBig` column splitting, and adaptive max-repetitions.
     async fn walk_column_group(
         &self,
         device: &DeviceInventory,
@@ -623,12 +639,18 @@ impl SnmpPoller {
             .enumerate()
             .map(|(i, r)| (i, r.to_vec()))
             .collect();
+        let mut deferred: Vec<(usize, Vec<u64>)> = Vec::new();
+        let mut local_per_col_cap: u16 = 32;
 
         let retries_limit = device.retries.unwrap_or(self.default_max_retries);
 
         for _iter in 0..MAX_WALK_ITERATIONS {
             if active.is_empty() {
-                break;
+                if let Some(next_col) = deferred.pop() {
+                    active.push(next_col);
+                } else {
+                    break;
+                }
             }
             let col_count = active.len();
             let oids_to_query: Vec<Vec<u64>> = active.iter().map(|(_, oid)| oid.clone()).collect();
@@ -639,13 +661,47 @@ impl SnmpPoller {
                     sock,
                     &oids_to_query,
                     retries_limit,
+                    &mut local_per_col_cap,
                     recv_buf,
                     outcome,
                 )
                 .await?;
 
+            if resp.error_status_or_non_repeaters == SNMP_ERR_TOO_BIG {
+                if active.len() > 1 {
+                    // Split column batch in half when tooBig persists even at per_col_rep == 1
+                    let mid = active.len() / 2;
+                    let tail = active.split_off(mid);
+                    deferred.extend(tail);
+                    outcome.retries += 1;
+                    continue;
+                }
+                return Err(anyhow!(
+                    "SNMP tooBig even with single column and 1 repetition"
+                ));
+            }
+
+            if resp.error_status_or_non_repeaters == SNMP_ERR_NO_SUCH_NAME {
+                let err_idx = resp.error_index_or_max_repetitions;
+                if err_idx >= 1 && (err_idx as usize) <= active.len() {
+                    active.remove((err_idx as usize) - 1);
+                    continue;
+                }
+                active.clear();
+                continue;
+            }
+
+            if resp.error_status_or_non_repeaters != 0 {
+                return Err(anyhow!(
+                    "SNMP walk failed with error_status={} error_index={}",
+                    resp.error_status_or_non_repeaters,
+                    resp.error_index_or_max_repetitions
+                ));
+            }
+
             if resp.varbinds.is_empty() {
-                break;
+                active.clear();
+                continue;
             }
 
             let mut next_active: Vec<(usize, Vec<u64>)> = Vec::with_capacity(col_count);
@@ -690,12 +746,14 @@ impl SnmpPoller {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn exchange_walk_pdu(
         &self,
         device: &DeviceInventory,
         sock: &UdpSocket,
         oids: &[Vec<u64>],
         retries_limit: u8,
+        local_per_col_cap: &mut u16,
         recv_buf: &mut [u8],
         outcome: &mut DevicePollOutcome,
     ) -> Result<SnmpPdu> {
@@ -703,8 +761,9 @@ impl SnmpPoller {
 
         loop {
             let profile = self.adaptive.snapshot(device.device_id);
-            let per_col_rep =
-                (profile.max_repeaters as usize / oids.len().max(1)).clamp(1, 32) as u16;
+            let per_col_rep = ((profile.max_repeaters as usize / oids.len().max(1)).clamp(1, 32)
+                as u16)
+                .min((*local_per_col_cap).max(1));
             let req_id = self.next_req_id();
 
             let pdu = SnmpPdu {
@@ -733,12 +792,12 @@ impl SnmpPoller {
 
             if resp.error_status_or_non_repeaters == SNMP_ERR_TOO_BIG && per_col_rep > 1 {
                 self.adaptive.on_too_big(device.device_id);
+                *local_per_col_cap = (per_col_rep / 2).max(1);
                 outcome.retries += 1;
-                if attempt < retries_limit {
+                if attempt < retries_limit.max(4) {
                     attempt += 1;
                     continue;
                 }
-                return Err(anyhow!("SNMP tooBig even after adaptive backoff"));
             }
             return Ok(resp);
         }
@@ -903,28 +962,67 @@ impl SnmpPoller {
                                     {
                                         continue;
                                     }
-                                    // Refresh engine boots/time whenever the agent reports newer values
-                                    if !dec.engine_id.is_empty() {
-                                        self.v3_cache.upsert(
-                                            device.device_id,
-                                            dec.engine_id.clone(),
-                                            dec.engine_boots,
-                                            dec.engine_time,
-                                            creds,
-                                        );
+                                    if dec.pdu.pdu_type == PDU_GET_RESPONSE {
+                                        // Authenticated/verified response: safe to refresh cached boots/time
+                                        if !dec.engine_id.is_empty() {
+                                            self.v3_cache.upsert(
+                                                device.device_id,
+                                                dec.engine_id.clone(),
+                                                dec.engine_boots,
+                                                dec.engine_time,
+                                                creds,
+                                            );
+                                        }
+                                        break Some(dec.pdu);
                                     }
                                     if dec.pdu.pdu_type == PDU_REPORT {
+                                        let has_auth = (dec.msg_flags & MSG_FLAG_AUTH) != 0;
+                                        let is_not_in_time = dec.pdu.varbinds.iter().any(|vb| {
+                                            vb.oid.as_slice() == USM_STATS_NOT_IN_TIME_WINDOWS
+                                        });
+                                        let is_unknown_eng = dec.pdu.varbinds.iter().any(|vb| {
+                                            vb.oid.as_slice() == USM_STATS_UNKNOWN_ENGINE_IDS
+                                        });
+
+                                        // RFC 3414: NotInTimeWindows MUST be authenticated when auth is configured;
+                                        // UnknownEngineIDs is only accepted unauthenticated when engine_id actually changed.
+                                        let allow_resync = if is_not_in_time {
+                                            has_auth || !creds.auth_level.requires_auth()
+                                        } else if is_unknown_eng {
+                                            !dec.engine_id.is_empty()
+                                                && dec.engine_id != eng.engine_id
+                                        } else {
+                                            false
+                                        };
+
+                                        if !allow_resync {
+                                            if creds.auth_level.requires_auth() && !has_auth {
+                                                debug!(
+                                                    device = %device.hostname,
+                                                    "ignoring unauthenticated SNMPv3 Report PDU"
+                                                );
+                                                continue;
+                                            }
+                                            return Err(anyhow!(
+                                                "SNMPv3 agent returned USM Report PDU (check credentials/engine time)"
+                                            ));
+                                        }
+
                                         if !time_resynced && !dec.engine_id.is_empty() {
+                                            self.v3_cache.upsert(
+                                                device.device_id,
+                                                dec.engine_id.clone(),
+                                                dec.engine_boots,
+                                                dec.engine_time,
+                                                creds,
+                                            );
                                             time_resynced = true;
                                             got_report_resync = true;
                                             break None;
                                         }
                                         return Err(anyhow!(
-                                            "SNMPv3 agent returned USM Report PDU (check credentials/engine time)"
+                                            "SNMPv3 agent returned USM Report PDU after resync"
                                         ));
-                                    }
-                                    if dec.pdu.pdu_type == PDU_GET_RESPONSE {
-                                        break Some(dec.pdu);
                                     }
                                 }
                                 Err(e) => {

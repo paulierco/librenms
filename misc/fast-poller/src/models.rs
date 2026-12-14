@@ -382,6 +382,10 @@ pub struct DeviceInventory {
     pub timeout_ms: Option<u64>,
     pub retries: Option<u8>,
     pub poller_group: i32,
+    /// True when ICMP polling is enabled for this device
+    pub icmp_enabled: bool,
+    /// True only when ICMP polling is enabled AND configured to affect availability
+    pub icmp_affects_availability: bool,
     /// Map of ifIndex -> PortInventory for O(1) join with SNMP walk results
     pub ports_by_index: HashMap<u64, PortInventory>,
     /// Numeric-OID CPU processors to poll via batched SNMP GET
@@ -394,6 +398,14 @@ pub struct DeviceInventory {
     pub all_mempools_numeric: bool,
 }
 
+pub fn strip_ip_brackets(s: &str) -> &str {
+    let trimmed = s.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .unwrap_or(trimmed)
+}
+
 impl DeviceInventory {
     /// Decode LibreNMS `devices.ip` (VARBINARY(16)) or `overwrite_ip` string into an `IpAddr`.
     pub fn resolve_ip(
@@ -402,7 +414,7 @@ impl DeviceInventory {
         hostname: &str,
     ) -> Option<IpAddr> {
         if let Some(ov) = overwrite_ip {
-            let trimmed = ov.trim();
+            let trimmed = strip_ip_brackets(ov);
             if !trimmed.is_empty() {
                 if let Ok(ip) = trimmed.parse::<IpAddr>() {
                     return Some(ip);
@@ -426,7 +438,7 @@ impl DeviceInventory {
                 _ => {}
             }
         }
-        hostname.trim().parse::<IpAddr>().ok()
+        strip_ip_brackets(hostname).parse::<IpAddr>().ok()
     }
 }
 
@@ -478,6 +490,7 @@ pub struct PortSample {
 
     // Track whether 64-bit HC counters were used (for wrap-safe delta math)
     pub is_hc_octets: bool,
+    pub is_hc_ucast_pkts: bool,
 }
 
 impl PortSample {
@@ -643,19 +656,28 @@ pub fn compute_dirty_update(
     sample: &PortSample,
 ) -> (DirtyPortUpdate, CachedPortState) {
     let curr_ts = sample.timestamp.max(0) as u32;
-    let prev_ts = prev.map(|p| p.timestamp.max(0) as u32);
+    // Ignore DB-seeded initial cache entries (`timestamp == 0`) so Cycle 1 never records a bogus period
+    let prev_ts = prev.and_then(|p| (p.timestamp > 0).then_some(p.timestamp as u32));
     let period = prev_ts
         .and_then(|pt| curr_ts.checked_sub(pt))
         .filter(|&d| d > 0);
 
+    // Only treat a metadata field as changed when the poll actually returned a value (`Some`)
+    // that differs from the cached state (prevents SNMPv1 missing `ifAlias` from churning every poll).
+    let oper_changed = prev.is_some_and(|p| {
+        sample.if_oper_status.is_some() && p.if_oper_status != sample.if_oper_status
+    });
+    let admin_changed = prev.is_some_and(|p| {
+        sample.if_admin_status.is_some() && p.if_admin_status != sample.if_admin_status
+    });
+    let speed_changed =
+        prev.is_some_and(|p| sample.if_speed.is_some() && p.if_speed != sample.if_speed);
+    let alias_changed =
+        prev.is_some_and(|p| sample.if_alias.is_some() && p.if_alias != sample.if_alias);
+
     let metadata_changed = match prev {
         None => true,
-        Some(p) => {
-            p.if_oper_status != sample.if_oper_status
-                || p.if_admin_status != sample.if_admin_status
-                || p.if_speed != sample.if_speed
-                || p.if_alias != sample.if_alias
-        }
+        Some(_) => oper_changed || admin_changed || speed_changed || alias_changed,
     };
 
     let mut events = Vec::new();
@@ -723,14 +745,16 @@ pub fn compute_dirty_update(
     let in_uc_d = counter_delta(
         prev.and_then(|p| p.in_ucast_pkts),
         sample.in_ucast_pkts,
-        sample.is_hc_octets,
+        sample.is_hc_ucast_pkts,
     );
     let out_uc_d = counter_delta(
         prev.and_then(|p| p.out_ucast_pkts),
         sample.out_ucast_pkts,
-        sample.is_hc_octets,
+        sample.is_hc_ucast_pkts,
     );
 
+    // Populate `*_prev` metadata fields ONLY when the field actually transitioned so steady polls
+    // never clobber historical `ifOperStatus_prev` / `ifAdminStatus_prev` / `ifSpeed_prev`.
     let update = DirtyPortUpdate {
         device_id: sample.device_id,
         port_id: sample.port_id,
@@ -740,11 +764,23 @@ pub fn compute_dirty_update(
         metadata_changed,
         events,
         if_oper_status: sample.if_oper_status.clone(),
-        if_oper_status_prev: prev.and_then(|p| p.if_oper_status.clone()),
+        if_oper_status_prev: if oper_changed {
+            prev.and_then(|p| p.if_oper_status.clone())
+        } else {
+            None
+        },
         if_admin_status: sample.if_admin_status.clone(),
-        if_admin_status_prev: prev.and_then(|p| p.if_admin_status.clone()),
+        if_admin_status_prev: if admin_changed {
+            prev.and_then(|p| p.if_admin_status.clone())
+        } else {
+            None
+        },
         if_speed: sample.if_speed,
-        if_speed_prev: prev.and_then(|p| p.if_speed),
+        if_speed_prev: if speed_changed {
+            prev.and_then(|p| p.if_speed)
+        } else {
+            None
+        },
         if_alias: sample.if_alias.clone(),
         in_octets: sample.in_octets,
         in_octets_prev: prev.and_then(|p| p.in_octets),
@@ -776,10 +812,19 @@ pub fn compute_dirty_update(
 
     let next_state = CachedPortState {
         timestamp: sample.timestamp,
-        if_oper_status: sample.if_oper_status.clone(),
-        if_admin_status: sample.if_admin_status.clone(),
-        if_speed: sample.if_speed,
-        if_alias: sample.if_alias.clone(),
+        if_oper_status: sample
+            .if_oper_status
+            .clone()
+            .or_else(|| prev.and_then(|p| p.if_oper_status.clone())),
+        if_admin_status: sample
+            .if_admin_status
+            .clone()
+            .or_else(|| prev.and_then(|p| p.if_admin_status.clone())),
+        if_speed: sample.if_speed.or_else(|| prev.and_then(|p| p.if_speed)),
+        if_alias: sample
+            .if_alias
+            .clone()
+            .or_else(|| prev.and_then(|p| p.if_alias.clone())),
         in_octets: sample.in_octets,
         out_octets: sample.out_octets,
         in_errors: sample.in_errors,
@@ -837,6 +882,7 @@ pub struct DevicePollOutcome {
     pub device_id: u32,
     pub hostname: String,
     pub samples: Vec<PortSample>,
+    pub ports_complete: bool,
     pub processor_samples: Vec<ProcessorSample>,
     pub processors_complete: bool,
     pub mempool_samples: Vec<MempoolSample>,

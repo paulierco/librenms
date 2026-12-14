@@ -94,6 +94,11 @@ impl RedisStateSink {
         for p in pings {
             let key = format!("{}:device:{}:icmp", self.cfg.key_prefix, p.device_id);
             let up = if p.is_up() { "1" } else { "0" };
+            let loss_pct = if p.is_up() {
+                p.loss_pct.min(99.0)
+            } else {
+                100.0
+            };
             let avg = p
                 .avg_ms
                 .map(|v| format!("{v:.3}"))
@@ -103,7 +108,9 @@ impl RedisStateSink {
                 .arg("up")
                 .arg(up)
                 .arg("loss_pct")
-                .arg(format!("{:.2}", p.loss_pct))
+                .arg(format!("{loss_pct:.2}"))
+                .arg("target")
+                .arg(p.target_ip.to_string())
                 .arg("avg_ms")
                 .arg(avg)
                 .arg("ts")

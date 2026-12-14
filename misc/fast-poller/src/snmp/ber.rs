@@ -493,7 +493,10 @@ fn decode_unsigned_int(bytes: &[u8]) -> Result<u64, BerError> {
     if bytes.is_empty() || bytes.len() > 9 {
         return Err(BerError::InvalidLength);
     }
-    let slice = if bytes.len() == 9 && bytes[0] == 0x00 {
+    let slice = if bytes.len() == 9 {
+        if bytes[0] != 0x00 {
+            return Err(BerError::InvalidLength);
+        }
         &bytes[1..]
     } else {
         bytes
@@ -520,7 +523,10 @@ fn decode_oid(bytes: &[u8]) -> Result<Vec<u64>, BerError> {
         }
         let b = bytes[idx];
         idx += 1;
-        first = first.checked_shl(7).ok_or(BerError::InvalidOid)? | ((b & 0x7F) as u64);
+        if first > (u64::MAX >> 7) {
+            return Err(BerError::InvalidOid);
+        }
+        first = (first << 7) | ((b & 0x7F) as u64);
         if b & 0x80 == 0 {
             break;
         }
@@ -544,7 +550,10 @@ fn decode_oid(bytes: &[u8]) -> Result<Vec<u64>, BerError> {
             }
             let b = bytes[idx];
             idx += 1;
-            arc = arc.checked_shl(7).ok_or(BerError::InvalidOid)? | ((b & 0x7F) as u64);
+            if arc > (u64::MAX >> 7) {
+                return Err(BerError::InvalidOid);
+            }
+            arc = (arc << 7) | ((b & 0x7F) as u64);
             if b & 0x80 == 0 {
                 break;
             }

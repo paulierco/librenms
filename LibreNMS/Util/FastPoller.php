@@ -21,6 +21,9 @@ final class FastPoller
     /** @var (callable(string, string): mixed)|null */
     private static $redisHashReader = null;
 
+    /** @var (callable(string, string, string, int): void)|null */
+    private static $redisHashWriter = null;
+
     /** @var (callable(int): ?int)|null */
     private static $dbPollTimeReader = null;
 
@@ -32,8 +35,16 @@ final class FastPoller
     /**
      * Determine whether the legacy PHP `ports` poller module can safely skip this device
      * because `librenms-fast-poller` has already polled it within `fast_poller.stale_seconds`.
+     *
+     * When `$device` is provided, devices with OS-specific port polling scripts (`f5`,
+     * `exalink-fusion`, `includes/polling/ports/os/{os}.inc.php`, or `bad_ifXEntry` hardware)
+     * never skip PHP ports polling, and a periodic full PHP sync runs every
+     * `fast_poller.full_php_ports_interval` seconds (default 3600s) so port discovery, RRD
+     * tuning, VLAN/PAgP, and `ports_statistics` stay in sync.
+     *
+     * @param  array<string, mixed>|null  $device
      */
-    public static function shouldSkipPhpPorts(int $deviceId, ?int $now = null): bool
+    public static function shouldSkipPhpPorts(int $deviceId, ?int $now = null, ?array $device = null): bool
     {
         if ($deviceId <= 0) {
             return false;
@@ -43,17 +54,87 @@ final class FastPoller
             return false;
         }
 
+        if ($device !== null && self::requiresPhpPorts($device)) {
+            return false;
+        }
+
         $nowTs = $now ?? time();
         $staleSeconds = max(30, (int) LibrenmsConfig::get('fast_poller.stale_seconds', 180));
+
+        // Periodically allow a full PHP ports poll for discovery, RRD limit tuning, and extended stats
+        if ($device !== null) {
+            $fullSyncInterval = max(0, (int) LibrenmsConfig::get('fast_poller.full_php_ports_interval', 3600));
+            if ($fullSyncInterval > 0 && ! self::hasFreshRedisModuleHeartbeat($deviceId, 'ports_php_sync', $fullSyncInterval, $nowTs)) {
+                return false;
+            }
+        }
 
         if (self::hasFreshRedisModuleHeartbeat($deviceId, 'ports', $staleSeconds, $nowTs)) {
             return true;
         }
 
+        // Note: DB fallback requires SQL poll_time writes (`metadata_changes_only = false` or
+        // `rate_flush_interval_secs <= stale_seconds`).
         if ((bool) LibrenmsConfig::get('fast_poller.use_db_fallback', false)) {
             $dbTs = self::readLatestPortPollTimeFromDb($deviceId);
             if (self::isFreshTimestamp($dbTs, $staleSeconds, $nowTs)) {
                 return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Record that PHP `ports.inc.php` completed a full port discovery / extended-stats pass so
+     * subsequent high-frequency polls can safely defer to the sidecar until the next sync window.
+     */
+    public static function markPhpPortsSynced(int $deviceId, ?int $now = null): void
+    {
+        if ($deviceId <= 0 || ! self::isEnabled() || ! LibrenmsConfig::get('fast_poller.skip_php_ports', false)) {
+            return;
+        }
+
+        $fullSyncInterval = max(0, (int) LibrenmsConfig::get('fast_poller.full_php_ports_interval', 3600));
+        if ($fullSyncInterval <= 0) {
+            return;
+        }
+
+        $prefix = self::redisPrefix();
+        $redisKey = "{$prefix}:device:{$deviceId}:ports_php_sync";
+        $nowTs = $now ?? time();
+        self::writeRawRedisHashField($redisKey, 'ts', (string) $nowTs, $fullSyncInterval);
+    }
+
+    /**
+     * Return true when a device requires PHP-only port polling handlers (custom OS scripts,
+     * F5/Exalink special walks, or `bad_ifXEntry` hardware workarounds).
+     *
+     * @param  array<string, mixed>  $device
+     */
+    public static function requiresPhpPorts(array $device): bool
+    {
+        $os = (string) ($device['os'] ?? '');
+        if ($os === 'f5' || $os === 'exalink-fusion') {
+            return true;
+        }
+
+        if ($os !== '' && preg_match('/^[A-Za-z0-9_.-]+$/', $os) === 1) {
+            $osHandler = dirname(__DIR__, 2) . "/includes/polling/ports/os/{$os}.inc.php";
+            if (is_file($osHandler)) {
+                return true;
+            }
+
+            $hardware = strtolower((string) ($device['hardware'] ?? ''));
+            if ($hardware !== '') {
+                $badIfX = LibrenmsConfig::get("os.{$os}.bad_ifXEntry", []);
+                if (is_array($badIfX)) {
+                    foreach ($badIfX as $entry) {
+                        if (is_string($entry) && strtolower($entry) === $hardware) {
+                            return true;
+                        }
+                    }
+                }
             }
         }
 
@@ -92,12 +173,16 @@ final class FastPoller
         return self::hasFreshRedisModuleHeartbeat($deviceId, 'mempools', $staleSeconds, $nowTs);
     }
 
-    private static function hasFreshRedisModuleHeartbeat(int $deviceId, string $module, int $staleSeconds, int $nowTs): bool
+    private static function redisPrefix(): string
     {
         $prefix = trim((string) LibrenmsConfig::get('fast_poller.redis_prefix', 'librenms:fastpoller'), ':');
-        if ($prefix === '') {
-            $prefix = 'librenms:fastpoller';
-        }
+
+        return $prefix !== '' ? $prefix : 'librenms:fastpoller';
+    }
+
+    private static function hasFreshRedisModuleHeartbeat(int $deviceId, string $module, int $staleSeconds, int $nowTs): bool
+    {
+        $prefix = self::redisPrefix();
 
         $redisKey = "{$prefix}:device:{$deviceId}:{$module}";
         $redisTs = self::readTimestampFromRedis($redisKey, 'ts');
@@ -151,11 +236,16 @@ final class FastPoller
      *
      * @param  (callable(string, string): mixed)|null  $redisHashReader
      * @param  (callable(int): ?int)|null  $dbPollTimeReader
+     * @param  (callable(string, string, string, int): void)|null  $redisHashWriter
      */
-    public static function setTestReaders(?callable $redisHashReader, ?callable $dbPollTimeReader = null): void
-    {
+    public static function setTestReaders(
+        ?callable $redisHashReader,
+        ?callable $dbPollTimeReader = null,
+        ?callable $redisHashWriter = null,
+    ): void {
         self::$redisHashReader = $redisHashReader;
         self::$dbPollTimeReader = $dbPollTimeReader;
+        self::$redisHashWriter = $redisHashWriter;
     }
 
     private static function readTimestampFromRedis(string $key, string $field): ?int
@@ -177,11 +267,16 @@ final class FastPoller
         try {
             $client = Redis::connection()->client();
 
-            // Bypass Laravel's automatic REDIS_PREFIX so raw keys written by the Rust sidecar match
+            // Bypass Laravel's automatic REDIS_PREFIX so raw keys written by the sidecar match
             if (is_object($client) && method_exists($client, 'executeRaw')) {
                 return $client->executeRaw(['HGET', $key, $field]);
             }
             if (is_object($client) && method_exists($client, 'rawCommand')) {
+                // PhpRedis \RedisCluster requires the routing key as the first argument to rawCommand()
+                if (is_a($client, 'RedisCluster')) {
+                    return $client->rawCommand($key, 'HGET', $key, $field);
+                }
+
                 return $client->rawCommand('HGET', $key, $field);
             }
 
@@ -190,6 +285,41 @@ final class FastPoller
             Log::debug('FastPoller Redis lookup failed (falling back safely): ' . $throwable->getMessage());
 
             return null;
+        }
+    }
+
+    private static function writeRawRedisHashField(string $key, string $field, string $value, int $ttlSeconds): void
+    {
+        if (self::$redisHashWriter !== null) {
+            (self::$redisHashWriter)($key, $field, $value, $ttlSeconds);
+
+            return;
+        }
+
+        try {
+            $client = Redis::connection()->client();
+            if (is_object($client) && method_exists($client, 'executeRaw')) {
+                $client->executeRaw(['HSET', $key, $field, $value]);
+                $client->executeRaw(['EXPIRE', $key, (string) $ttlSeconds]);
+
+                return;
+            }
+            if (is_object($client) && method_exists($client, 'rawCommand')) {
+                if (is_a($client, 'RedisCluster')) {
+                    $client->rawCommand($key, 'HSET', $key, $field, $value);
+                    $client->rawCommand($key, 'EXPIRE', $key, $ttlSeconds);
+                } else {
+                    $client->rawCommand('HSET', $key, $field, $value);
+                    $client->rawCommand('EXPIRE', $key, $ttlSeconds);
+                }
+
+                return;
+            }
+
+            Redis::hSet($key, $field, $value);
+            Redis::expire($key, $ttlSeconds);
+        } catch (\Throwable $throwable) {
+            Log::debug('FastPoller Redis sync marker write failed: ' . $throwable->getMessage());
         }
     }
 

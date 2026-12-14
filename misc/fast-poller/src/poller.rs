@@ -196,7 +196,14 @@ impl FastPollerEngine {
     /// Execute one ICMP sweep across all loaded devices and fan out results to Redis/rrdcached/TSDB.
     pub async fn run_icmp_cycle(&self) -> Result<()> {
         let started = Instant::now();
-        let devices = self.inventory.read().await.clone();
+        let devices: Vec<Arc<DeviceInventory>> = self
+            .inventory
+            .read()
+            .await
+            .iter()
+            .filter(|d| d.icmp_enabled)
+            .cloned()
+            .collect();
         if devices.is_empty() {
             return Ok(());
         }
@@ -265,7 +272,7 @@ impl FastPollerEngine {
         let target_devices: Vec<Arc<DeviceInventory>> = all_devices
             .into_iter()
             .filter(|d| {
-                if self.cfg.general.skip_snmp_when_icmp_down {
+                if self.cfg.general.skip_snmp_when_icmp_down && d.icmp_affects_availability {
                     if let Some(up) = self.icmp_up_state.get(&d.device_id) {
                         if !*up {
                             skipped_down += 1;
@@ -298,18 +305,20 @@ impl FastPollerEngine {
                 warn!(device = %o.hostname, device_id = o.device_id, error = %err, "SNMP device poll failed");
             } else {
                 ok_devices += 1;
-                if !o.samples.is_empty() {
+                if o.ports_complete && !o.samples.is_empty() {
                     ports_heartbeats.push((o.device_id, o.samples.len()));
+                }
+                if !o.samples.is_empty() {
                     all_samples.extend(o.samples);
                 }
                 if o.processors_complete {
                     processors_heartbeats.push((o.device_id, o.processor_samples.len()));
+                    all_processors.extend(o.processor_samples);
                 }
-                all_processors.extend(o.processor_samples);
                 if o.mempools_complete {
                     mempools_heartbeats.push((o.device_id, o.mempool_samples.len()));
+                    all_mempools.extend(o.mempool_samples);
                 }
-                all_mempools.extend(o.mempool_samples);
             }
         }
 
@@ -489,7 +498,7 @@ impl FastPollerEngine {
             "librenms-fast-poller daemon started"
         );
 
-        let shutdown = tokio::signal::ctrl_c();
+        let shutdown = shutdown_signal();
         tokio::pin!(shutdown);
 
         loop {
@@ -516,6 +525,31 @@ impl FastPollerEngine {
             }
         }
         Ok(())
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sigterm.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
     }
 }
 

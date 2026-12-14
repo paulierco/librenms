@@ -129,23 +129,99 @@ impl RrdcachedSink {
     }
 
     pub async fn write_ports(&self, samples: &[PortSample]) -> Result<usize> {
-        let cmds = self.build_port_commands(samples);
+        let cmds = self
+            .filter_existing_async(
+                samples
+                    .iter()
+                    .map(|s| {
+                        (
+                            port_rrd_relative_path(&s.hostname, s.port_id),
+                            s.to_rrd_values(),
+                        )
+                    })
+                    .collect(),
+            )
+            .await?;
         self.send_batches(&cmds).await
     }
 
     pub async fn write_processors(&self, samples: &[ProcessorSample]) -> Result<usize> {
-        let cmds = self.build_processor_commands(samples);
+        let cmds = self
+            .filter_existing_async(
+                samples
+                    .iter()
+                    .map(|s| {
+                        (
+                            processor_rrd_relative_path(
+                                &s.hostname,
+                                &s.processor_type,
+                                &s.processor_index,
+                            ),
+                            s.to_rrd_values(),
+                        )
+                    })
+                    .collect(),
+            )
+            .await?;
         self.send_batches(&cmds).await
     }
 
     pub async fn write_mempools(&self, samples: &[MempoolSample]) -> Result<usize> {
-        let cmds = self.build_mempool_commands(samples);
+        let cmds = self
+            .filter_existing_async(
+                samples
+                    .iter()
+                    .map(|s| {
+                        (
+                            mempool_rrd_relative_path(
+                                &s.hostname,
+                                &s.mempool_type,
+                                &s.mempool_class,
+                                &s.mempool_index,
+                            ),
+                            s.to_rrd_values(),
+                        )
+                    })
+                    .collect(),
+            )
+            .await?;
         self.send_batches(&cmds).await
     }
 
     pub async fn write_pings(&self, pings: &[PingResult]) -> Result<usize> {
-        let cmds = self.build_ping_commands(pings);
+        let cmds = self
+            .filter_existing_async(
+                pings
+                    .iter()
+                    .map(|p| (icmp_rrd_relative_path(&p.hostname), p.to_rrd_values()))
+                    .collect(),
+            )
+            .await?;
         self.send_batches(&cmds).await
+    }
+
+    async fn filter_existing_async(
+        &self,
+        candidates: Vec<(String, String)>,
+    ) -> Result<Vec<String>> {
+        if self.cfg.only_existing_files {
+            let rrd_dir = self.cfg.rrd_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                let root = Path::new(&rrd_dir);
+                candidates
+                    .into_iter()
+                    .filter(|(rel, _)| root.join(rel).exists())
+                    .map(|(rel, vals)| format!("UPDATE {rel} {vals}"))
+                    .collect()
+            })
+            .await
+            .context("rrdcached exists check task panicked")
+        } else {
+            Ok(candidates
+                .into_iter()
+                .map(|(rel, vals)| format!("UPDATE {rel} {vals}"))
+                .collect())
+        }
     }
 
     async fn send_batches(&self, cmds: &[String]) -> Result<usize> {
@@ -212,14 +288,18 @@ where
         return Err(anyhow!("rrdcached rejected BATCH: {}", line.trim()));
     }
 
-    // 2. Read summary line "<err_count> errors"
+    // 2. Read summary line "<err_count> errors" (negative status indicates daemon failure)
     line.clear();
     reader.read_line(&mut line).await?;
-    let err_count: usize = line
+    let status: i64 = line
         .split_whitespace()
         .next()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0);
+        .and_then(|n| n.parse::<i64>().ok())
+        .ok_or_else(|| anyhow!("unexpected rrdcached BATCH summary: '{}'", line.trim()))?;
+    if status < 0 {
+        return Err(anyhow!("rrdcached BATCH failed: {}", line.trim()));
+    }
+    let err_count = status as usize;
 
     // Drain per-command error lines if any
     for _ in 0..err_count {

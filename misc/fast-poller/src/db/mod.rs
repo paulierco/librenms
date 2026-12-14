@@ -130,10 +130,26 @@ impl LibreNmsDb {
         poller_groups: &[i32],
         only_active_ports: bool,
     ) -> Result<Vec<Arc<DeviceInventory>>> {
-        let mut devices_by_id = if self.schema_caps.devices_has_legacy_snmp {
-            self.load_devices_legacy(poller_groups).await?
-        } else if self.schema_caps.has_polling_methods_and_secrets {
+        // When both legacy `devices.snmpver` and modern `device_polling_methods`+`secrets` exist
+        // (transitional schema), prefer modern secrets whenever SNMP rows exist in `device_polling_methods`.
+        let use_modern_secrets = if self.schema_caps.has_polling_methods_and_secrets
+            && self.schema_caps.devices_has_legacy_snmp
+        {
+            let cnt: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM device_polling_methods WHERE method_type = 'snmp'",
+            )
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(0);
+            cnt > 0
+        } else {
+            self.schema_caps.has_polling_methods_and_secrets
+        };
+
+        let mut devices_by_id = if use_modern_secrets {
             self.load_devices_modern_secrets(poller_groups).await?
+        } else if self.schema_caps.devices_has_legacy_snmp {
+            self.load_devices_legacy(poller_groups).await?
         } else {
             return Err(anyhow!(
                 "unsupported LibreNMS schema: neither devices.snmpver nor device_polling_methods+secrets found"
@@ -434,6 +450,8 @@ impl LibreNmsDb {
                     timeout_ms: timeout_secs.filter(|&s| s > 0).map(|s| (s as u64) * 1000),
                     retries: retries.filter(|&v| v >= 0).map(|v| v.min(10) as u8),
                     poller_group,
+                    icmp_enabled: true,
+                    icmp_affects_availability: true,
                     ports_by_index: HashMap::new(),
                     processors: Vec::new(),
                     all_processors_numeric: true,
@@ -452,10 +470,14 @@ impl LibreNmsDb {
     ) -> Result<HashMap<u32, DeviceInventory>> {
         let mut dev_qb = QueryBuilder::new(
             "SELECT d.device_id, d.hostname, d.overwrite_ip, d.ip, d.poller_group, \
-             dpm.settings AS snmp_settings, s.id AS secret_id, s.secret_type, s.data AS secret_data \
+             CAST(dpm.settings AS CHAR) AS snmp_settings, s.id AS secret_id, s.secret_type, s.data AS secret_data, \
+             COALESCE(im.enabled, 0) AS icmp_enabled, \
+             COALESCE(im.affects_availability, 0) AS icmp_affects_availability \
              FROM devices d \
              INNER JOIN device_polling_methods dpm \
                ON dpm.device_id = d.device_id AND dpm.method_type = 'snmp' AND dpm.enabled = 1 \
+             LEFT JOIN device_polling_methods im \
+               ON im.device_id = d.device_id AND im.method_type = 'icmp' \
              LEFT JOIN secrets s ON s.id = dpm.secret_id \
              WHERE d.disabled = 0",
         );
@@ -498,19 +520,24 @@ impl LibreNmsDb {
 
             let port = settings
                 .get("port")
-                .and_then(|v| v.as_u64())
+                .and_then(json_as_u64)
                 .map(|p| p as u16)
                 .unwrap_or(161);
             let timeout_ms = settings
                 .get("timeout")
-                .and_then(|v| v.as_f64())
+                .and_then(json_as_f64)
                 .filter(|&s| s > 0.0)
                 .map(|s| (s * 1000.0) as u64);
             let retries = settings
                 .get("retries")
-                .and_then(|v| v.as_i64())
+                .and_then(json_as_i64)
                 .filter(|&v| v >= 0)
                 .map(|v| v.min(10) as u8);
+            let icmp_enabled: bool = r.try_get::<i64, _>("icmp_enabled").unwrap_or(0) != 0;
+            let icmp_affects_availability: bool = icmp_enabled
+                && r.try_get::<i64, _>("icmp_affects_availability")
+                    .unwrap_or(0)
+                    != 0;
             let context_name = settings
                 .get("context")
                 .and_then(|v| v.as_str())
@@ -592,6 +619,8 @@ impl LibreNmsDb {
                     timeout_ms,
                     retries,
                     poller_group,
+                    icmp_enabled,
+                    icmp_affects_availability,
                     ports_by_index: HashMap::new(),
                     processors: Vec::new(),
                     all_processors_numeric: true,
@@ -936,28 +965,28 @@ impl LibreNmsDb {
              p.ifAlias = COALESCE(v.ifAlias, p.ifAlias), \
              p.ifInOctets = COALESCE(v.ifInOctets, p.ifInOctets), \
              p.ifInOctets_prev = COALESCE(v.ifInOctets_prev, p.ifInOctets_prev), \
-             p.ifInOctets_delta = COALESCE(v.ifInOctets_delta, p.ifInOctets_delta), \
-             p.ifInOctets_rate = COALESCE(v.ifInOctets_rate, p.ifInOctets_rate), \
+             p.ifInOctets_delta = CASE WHEN v.ifInOctets IS NOT NULL AND v.ifInOctets_prev IS NOT NULL THEN COALESCE(v.ifInOctets_delta, 0) ELSE COALESCE(v.ifInOctets_delta, p.ifInOctets_delta) END, \
+             p.ifInOctets_rate = CASE WHEN v.ifInOctets IS NOT NULL AND v.ifInOctets_prev IS NOT NULL THEN COALESCE(v.ifInOctets_rate, 0) ELSE COALESCE(v.ifInOctets_rate, p.ifInOctets_rate) END, \
              p.ifOutOctets = COALESCE(v.ifOutOctets, p.ifOutOctets), \
              p.ifOutOctets_prev = COALESCE(v.ifOutOctets_prev, p.ifOutOctets_prev), \
-             p.ifOutOctets_delta = COALESCE(v.ifOutOctets_delta, p.ifOutOctets_delta), \
-             p.ifOutOctets_rate = COALESCE(v.ifOutOctets_rate, p.ifOutOctets_rate), \
+             p.ifOutOctets_delta = CASE WHEN v.ifOutOctets IS NOT NULL AND v.ifOutOctets_prev IS NOT NULL THEN COALESCE(v.ifOutOctets_delta, 0) ELSE COALESCE(v.ifOutOctets_delta, p.ifOutOctets_delta) END, \
+             p.ifOutOctets_rate = CASE WHEN v.ifOutOctets IS NOT NULL AND v.ifOutOctets_prev IS NOT NULL THEN COALESCE(v.ifOutOctets_rate, 0) ELSE COALESCE(v.ifOutOctets_rate, p.ifOutOctets_rate) END, \
              p.ifInErrors = COALESCE(v.ifInErrors, p.ifInErrors), \
              p.ifInErrors_prev = COALESCE(v.ifInErrors_prev, p.ifInErrors_prev), \
-             p.ifInErrors_delta = COALESCE(v.ifInErrors_delta, p.ifInErrors_delta), \
-             p.ifInErrors_rate = COALESCE(v.ifInErrors_rate, p.ifInErrors_rate), \
+             p.ifInErrors_delta = CASE WHEN v.ifInErrors IS NOT NULL AND v.ifInErrors_prev IS NOT NULL THEN COALESCE(v.ifInErrors_delta, 0) ELSE COALESCE(v.ifInErrors_delta, p.ifInErrors_delta) END, \
+             p.ifInErrors_rate = CASE WHEN v.ifInErrors IS NOT NULL AND v.ifInErrors_prev IS NOT NULL THEN COALESCE(v.ifInErrors_rate, 0) ELSE COALESCE(v.ifInErrors_rate, p.ifInErrors_rate) END, \
              p.ifOutErrors = COALESCE(v.ifOutErrors, p.ifOutErrors), \
              p.ifOutErrors_prev = COALESCE(v.ifOutErrors_prev, p.ifOutErrors_prev), \
-             p.ifOutErrors_delta = COALESCE(v.ifOutErrors_delta, p.ifOutErrors_delta), \
-             p.ifOutErrors_rate = COALESCE(v.ifOutErrors_rate, p.ifOutErrors_rate), \
+             p.ifOutErrors_delta = CASE WHEN v.ifOutErrors IS NOT NULL AND v.ifOutErrors_prev IS NOT NULL THEN COALESCE(v.ifOutErrors_delta, 0) ELSE COALESCE(v.ifOutErrors_delta, p.ifOutErrors_delta) END, \
+             p.ifOutErrors_rate = CASE WHEN v.ifOutErrors IS NOT NULL AND v.ifOutErrors_prev IS NOT NULL THEN COALESCE(v.ifOutErrors_rate, 0) ELSE COALESCE(v.ifOutErrors_rate, p.ifOutErrors_rate) END, \
              p.ifInUcastPkts = COALESCE(v.ifInUcastPkts, p.ifInUcastPkts), \
              p.ifInUcastPkts_prev = COALESCE(v.ifInUcastPkts_prev, p.ifInUcastPkts_prev), \
-             p.ifInUcastPkts_delta = COALESCE(v.ifInUcastPkts_delta, p.ifInUcastPkts_delta), \
-             p.ifInUcastPkts_rate = COALESCE(v.ifInUcastPkts_rate, p.ifInUcastPkts_rate), \
+             p.ifInUcastPkts_delta = CASE WHEN v.ifInUcastPkts IS NOT NULL AND v.ifInUcastPkts_prev IS NOT NULL THEN COALESCE(v.ifInUcastPkts_delta, 0) ELSE COALESCE(v.ifInUcastPkts_delta, p.ifInUcastPkts_delta) END, \
+             p.ifInUcastPkts_rate = CASE WHEN v.ifInUcastPkts IS NOT NULL AND v.ifInUcastPkts_prev IS NOT NULL THEN COALESCE(v.ifInUcastPkts_rate, 0) ELSE COALESCE(v.ifInUcastPkts_rate, p.ifInUcastPkts_rate) END, \
              p.ifOutUcastPkts = COALESCE(v.ifOutUcastPkts, p.ifOutUcastPkts), \
              p.ifOutUcastPkts_prev = COALESCE(v.ifOutUcastPkts_prev, p.ifOutUcastPkts_prev), \
-             p.ifOutUcastPkts_delta = COALESCE(v.ifOutUcastPkts_delta, p.ifOutUcastPkts_delta), \
-             p.ifOutUcastPkts_rate = COALESCE(v.ifOutUcastPkts_rate, p.ifOutUcastPkts_rate), ",
+             p.ifOutUcastPkts_delta = CASE WHEN v.ifOutUcastPkts IS NOT NULL AND v.ifOutUcastPkts_prev IS NOT NULL THEN COALESCE(v.ifOutUcastPkts_delta, 0) ELSE COALESCE(v.ifOutUcastPkts_delta, p.ifOutUcastPkts_delta) END, \
+             p.ifOutUcastPkts_rate = CASE WHEN v.ifOutUcastPkts IS NOT NULL AND v.ifOutUcastPkts_prev IS NOT NULL THEN COALESCE(v.ifOutUcastPkts_rate, 0) ELSE COALESCE(v.ifOutUcastPkts_rate, p.ifOutUcastPkts_rate) END, ",
         );
         if include_discards {
             qb.push(
@@ -1216,7 +1245,7 @@ fn unwrap_php_serialized_string(input: &str) -> Option<&str> {
     let declared_len: usize = rest[..colon].parse().ok()?;
     let after_colon = &rest[colon + 1..];
     let inner = after_colon.strip_prefix('"')?;
-    if inner.len() < declared_len + 2 {
+    if inner.len() < declared_len + 2 || !inner.is_char_boundary(declared_len) {
         return None;
     }
     let payload = &inner[..declared_len];
@@ -1225,6 +1254,21 @@ fn unwrap_php_serialized_string(input: &str) -> Option<&str> {
     } else {
         None
     }
+}
+
+fn json_as_u64(v: &serde_json::Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn json_as_i64(v: &serde_json::Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
+fn json_as_f64(v: &serde_json::Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
 }
 
 /// Truncate a UTF-8 string cleanly at `max_chars` Unicode scalar values so strict-mode
@@ -1252,6 +1296,13 @@ mod tests {
         let unicode = "é".repeat(10);
         assert_eq!(truncate_chars(&unicode, 4), "éééé");
         assert_eq!(truncate_opt_chars(None, 255), None);
+        // Must not panic when declared byte length lands inside a multi-byte UTF-8 sequence
+        assert_eq!(unwrap_php_serialized_string("s:1:\"é\";"), None);
+        assert_eq!(unwrap_php_serialized_string("s:2:\"é\";"), Some("é"));
+        // Stringified JSON numeric settings must parse cleanly
+        assert_eq!(json_as_u64(&serde_json::json!("161")), Some(161));
+        assert_eq!(json_as_f64(&serde_json::json!("1.5")), Some(1.5));
+        assert_eq!(json_as_i64(&serde_json::json!("2")), Some(2));
     }
 
     #[test]

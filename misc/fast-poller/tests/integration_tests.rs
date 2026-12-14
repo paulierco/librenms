@@ -62,6 +62,8 @@ fn make_device(
         timeout_ms: None,
         retries: Some(3),
         poller_group: 0,
+        icmp_enabled: true,
+        icmp_affects_availability: true,
         ports_by_index,
         processors: Vec::new(),
         all_processors_numeric: true,
@@ -533,7 +535,7 @@ async fn snmp_v3_auth_priv_end_to_end_ports_processors_and_mempools() {
     ));
     let mem_lp = format_mempool_line(sys);
     assert!(mem_lp.contains("mempool,hostname=core-v3.example.net,mempool_type=hrstorage,mempool_class=system,mempool_index=1"));
-    assert!(mem_lp.contains("used=3221225472i,free=5368709120i,total=8589934592i,perc=38i"));
+    assert!(mem_lp.contains("used=3221225472,free=5368709120,total=8589934592,perc=38"));
 
     // Round 2: reuses cached engineID + localized Kul (fewer packets than round 1)
     let out2 = poller.poll_device(&dev).await;
@@ -667,7 +669,7 @@ async fn tsdb_sink_sends_gzip_line_protocol_and_auth_header() {
     let mut decoded = String::new();
     dec.read_to_string(&mut decoded).unwrap();
     assert!(decoded.contains(
-        "ports,hostname=edge-rtr01.lab,ifName=xe-0/0/0,port_id=501,ifIndex=10 INOCTETS=9000000u,OUTOCTETS=4500000u,ifSpeed=10000000000u 1750000000"
+        "ports,hostname=edge-rtr01.lab,ifName=xe-0/0/0,port_id=501,ifIndex=10 INOCTETS=9000000,OUTOCTETS=4500000,ifSpeed=10000000000 1750000000"
     ));
 
     // Also verify PingResult line formatting doesn't panic with missing RTT (100% loss)
@@ -785,13 +787,92 @@ fn port_event_generation_and_si_speed_formatting() {
     assert_eq!(upd.in_octets_rate, Some(1_000));
     assert_eq!(upd.out_octets_rate, Some(2_000));
 
-    // Subsequent cycle with identical metadata emits 0 events and metadata_changed = false
+    // Subsequent cycle with identical metadata emits 0 events, metadata_changed = false,
+    // and leaves *_prev = None so DB historical previous states are not clobbered.
     let mut unchanged = changed.clone();
     unchanged.timestamp += 60;
     unchanged.in_octets = Some(121_000);
-    let (upd2, _) = compute_dirty_update(Some(&state_after), &unchanged);
+    let (upd2, state_after2) = compute_dirty_update(Some(&state_after), &unchanged);
     assert!(!upd2.metadata_changed);
     assert!(upd2.events.is_empty());
+    assert!(upd2.if_oper_status_prev.is_none());
+    assert!(upd2.if_admin_status_prev.is_none());
+    assert!(upd2.if_speed_prev.is_none());
+
+    // DB-seeded Cycle 1 (`timestamp == 0`) must NOT compute a bogus poll_period
+    let seeded_prev = CachedPortState {
+        timestamp: 0,
+        if_oper_status: Some("up".into()),
+        if_admin_status: Some("up".into()),
+        if_speed: Some(10_000_000_000),
+        if_alias: Some("Core-Uplink".into()),
+        in_octets: None,
+        out_octets: None,
+        in_errors: None,
+        out_errors: None,
+        in_ucast_pkts: None,
+        out_ucast_pkts: None,
+        in_discards: None,
+        out_discards: None,
+    };
+    let (upd_cycle1, _) = compute_dirty_update(Some(&seeded_prev), &changed);
+    assert_eq!(upd_cycle1.prev_timestamp, None);
+    assert_eq!(upd_cycle1.poll_period, None);
+    assert!(!upd_cycle1.metadata_changed);
+
+    // SNMPv1 walk omitting `ifAlias` (None) must NOT trigger metadata churn against cached alias
+    let mut v1_sample = unchanged.clone();
+    v1_sample.timestamp += 60;
+    v1_sample.if_alias = None;
+    let (upd_v1, state_v1) = compute_dirty_update(Some(&state_after2), &v1_sample);
+    assert!(!upd_v1.metadata_changed);
+    assert_eq!(state_v1.if_alias.as_deref(), Some("Core-Uplink"));
+
+    // 32-bit unicast packet counters wrap properly even when octets are 64-bit HC
+    let mut pkt_prev = state_after2.clone();
+    pkt_prev.in_ucast_pkts = Some(u32::MAX as u64 - 5);
+    let mut pkt_curr = unchanged.clone();
+    pkt_curr.timestamp += 120;
+    pkt_curr.is_hc_octets = true;
+    pkt_curr.is_hc_ucast_pkts = false;
+    pkt_curr.in_ucast_pkts = Some(10);
+    let (upd_pkt, _) = compute_dirty_update(Some(&pkt_prev), &pkt_curr);
+    assert_eq!(upd_pkt.in_ucast_pkts_delta, Some(16));
+
+    // Bracketed IPv6 literal resolution
+    assert_eq!(
+        DeviceInventory::resolve_ip(None, None, "[2001:db8::99]"),
+        Some(IpAddr::V6("2001:db8::99".parse().unwrap()))
+    );
+}
+
+#[test]
+fn ber_rejects_9byte_nonzero_unsigned_and_oid_vlq_overflow() {
+    // Craft a minimal SNMPv2c GET-RESPONSE containing an overflowing 9-byte Counter64 (first byte != 0)
+    // and verify decode_message rejects it cleanly rather than truncating MSB.
+    let bad_c64_pkt: Vec<u8> = vec![
+        0x30, 0x26, // SEQUENCE
+        0x02, 0x01, 0x01, // version = v2c
+        0x04, 0x01, b'p', // community = "p"
+        0xA2, 0x1E, // GetResponse
+        0x02, 0x01, 0x01, // req_id = 1
+        0x02, 0x01, 0x00, // err_status = 0
+        0x02, 0x01, 0x00, // err_index = 0
+        0x30, 0x13, // VarBindList
+        0x30, 0x11, // VarBind
+        0x06, 0x04, 0x2B, 0x06, 0x01, 0x02, // OID 1.3.6.1.2
+        0x46, 0x09, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, // invalid 9-byte Counter64
+    ];
+    assert!(decode_message(&bad_c64_pkt).is_err());
+
+    // Overflowing OID VLQ (11 continuation bytes > u64::MAX) must error instead of silently wrapping
+    let bad_oid_pkt: Vec<u8> = vec![
+        0x30, 0x28, 0x02, 0x01, 0x01, 0x04, 0x01, b'p', 0xA2, 0x20, 0x02, 0x01, 0x01, 0x02, 0x01,
+        0x00, 0x02, 0x01, 0x00, 0x30, 0x15, 0x30, 0x13, 0x06, 0x0D, 0x2B, 0x81, 0x80, 0x80, 0x80,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01, 0x05, 0x00,
+    ];
+    assert!(decode_message(&bad_oid_pkt).is_err());
 }
 
 #[test]

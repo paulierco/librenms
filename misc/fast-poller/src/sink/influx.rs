@@ -13,10 +13,13 @@ use std::time::Duration;
 use tracing::debug;
 
 pub fn escape_tag(val: &str) -> String {
+    if val.is_empty() {
+        return "_blank_".to_string();
+    }
     let mut out = String::with_capacity(val.len());
     for c in val.chars() {
         match c {
-            ',' | '=' | ' ' => {
+            '\\' | ',' | '=' | ' ' => {
                 out.push('\\');
                 out.push(c);
             }
@@ -27,7 +30,7 @@ pub fn escape_tag(val: &str) -> String {
     out
 }
 
-/// Format a `PortSample` as a LibreNMS-compatible InfluxDB Line Protocol record.
+/// Format a `PortSample` as a LibreNMS-compatible InfluxDB Line Protocol record (float fields).
 pub fn format_port_line(s: &PortSample) -> Option<String> {
     let mut fields = String::with_capacity(256);
     let mut push_u64 = |k: &str, v: Option<u64>| {
@@ -35,7 +38,7 @@ pub fn format_port_line(s: &PortSample) -> Option<String> {
             if !fields.is_empty() {
                 fields.push(',');
             }
-            let _ = write!(fields, "{k}={n}u");
+            let _ = write!(fields, "{k}={n}");
         }
     };
 
@@ -87,10 +90,10 @@ pub fn format_processor_line(s: &ProcessorSample) -> Option<String> {
     ))
 }
 
-/// Format a `MempoolSample` as a LibreNMS-compatible `mempool` Line Protocol record.
+/// Format a `MempoolSample` as a LibreNMS-compatible `mempool` Line Protocol record (float fields).
 pub fn format_mempool_line(s: &MempoolSample) -> String {
     format!(
-        "mempool,hostname={},mempool_type={},mempool_class={},mempool_index={},mempool_id={} used={}i,free={}i,total={}i,perc={}i {}",
+        "mempool,hostname={},mempool_type={},mempool_class={},mempool_index={},mempool_id={} used={},free={},total={},perc={} {}",
         escape_tag(&s.hostname),
         escape_tag(&s.mempool_type),
         escape_tag(&s.mempool_class),
@@ -104,9 +107,9 @@ pub fn format_mempool_line(s: &MempoolSample) -> String {
     )
 }
 
-/// Format a `PingResult` as a LibreNMS-compatible `icmp-perf` Line Protocol record.
+/// Format a `PingResult` as a LibreNMS-compatible `icmp-perf` Line Protocol record (float fields).
 pub fn format_ping_line(p: &PingResult) -> String {
-    let mut fields = format!("xmt={}u,rcv={}u,loss={:.2}", p.xmt, p.rcv, p.loss_pct);
+    let mut fields = format!("xmt={},rcv={},loss={:.2}", p.xmt, p.rcv, p.loss_pct);
     if let Some(avg) = p.avg_ms {
         let _ = write!(fields, ",avg={avg:.3}");
     }
@@ -222,7 +225,9 @@ mod tests {
         let line = format_port_line(&s).unwrap();
         assert_eq!(
             line,
-            "ports,hostname=sw01.lab,ifName=Gi1/0/1\\,\\ uplink,port_id=105,ifIndex=10101 INOCTETS=123456u,OUTOCTETS=654321u 1700000000"
+            "ports,hostname=sw01.lab,ifName=Gi1/0/1\\,\\ uplink,port_id=105,ifIndex=10101 INOCTETS=123456,OUTOCTETS=654321 1700000000"
         );
+        assert_eq!(escape_tag(""), "_blank_");
+        assert_eq!(escape_tag(r"a\b,c=d e"), r"a\\b\,c\=d\ e");
     }
 }
