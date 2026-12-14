@@ -1610,6 +1610,40 @@ class TestLockRenewal(unittest.TestCase):
         self.assertIsNot(first, renewer._thread)
         self.assertTrue(renewer._thread.is_alive())
 
+    def test_redis_check_locks_handles_response_error(self):
+        import redis
+
+        lock = LibreNMS.RedisLock.__new__(LibreNMS.RedisLock)
+        lock._namespace = "librenms"
+
+        class _FailRedis:
+            def mget(self, keys):
+                raise redis.exceptions.ResponseError("READONLY replica")
+
+            def get(self, key):
+                raise redis.exceptions.ResponseError("READONLY replica")
+
+        lock._redis = _FailRedis()
+        self.assertTrue(lock.check_lock("poller.1"))
+        self.assertEqual(
+            lock.check_locks(["poller.1", "poller.2"]),
+            {"poller.1": True, "poller.2": True},
+        )
+
+    def test_dispatch_immediate_devices_empty_confirms_master_lease(self):
+        import time
+        from types import SimpleNamespace
+
+        svc = LibreNMS.Service.__new__(LibreNMS.Service)
+        svc.config = SimpleNamespace(master_timeout=10, debug=False)
+        renew_calls = []
+        svc._renew_master = lambda: renew_calls.append(1) or False
+
+        stale_ts = time.monotonic() - 6.0
+        still_master = svc.dispatch_immediate_devices([], lease_checked_at=stale_ts)
+        self.assertFalse(still_master)
+        self.assertEqual(len(renew_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

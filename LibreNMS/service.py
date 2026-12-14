@@ -728,6 +728,10 @@ class Service:
             if device[3]:  # discovery
                 discover_devices.append((device_id, group))
 
+        if not poll_devices and not discover_devices:
+            still_master, _ = self._confirm_master_lease(lease_checked_at)
+            return still_master
+
         still_master, lease_checked_at = self._dispatch_batches(
             self.poller_manager,
             poll_devices,

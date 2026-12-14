@@ -242,7 +242,8 @@ def get_poller_details_json():
 
 
 def normalize_wait(seconds):
-    return ceil(seconds - (time() % seconds))
+    wait = seconds - (time() % seconds)
+    return wait if seconds < 1 else ceil(wait)
 
 
 def reset_signals():
@@ -453,7 +454,7 @@ class RecurringTimer:
                     )
 
     def start(self):
-        self._timer_thread = threading.Thread(target=self._loop)
+        self._timer_thread = threading.Thread(target=self._loop, daemon=True)
         if self._thread_name:
             self._timer_thread.name = self._thread_name
         self._event.clear()
@@ -461,6 +462,13 @@ class RecurringTimer:
 
     def stop(self):
         self._event.set()
+        thread = self._timer_thread
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=1.0)
 
 
 class LockResult(Enum):
@@ -792,9 +800,13 @@ class RedisLock(Lock):
 
         try:
             return self._redis.get(self.__key(name)) is not None
-        except (redis.exceptions.TimeoutError, redis.exceptions.ConnectionError) as e:
+        except (
+            redis.exceptions.TimeoutError,
+            redis.exceptions.ConnectionError,
+            redis.exceptions.ResponseError,
+        ) as e:
             logger.critical(
-                "Unable check the status of lock %s because of a redis timeout/connection error: %s",
+                "Unable check the status of lock %s because of a redis error: %s",
                 name,
                 repr(e),
             )
@@ -818,9 +830,10 @@ class RedisLock(Lock):
             except (
                 redis.exceptions.TimeoutError,
                 redis.exceptions.ConnectionError,
+                redis.exceptions.ResponseError,
             ) as e:
                 logger.critical(
-                    "Unable to check status of %d locks because of a redis timeout/connection error: %s",
+                    "Unable to check status of %d locks because of a redis error: %s",
                     len(chunk),
                     repr(e),
                 )

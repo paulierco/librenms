@@ -286,8 +286,8 @@ class LockRenewer:
 
     def stop(self):
         """Stop the renewal thread cleanly."""
-        self._stop_event.set()
         with self._mutex:
+            self._stop_event.set()
             thread = self._thread
             self._thread = None
         if thread is not None:
@@ -329,13 +329,18 @@ class LockRenewer:
     def _renew_once(self):
         now = time.monotonic()
         with self._mutex:
-            due = [
-                (name, entry)
-                for name, entry in self._held.items()
-                if entry.active and entry.next_due <= now
-            ]
+            due = sorted(
+                (
+                    (name, entry)
+                    for name, entry in self._held.items()
+                    if entry.active and entry.next_due <= now
+                ),
+                key=lambda item: item[1].expires_at,
+            )
 
         for lock_name, entry in due:
+            if self._stop_event.is_set():
+                break
             with entry.lock:
                 if not entry.active:
                     continue
@@ -476,6 +481,7 @@ class QueueManager:
                 continue  # ignore empty queue exception from subprocess.Queue
             except Exception as e:
                 logger.exception("%s poller exception! %s", self.type.title(), e)
+                self._stop_event.wait(0.5)
                 continue
 
             if device_id is None:  # None returned by redis after timeout when empty
