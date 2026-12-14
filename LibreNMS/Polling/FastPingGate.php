@@ -158,7 +158,7 @@ final class FastPingGate
             if (is_object($client) && method_exists($client, 'rawCommand')) {
                 // PhpRedis \RedisCluster requires the routing key as the first argument to rawCommand()
                 if (is_a($client, 'RedisCluster')) {
-                    return self::normalizeHashResult($client->rawCommand($key, 'HGETALL', $key));
+                    return self::normalizeHashResult($client->rawcommand($key, 'HGETALL', $key));
                 }
 
                 return self::normalizeHashResult($client->rawCommand('HGETALL', $key));
@@ -183,7 +183,7 @@ final class FastPingGate
     ): bool {
         $recorded = $recordedTarget !== null ? trim($recordedTarget, " \t\n\r\0\x0B[]") : '';
 
-        if ($addressFamily !== null) {
+        if ($addressFamily instanceof AddressFamily) {
             if ($recorded === '') {
                 return false;
             }
