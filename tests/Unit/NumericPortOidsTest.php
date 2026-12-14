@@ -1,0 +1,150 @@
+<?php
+
+declare(strict_types=1);
+
+namespace LibreNMS\Tests\Unit;
+
+use App\Facades\LibrenmsConfig;
+use App\Models\Device;
+use App\Models\DevicePollingMethod;
+use App\Models\Secret;
+use Illuminate\Database\Eloquent\Collection;
+use LibreNMS\Data\Source\Snmp\NetSnmpOptions;
+use LibreNMS\Data\Source\Snmp\SnmpBackendInterface;
+use LibreNMS\Data\Source\Snmp\SnmpQueryBuilder;
+use LibreNMS\Data\Source\Snmp\SnmpQueryOptions;
+use LibreNMS\Data\Source\Snmp\SnmpResponse;
+use LibreNMS\Enum\PollingMethodType;
+use LibreNMS\Enum\SecretType;
+use LibreNMS\Enum\SnmpOidOutput;
+use LibreNMS\Polling\Method\Config\SnmpConfig;
+use LibreNMS\Polling\Method\Methods\SnmpPollingMethod;
+use LibreNMS\Polling\NumericPortOids;
+use LibreNMS\Polling\NumericSnmp;
+use LibreNMS\Polling\Secrets\Data\SnmpCommunitySecretData;
+use LibreNMS\Tests\TestCase;
+
+final class NumericPortOidsTest extends TestCase
+{
+    public function testNetSnmpOptionsEmitsEmptyMibFlagAndOmitsMibDirWhenMibsEmpty(): void
+    {
+        $config = SnmpConfig::make(new SnmpPollingMethod()->defaults(), new SnmpCommunitySecretData('public'));
+        $options = new SnmpQueryOptions(
+            mibs: [],
+            mibDirs: [],
+            oidFormat: SnmpOidOutput::Numeric,
+            numericEnums: true,
+            numericTimeticks: true,
+            printUnits: false,
+        );
+
+        $cli = new NetSnmpOptions()->buildCli('snmpget', '192.0.2.10', ['.1.3.6.1.2.1.25.3.3.1.2.1'], $config, $options);
+
+        $this->assertNotContains('-M', $cli);
+        $mIdx = array_search('-m', $cli, true);
+        $this->assertNotFalse($mIdx);
+        $this->assertSame('', $cli[$mIdx + 1]);
+        $this->assertContains('.1.3.6.1.2.1.25.3.3.1.2.1', $cli);
+    }
+
+    public function testNumericSnmpAllNumericGuardRejectsTextualOids(): void
+    {
+        $this->assertTrue(NumericSnmp::allNumeric(['.1.3.6.1.2.1.25.3.3.1.2.1', '1.3.6.1.2.1.31.1.1.1.6.10']));
+        $this->assertFalse(NumericSnmp::allNumeric([]));
+        $this->assertFalse(NumericSnmp::allNumeric(['IF-MIB::ifHCInOctets.1']));
+        $this->assertFalse(NumericSnmp::allNumeric(['.1.3.6.1.2.1.25.3.3.1.2.1', 'sysUpTime.0']));
+    }
+
+    public function testOptimizeQueryClearsMibsOnlyWhenEnabledAndNumeric(): void
+    {
+        $capturedOptions = null;
+        $mockBackend = $this->createStub(SnmpBackendInterface::class);
+        $mockBackend->method('get')->willReturnCallback(
+            function (string $target, array $oids, SnmpConfig $config, SnmpQueryOptions $options) use (&$capturedOptions): SnmpResponse {
+                $capturedOptions = clone $options;
+
+                return new SnmpResponse(['.1.3.6.1.2.1.25.3.3.1.2.1' => '42']);
+            }
+        );
+
+        $device = $this->makeDeviceWithSnmpConfig();
+
+        // Disabled by default -> retains standard MIB list
+        LibrenmsConfig::set('snmp.zero_mib_numeric', false);
+        $this->assertFalse(NumericSnmp::shouldUseZeroMib(['.1.3.6.1.2.1.25.3.3.1.2.1']));
+        $q1 = new SnmpQueryBuilder($mockBackend)->device($device)->numeric();
+        NumericSnmp::optimizeQuery($q1, ['.1.3.6.1.2.1.25.3.3.1.2.1'])->get('.1.3.6.1.2.1.25.3.3.1.2.1');
+        $this->assertInstanceOf(SnmpQueryOptions::class, $capturedOptions);
+        $this->assertNotSame([], $capturedOptions->mibs);
+
+        // Enabled + purely numeric -> clears MIBs & mibDirs completely
+        LibrenmsConfig::set('snmp.zero_mib_numeric', true);
+        $this->assertTrue(NumericSnmp::shouldUseZeroMib(['.1.3.6.1.2.1.25.3.3.1.2.1']));
+        $this->assertFalse(NumericSnmp::shouldUseZeroMib(['IF-MIB::ifHCInOctets.1']));
+        $q2 = new SnmpQueryBuilder($mockBackend)->device($device)->numeric();
+        NumericSnmp::optimizeQuery($q2, ['.1.3.6.1.2.1.25.3.3.1.2.1'])->get('.1.3.6.1.2.1.25.3.3.1.2.1');
+        $this->assertSame([], $capturedOptions->mibs);
+        $this->assertSame([], $capturedOptions->mibDirs);
+    }
+
+    private function makeDeviceWithSnmpConfig(): Device
+    {
+        $device = new Device(['hostname' => 'cpu-test.lab']);
+        $device->device_id = 1;
+        $device->setRelation('attribs', new Collection);
+
+        $secret = new Secret([
+            'secret_type' => SecretType::SnmpCommunity,
+            'data' => ['community' => 'public'],
+        ]);
+        $method = new DevicePollingMethod([
+            'method_type' => PollingMethodType::Snmp,
+            'enabled' => true,
+            'affects_availability' => true,
+            'settings' => ['timeout' => 2, 'retries' => 1],
+        ]);
+        $method->setRelation('device', $device);
+        $method->setRelation('secret', $secret);
+        $device->setRelation('pollingMethods', collect([$method]));
+
+        return $device;
+    }
+
+    public function testMergeNumericValuesDecodesIfTableIfXTableAndEnums(): void
+    {
+        $raw = [
+            '.1.3.6.1.2.1.31.1.1.1.1.10101' => '"Gi1/0/1"',
+            '.1.3.6.1.2.1.31.1.1.1.6.10101' => '9876543210',
+            '.1.3.6.1.2.1.31.1.1.1.10.10101' => '1234567890',
+            '.1.3.6.1.2.1.31.1.1.1.15.10101' => '10000',
+            '.1.3.6.1.2.1.31.1.1.1.17.10101' => '1',
+            '.1.3.6.1.2.1.31.1.1.1.18.10101' => '"Core-Uplink"',
+            '.1.3.6.1.2.1.2.2.1.3.10101' => '6',
+            '.1.3.6.1.2.1.2.2.1.6.10101' => 'Hex-STRING: 00 1A 2B 3C 4D 5E ',
+            '.1.3.6.1.2.1.2.2.1.7.10101' => '1',
+            '.1.3.6.1.2.1.2.2.1.8.10101' => '7',
+            '.1.3.6.1.2.1.10.7.2.1.19.10101' => '3',
+            '.1.3.6.1.2.1.17.7.1.4.5.1.1.10101' => '200',
+            // Unknown/unrelated OID must be ignored safely
+            '.1.3.6.1.4.1.99999.1.1.10101' => 'ignored',
+        ];
+
+        $stats = NumericPortOids::mergeNumericValues($raw, []);
+
+        $this->assertArrayHasKey(10101, $stats);
+        $p = $stats[10101];
+        $this->assertSame('Gi1/0/1', $p['ifName']);
+        $this->assertSame('9876543210', $p['ifHCInOctets']);
+        $this->assertSame('1234567890', $p['ifHCOutOctets']);
+        $this->assertSame('10000', $p['ifHighSpeed']);
+        $this->assertSame('true', $p['ifConnectorPresent']);
+        $this->assertSame('Core-Uplink', $p['ifAlias']);
+        $this->assertSame('ethernetCsmacd', $p['ifType']);
+        $this->assertSame('00 1A 2B 3C 4D 5E', $p['ifPhysAddress']);
+        $this->assertSame('up', $p['ifAdminStatus']);
+        $this->assertSame('lowerLayerDown', $p['ifOperStatus']);
+        $this->assertSame('fullDuplex', $p['dot3StatsDuplexStatus']);
+        $this->assertSame('200', $p['dot1qPvid']);
+        $this->assertCount(12, $p);
+    }
+}

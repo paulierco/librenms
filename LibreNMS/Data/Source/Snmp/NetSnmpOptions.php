@@ -34,11 +34,23 @@ class NetSnmpOptions
 
         $cmd = [
             resolve(Binaries::class)->path($command),
-            '-M', implode(':', $options->mibDirs ?: [LibrenmsConfig::get('mib_dir')]),
-            '-m', implode(':', $options->mibs),
+        ];
+
+        if ($options->mibs !== []) {
+            array_push(
+                $cmd,
+                '-M', implode(':', $options->mibDirs ?: [LibrenmsConfig::get('mib_dir')]),
+                '-m', implode(':', $options->mibs),
+            );
+        } else {
+            array_push($cmd, '-m', '');
+        }
+
+        array_push(
+            $cmd,
             ...$this->buildAuth($config, $options->context),
             ...$this->buildOutputFlags($options),
-        ];
+        );
 
         if ($command === 'snmpbulkwalk' && $config->maxRepeaters > 0) {
             $cmd[] = "-Cr$config->maxRepeaters";

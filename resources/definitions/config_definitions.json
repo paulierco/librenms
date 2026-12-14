@@ -7097,6 +7097,13 @@
             "default": 2,
             "type": "integer"
         },
+        "snmp.zero_mib_numeric": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 25,
+            "type": "boolean",
+            "default": false
+        },
         "snmp.backend": {
             "group": "poller",
             "section": "snmp",

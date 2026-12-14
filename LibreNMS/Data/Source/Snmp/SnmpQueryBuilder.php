@@ -141,6 +141,14 @@ class SnmpQueryBuilder implements SnmpQueryInterface
         return $this;
     }
 
+    public function noMibs(): SnmpQueryInterface
+    {
+        $this->options->mibs = [];
+        $this->options->mibDirs = [];
+
+        return $this;
+    }
+
     /**
      * When walking multiple OIDs, stop if one fails. Used when the first OID indicates if the rest are supported.
      * OIDs will be walked in order, so you may want to put your OIDs in a specific order.
@@ -370,6 +378,12 @@ class SnmpQueryBuilder implements SnmpQueryInterface
 
     private function prepareMibDirs(): void
     {
+        if ($this->options->mibs === []) {
+            $this->options->mibDirs = [];
+
+            return;
+        }
+
         $this->options->mibDirs = Mib::directories($this->device->os ?? 'generic', $this->options->mibDirs);
     }
 

@@ -2297,6 +2297,10 @@ return [
             ],
         ],
         'snmp' => [
+            'zero_mib_numeric' => [
+                'description' => 'Zero-MIB numeric OID polling in hot paths',
+                'help' => 'Query ports, processors, mempools, and sensors using pre-compiled numeric OIDs with -m "" -On to skip Net-SNMP text MIB parsing on every subprocess call.',
+            ],
             'backend' => [
                 'description' => 'SNMP polling backend',
                 'help' => 'Net-Snmp runs external snmp* commands.  Php-Snmp uses the php-snmp module starting from php 8.6 for improved performance.',
