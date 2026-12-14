@@ -6,7 +6,7 @@
 use crate::models::{SnmpV3AuthAlgo, SnmpV3AuthLevel, SnmpV3Credentials, SnmpV3PrivAlgo};
 use crate::snmp::ber::{
     decode_pdu, decode_signed_int, encode_integer, encode_pdu, wrap_tlv, BerError, Cursor, SnmpPdu,
-    PDU_GET_REQUEST, TAG_INTEGER, TAG_OCTET_STRING, TAG_SEQUENCE,
+    PDU_GET_REQUEST, PDU_REPORT, TAG_INTEGER, TAG_OCTET_STRING, TAG_SEQUENCE,
 };
 use aes::{Aes128, Aes192, Aes256};
 use anyhow::{anyhow, Result};
@@ -734,6 +734,24 @@ pub fn decode_v3_message(
     };
 
     let (context_engine_id, context_name_bytes, pdu) = decode_scoped_pdu(&scoped_plain)?;
+
+    // Enforce configured security level on all non-Report PDUs to prevent downgrade spoofing.
+    // RFC 3414 Report PDUs (e.g. engine discovery / unknownEngineIDs) may legitimately be unauthenticated.
+    if let Some(c) = creds {
+        if pdu.pdu_type != PDU_REPORT {
+            if c.auth_level.requires_auth() && !has_auth {
+                return Err(anyhow!(
+                    "SNMPv3 security downgrade rejected: response missing authentication"
+                ));
+            }
+            if c.auth_level.requires_priv() && !has_priv {
+                return Err(anyhow!(
+                    "SNMPv3 security downgrade rejected: response missing privacy encryption"
+                ));
+            }
+        }
+    }
+
     Ok(DecodedV3Message {
         msg_id,
         msg_flags,
@@ -971,5 +989,87 @@ mod tests {
         .unwrap();
         let dec_bulk = decode_v3_message(&enc, Some(&creds), &[], &[]).unwrap();
         assert_eq!(dec_bulk.pdu, bulk);
+    }
+
+    #[test]
+    fn v3_rejects_downgraded_response_but_allows_unauthenticated_report() {
+        let engine = V3EngineParams {
+            engine_id: vec![0x80, 0x00, 0x1f, 0x88, 0x01, 0x02],
+            engine_boots: 2,
+            engine_time: 100,
+        };
+        let auth_priv_creds = SnmpV3Credentials {
+            username: "sec_ro".into(),
+            auth_level: SnmpV3AuthLevel::AuthPriv,
+            auth_algo: SnmpV3AuthAlgo::Sha256,
+            auth_pass: "AuthSecret123!".into(),
+            priv_algo: SnmpV3PrivAlgo::Aes128,
+            priv_pass: "PrivSecret456!".into(),
+            context_name: String::new(),
+        };
+        let no_auth_creds = SnmpV3Credentials {
+            username: "sec_ro".into(),
+            auth_level: SnmpV3AuthLevel::NoAuthNoPriv,
+            auth_algo: SnmpV3AuthAlgo::Sha256,
+            auth_pass: String::new(),
+            priv_algo: SnmpV3PrivAlgo::Aes128,
+            priv_pass: String::new(),
+            context_name: String::new(),
+        };
+        let auth_kul = localize_key(
+            auth_priv_creds.auth_algo,
+            auth_priv_creds.auth_pass.as_bytes(),
+            &engine.engine_id,
+        );
+        let priv_kul = derive_priv_key(
+            auth_priv_creds.auth_algo,
+            auth_priv_creds.priv_algo,
+            auth_priv_creds.priv_pass.as_bytes(),
+            &engine.engine_id,
+        );
+
+        // Forged plaintext GetResponse must be rejected when AuthPriv is required
+        let spoofed_resp = encode_v3_message(
+            500,
+            false,
+            &engine,
+            &no_auth_creds,
+            &[],
+            &[],
+            0,
+            &SnmpPdu {
+                pdu_type: PDU_GET_RESPONSE,
+                request_id: 500,
+                error_status_or_non_repeaters: 0,
+                error_index_or_max_repetitions: 0,
+                varbinds: vec![],
+            },
+        )
+        .unwrap();
+        assert!(
+            decode_v3_message(&spoofed_resp, Some(&auth_priv_creds), &auth_kul, &priv_kul).is_err()
+        );
+
+        // RFC 3414 unauthenticated Report PDU must still be accepted for engine time resync
+        let report_pkt = encode_v3_message(
+            501,
+            false,
+            &engine,
+            &no_auth_creds,
+            &[],
+            &[],
+            0,
+            &SnmpPdu {
+                pdu_type: PDU_REPORT,
+                request_id: 501,
+                error_status_or_non_repeaters: 0,
+                error_index_or_max_repetitions: 0,
+                varbinds: vec![],
+            },
+        )
+        .unwrap();
+        let dec =
+            decode_v3_message(&report_pkt, Some(&auth_priv_creds), &auth_kul, &priv_kul).unwrap();
+        assert_eq!(dec.pdu.pdu_type, PDU_REPORT);
     }
 }
