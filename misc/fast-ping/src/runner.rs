@@ -149,7 +149,7 @@ impl FastPingDaemon {
             "librenms-fast-ping daemon started"
         );
 
-        let shutdown = tokio::signal::ctrl_c();
+        let shutdown = shutdown_signal();
         tokio::pin!(shutdown);
 
         loop {
@@ -171,5 +171,30 @@ impl FastPingDaemon {
             }
         }
         Ok(())
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sigterm.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
     }
 }

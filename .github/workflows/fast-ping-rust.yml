@@ -151,6 +151,7 @@ jobs:
           }
           namespace {
               require "LibreNMS/Traits/HasUnknownCase.php";
+              require "LibreNMS/Enum/AddressFamily.php";
               require "LibreNMS/Enum/FpingExitCode.php";
               require "LibreNMS/Enum/PollingMethodType.php";
               require "LibreNMS/Data/Source/Icmp/FpingResponse.php";

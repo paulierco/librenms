@@ -10,6 +10,7 @@ use App\Models\DevicePollingMethod;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Redis;
 use LibreNMS\Data\Source\Icmp\FpingResponse;
+use LibreNMS\Enum\AddressFamily;
 use LibreNMS\Enum\FpingExitCode;
 use LibreNMS\Enum\PollingMethodType;
 
@@ -34,8 +35,11 @@ final class FastPingGate
      * Return a fresh `FpingResponse` constructed from the fast-ping Redis hash, or `null`
      * to fall back to standard `fping`.
      */
-    public static function readFpingResponse(Device $device, ?int $now = null): ?FpingResponse
-    {
+    public static function readFpingResponse(
+        Device $device,
+        ?int $now = null,
+        ?AddressFamily $addressFamily = null,
+    ): ?FpingResponse {
         if (! self::isEnabled() || $device->device_id <= 0) {
             return null;
         }
@@ -58,12 +62,20 @@ final class FastPingGate
             return null;
         }
 
+        if (! self::matchesTargetAndFamily($device, $hash['target'] ?? null, $addressFamily)) {
+            return null;
+        }
+
         $isUp = $hash['up'] === '1';
         $xmt = max(1, (int) ($hash['xmt'] ?? 1));
         $rcv = max(0, min($xmt, (int) ($hash['rcv'] ?? ($isUp ? $xmt : 0))));
         $loss = isset($hash['loss_pct']) && is_numeric($hash['loss_pct'])
             ? max(0, min(100, (int) round((float) $hash['loss_pct'])))
             : ($isUp ? 0 : 100);
+        // Never allow rounding (e.g. 1/201 replies = 99.5% -> 100) to mark a live host dead
+        if ($isUp && $loss >= 100) {
+            $loss = 99;
+        }
 
         $minMs = isset($hash['min_ms']) && is_numeric($hash['min_ms']) ? max(0.0, (float) $hash['min_ms']) : 0.0;
         $avgMs = isset($hash['avg_ms']) && is_numeric($hash['avg_ms']) ? max(0.0, (float) $hash['avg_ms']) : 0.0;
@@ -98,7 +110,12 @@ final class FastPingGate
             return false;
         }
 
-        $response = self::readFpingResponse($device, $now);
+        $addressFamily = match ($icmpMethod->settings['ip_version'] ?? 'default') {
+            'ipv4' => AddressFamily::IPv4,
+            'ipv6' => AddressFamily::IPv6,
+            default => null,
+        };
+        $response = self::readFpingResponse($device, $now, $addressFamily);
 
         return $response instanceof FpingResponse && ! $response->isAlive();
     }
@@ -139,6 +156,11 @@ final class FastPingGate
                 return self::normalizeHashResult($client->executeRaw(['HGETALL', $key]));
             }
             if (is_object($client) && method_exists($client, 'rawCommand')) {
+                // PhpRedis \RedisCluster requires the routing key as the first argument to rawCommand()
+                if (is_a($client, 'RedisCluster')) {
+                    return self::normalizeHashResult($client->rawCommand($key, 'HGETALL', $key));
+                }
+
                 return self::normalizeHashResult($client->rawCommand('HGETALL', $key));
             }
 
@@ -148,6 +170,41 @@ final class FastPingGate
 
             return null;
         }
+    }
+
+    /**
+     * Validate that the probed target IP recorded in Redis matches any explicitly requested
+     * address family (IPv4/IPv6) and matches the device's current literal IP target if changed.
+     */
+    private static function matchesTargetAndFamily(
+        Device $device,
+        ?string $recordedTarget,
+        ?AddressFamily $addressFamily,
+    ): bool {
+        $recorded = $recordedTarget !== null ? trim($recordedTarget, " \t\n\r\0\x0B[]") : '';
+
+        if ($addressFamily !== null) {
+            if ($recorded === '') {
+                return false;
+            }
+            $flag = $addressFamily === AddressFamily::IPv4 ? FILTER_FLAG_IPV4 : FILTER_FLAG_IPV6;
+            if (filter_var($recorded, FILTER_VALIDATE_IP, $flag) === false) {
+                return false;
+            }
+        }
+
+        if ($recorded !== '') {
+            $expected = trim($device->pollerTarget(), " \t\n\r\0\x0B[]");
+            if (filter_var($expected, FILTER_VALIDATE_IP) !== false && filter_var($recorded, FILTER_VALIDATE_IP) !== false) {
+                $expectedBin = @inet_pton($expected);
+                $recordedBin = @inet_pton($recorded);
+                if ($expectedBin !== false && $recordedBin !== false && $expectedBin !== $recordedBin) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     /**

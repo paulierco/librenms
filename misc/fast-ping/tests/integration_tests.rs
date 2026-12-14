@@ -1,6 +1,9 @@
 use flate2::read::GzDecoder;
 use librenms_fast_ping::config::{Config, RrdcachedConfig, TsdbConfig};
-use librenms_fast_ping::models::{icmp_rrd_relative_path, PingResult, PingTarget};
+use librenms_fast_ping::db::parse_address_family;
+use librenms_fast_ping::models::{
+    escape_tag, icmp_rrd_relative_path, AddressFamilyPref, PingResult, PingTarget,
+};
 use librenms_fast_ping::sinks::{RrdcachedPingSink, TsdbPingSink};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -24,6 +27,32 @@ fn target_ip_resolution_and_rrd_safe_paths() {
         PingTarget::resolve_ip(None, Some(&v6), "sw3"),
         Some(IpAddr::V6("2001:db8::42".parse().unwrap()))
     );
+    assert_eq!(
+        PingTarget::resolve_ip(None, None, "[2001:db8::42]"),
+        Some(IpAddr::V6("2001:db8::42".parse().unwrap()))
+    );
+    assert_eq!(
+        PingTarget::resolve_ip_for_family(
+            None,
+            Some(&mapped_v4),
+            "dualstack.lab",
+            AddressFamilyPref::V6
+        ),
+        None
+    );
+    assert_eq!(
+        parse_address_family(Some(r#"{"ip_version":"ipv6"}"#), None),
+        AddressFamilyPref::V6
+    );
+    assert_eq!(
+        parse_address_family(
+            Some(r#"{"ip_version":"match_snmp_transport"}"#),
+            Some(r#"{"transport":"udp6"}"#)
+        ),
+        AddressFamilyPref::V6
+    );
+    assert_eq!(escape_tag(""), "_blank_");
+    assert_eq!(escape_tag(r"a\b,c=d e"), r"a\\b\,c\=d\ e");
     assert_eq!(
         icmp_rrd_relative_path("[2001:db8::42]"),
         "2001_db8__42/icmp-perf.rrd"
@@ -165,9 +194,57 @@ async fn rrdcached_and_gzip_tsdb_sinks_push_icmp_perf() {
     let mut text = String::new();
     dec.read_to_string(&mut text).unwrap();
     assert!(text.contains(
-        "icmp-perf,hostname=core-rtr01.lab,device_id=1 xmt=3u,rcv=3u,loss=0.00,avg=1.500,min=1.100,max=2.000 1750000000"
+        "icmp-perf,hostname=core-rtr01.lab,device_id=1 xmt=3,rcv=3,loss=0.00,avg=1.500,min=1.100,max=2.000 1750000000"
     ));
     assert!(text.contains(
-        "icmp-perf,hostname=dead-sw02.lab,device_id=2 xmt=3u,rcv=0u,loss=100.00 1750000000"
+        "icmp-perf,hostname=dead-sw02.lab,device_id=2 xmt=3,rcv=0,loss=100.00 1750000000"
     ));
+}
+
+#[tokio::test]
+async fn rrdcached_negative_batch_summary_returns_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let (rd, mut wr) = sock.into_split();
+        let mut reader = BufReader::new(rd);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        wr.write_all(b"0 Go ahead.\n").await.unwrap();
+        loop {
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            if line.trim() == "." {
+                break;
+            }
+        }
+        wr.write_all(b"-1 Permission denied\n").await.unwrap();
+    });
+
+    let sink = RrdcachedPingSink::new(RrdcachedConfig {
+        enabled: true,
+        address: format!("tcp:{addr}"),
+        batch_size: 100,
+        only_existing_files: false,
+        rrd_dir: "/tmp".into(),
+    });
+    let sample = vec![PingResult {
+        device_id: 1,
+        hostname: "core-rtr01.lab".into(),
+        target_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        timestamp: 1_750_000_000,
+        xmt: 3,
+        rcv: 3,
+        loss_pct: 0.0,
+        min_ms: Some(1.0),
+        avg_ms: Some(1.0),
+        max_ms: Some(1.0),
+    }];
+    let err = sink
+        .write(&sample)
+        .await
+        .expect_err("negative status must error");
+    assert!(err.to_string().contains("Permission denied"));
+    srv.await.unwrap();
 }

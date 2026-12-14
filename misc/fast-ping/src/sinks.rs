@@ -56,6 +56,13 @@ impl RedisPingSink {
                 .map(|v| format!("{v:.3}"))
                 .unwrap_or_else(|| "0".to_string());
 
+            // Never round a live host's loss up to 100% (which PHP FpingResponse treats as dead)
+            let loss_rounded: u32 = if p.is_up() {
+                (p.loss_pct.round() as u32).min(99)
+            } else {
+                100
+            };
+
             pipe.cmd("HSET")
                 .arg(&key)
                 .arg("up")
@@ -65,7 +72,9 @@ impl RedisPingSink {
                 .arg("rcv")
                 .arg(p.rcv)
                 .arg("loss_pct")
-                .arg(format!("{:.0}", p.loss_pct))
+                .arg(loss_rounded)
+                .arg("target")
+                .arg(p.target_ip.to_string())
                 .arg("min_ms")
                 .arg(min_s)
                 .arg("avg_ms")
@@ -102,14 +111,29 @@ impl RrdcachedPingSink {
     }
 
     pub async fn write(&self, results: &[PingResult]) -> Result<usize> {
-        let mut cmds = Vec::with_capacity(results.len());
+        let mut candidates: Vec<(String, String)> = Vec::with_capacity(results.len());
         for p in results {
-            let rel = icmp_rrd_relative_path(&p.hostname);
-            if self.cfg.only_existing_files && !Path::new(&self.cfg.rrd_dir).join(&rel).exists() {
-                continue;
-            }
-            cmds.push(format!("UPDATE {} {}", rel, p.to_rrd_values()));
+            candidates.push((icmp_rrd_relative_path(&p.hostname), p.to_rrd_values()));
         }
+
+        let cmds: Vec<String> = if self.cfg.only_existing_files {
+            let rrd_dir = self.cfg.rrd_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                let root = Path::new(&rrd_dir);
+                candidates
+                    .into_iter()
+                    .filter(|(rel, _)| root.join(rel).exists())
+                    .map(|(rel, vals)| format!("UPDATE {rel} {vals}"))
+                    .collect()
+            })
+            .await
+            .context("rrdcached exists check task panicked")?
+        } else {
+            candidates
+                .into_iter()
+                .map(|(rel, vals)| format!("UPDATE {rel} {vals}"))
+                .collect()
+        };
         if cmds.is_empty() {
             return Ok(0);
         }
@@ -174,11 +198,15 @@ where
 
     line.clear();
     reader.read_line(&mut line).await?;
-    let err_count: usize = line
+    let status: i64 = line
         .split_whitespace()
         .next()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0);
+        .and_then(|n| n.parse::<i64>().ok())
+        .ok_or_else(|| anyhow!("unexpected rrdcached BATCH summary: '{}'", line.trim()))?;
+    if status < 0 {
+        return Err(anyhow!("rrdcached BATCH failed: {}", line.trim()));
+    }
+    let err_count = status as usize;
     for _ in 0..err_count {
         line.clear();
         reader.read_line(&mut line).await?;
