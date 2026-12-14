@@ -1055,9 +1055,10 @@ class Service:
                     locked_skips,
                 ) = manager.performance.reset_with_outcomes()
 
-                if devices or locked_skips:
+                lock_errors = outcomes.get("lock_error", 0)
+                if devices or locked_skips or lock_errors:
                     logger.info(
-                        "%s stats: completed=%d worker_seconds=%d success=%d unreachable=%d failed=%d locked_skips=%d",
+                        "%s stats: completed=%d worker_seconds=%d success=%d unreachable=%d failed=%d locked_skips=%d lock_errors=%d",
                         worker_type,
                         devices,
                         worker_seconds,
@@ -1065,6 +1066,7 @@ class Service:
                         outcomes.get("unreachable", 0),
                         outcomes.get("failed", 0),
                         locked_skips,
+                        lock_errors,
                     )
 
                 # Record the queue state

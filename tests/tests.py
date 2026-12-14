@@ -455,6 +455,43 @@ class TestDebugLoggingAndQsize(unittest.TestCase):
         rq._redis.zcard.assert_called_once_with("librenms.queue:poller:0")
         rq._redis.zcount.assert_not_called()
 
+    def test_service_worker_survives_debug_qsize_exception(self):
+        import LibreNMS.queuemanager as qm
+
+        cfg = _DummyQueueConfig(enabled=False)
+        lm = LibreNMS.ThreadingLock()
+        processed = []
+
+        class _TestManager(qm.QueueManager):
+            def do_work(self, device_id, group):
+                processed.append(device_id)
+                return qm.WorkResult.SUCCESS
+
+        manager = _TestManager(cfg, lm, "poller", uses_groups=True, auto_start=False)
+        fake_queue = mock.MagicMock()
+        qsize_calls = iter([RuntimeError("redis blip"), 1, 0])
+        fake_queue.qsize.side_effect = lambda: next(qsize_calls, 0)
+        items = iter([42])
+
+        def next_item(*_args, **_kwargs):
+            try:
+                return next(items)
+            except StopIteration:
+                manager.stop()
+                return None
+
+        fake_queue.get.side_effect = next_item
+        manager._queues["poller:0"] = fake_queue
+
+        orig_level = qm.logger.level
+        try:
+            qm.logger.setLevel(logging.DEBUG)
+            manager._service_worker(0)
+        finally:
+            qm.logger.setLevel(orig_level)
+
+        self.assertEqual([42], processed)
+
 
 class TestRedisQueueFixes(unittest.TestCase):
     """Verify Redis queue init race fix, zpopmin parsing, and Sentinel TLS forwarding."""
@@ -559,14 +596,22 @@ class TestAtomicRedisLockAndQueueManagerBugs(unittest.TestCase):
         rl._redis = mock.MagicMock()
 
         rl._redis.set.return_value = True
-        self.assertTrue(rl.lock("poller.device.1", "owner-a", 300, False))
+        res = rl.lock("poller.device.1", "owner-a", 300, False)
+        self.assertIs(res, LibreNMS.LockResult.ACQUIRED)
+        self.assertTrue(res)
         rl._redis.set.assert_called_once_with(
             "librenms.lock:poller.device.1", "owner-a", ex=300, nx=True
         )
         rl._redis.get.assert_not_called()
 
+        rl._redis.set.return_value = None
+        res = rl.lock("poller.device.1", "owner-b", 300, False)
+        self.assertIs(res, LibreNMS.LockResult.HELD)
+        self.assertFalse(res)
+
         rl._redis.eval.return_value = 1
-        self.assertTrue(rl.lock("poller.device.1", "owner-a", 60, True))
+        res = rl.lock("poller.device.1", "owner-a", 60, True)
+        self.assertIs(res, LibreNMS.LockResult.ACQUIRED)
         rl._redis.eval.assert_called_with(
             LibreNMS._REDIS_LOCK_RELOCK_SCRIPT,
             1,
@@ -586,7 +631,9 @@ class TestAtomicRedisLockAndQueueManagerBugs(unittest.TestCase):
         rl._redis.delete.assert_not_called()
 
         rl._redis.set.side_effect = redis_mod.exceptions.ConnectionError("down")
-        self.assertIs(rl.lock("poller.device.2", "owner-a", 300, False), False)
+        res = rl.lock("poller.device.2", "owner-a", 300, False)
+        self.assertIs(res, LibreNMS.LockResult.ERROR)
+        self.assertFalse(res)
 
     def test_services_unlocks_on_error_and_exception_but_keeps_down_retry(self):
         cfg = _DummyQueueConfig(enabled=False)
@@ -686,6 +733,25 @@ class TestAtomicRedisLockAndQueueManagerBugs(unittest.TestCase):
         self.assertEqual("poller:0", qm.QueueManager.queue_name("poller", 0))
         with self.assertRaises(ValueError):
             qm.QueueManager.queue_name("poller", True)
+
+    def test_service_worker_requeues_popped_item_when_stopping(self):
+        cfg = _DummyQueueConfig(enabled=False)
+        lm = LibreNMS.ThreadingLock()
+        mgr = LibreNMS.PollerQueueManager(cfg, lm)
+        fake_queue = mock.MagicMock()
+
+        def stop_while_blocked(*_args, **_kwargs):
+            mgr.stop()
+            return 65
+
+        fake_queue.get.side_effect = stop_while_blocked
+        mgr._queues["poller:0"] = fake_queue
+
+        with mock.patch("LibreNMS.call_script") as call_mock:
+            mgr._service_worker(0)
+
+        call_mock.assert_not_called()
+        fake_queue.put.assert_called_once_with(65)
 
 
 class TestLazyQueueManagerDB(unittest.TestCase):
@@ -1085,6 +1151,7 @@ class TestRedisAclRetryLockAndWorkResult(unittest.TestCase):
         poller_mgr.performance.add(2.0, outcome="unreachable")
         poller_mgr.performance.add(1.0, outcome="failed")
         poller_mgr.performance.add_skip()
+        poller_mgr.performance.add_lock_error()
         svc.queue_managers = {"poller": poller_mgr}
 
         with mock.patch.object(svc_mod.logger, "info") as info_mock:
@@ -1094,8 +1161,7 @@ class TestRedisAclRetryLockAndWorkResult(unittest.TestCase):
             c.args for c in info_mock.call_args_list if "stats: completed=" in c.args[0]
         ]
         self.assertEqual(1, len(summary_calls))
-        # args: (fmt, worker_type, devices, worker_seconds, success, unreachable, failed, locked_skips)
-        self.assertEqual(("poller", 3, 8, 1, 1, 1, 1), summary_calls[0][1:])
+        self.assertEqual(("poller", 3, 8, 1, 1, 1, 1, 1), summary_calls[0][1:])
 
     def test_alert_and_billing_return_work_result(self):
         from LibreNMS.queuemanager import WorkResult
@@ -1144,6 +1210,41 @@ class TestRedisAclRetryLockAndWorkResult(unittest.TestCase):
         self.assertEqual(
             (3, {"success": 1, "failed": 2}, 0), (jobs_count, outcomes, skips)
         )
+
+    def test_lock_error_tracked_separately_from_locked_skips(self):
+        cfg = _DummyQueueConfig(enabled=False)
+
+        class _PartialErrorLock(LibreNMS.ThreadingLock):
+            def lock(self, name, owner, expiration, allow_owner_relock=False):
+                if name.endswith(".11"):
+                    return LibreNMS.LockResult.ERROR
+                return super().lock(name, owner, expiration, allow_owner_relock)
+
+        lm = _PartialErrorLock()
+        mgr = LibreNMS.PollerQueueManager(cfg, lm)
+        self.assertTrue(lm.lock("poller.device.10", "other-node", 300))
+
+        fake_queue = mock.MagicMock()
+        items = iter([10, 11, 12])
+
+        def next_item(*_args, **_kwargs):
+            try:
+                return next(items)
+            except StopIteration:
+                mgr.stop()
+                return None
+
+        fake_queue.get.side_effect = next_item
+        mgr._queues["poller:0"] = fake_queue
+
+        with mock.patch("LibreNMS.call_script", return_value=(0, "ok")) as call_mock:
+            mgr._service_worker(0)
+
+        call_mock.assert_called_once()
+        _, jobs_count, outcomes, skips = mgr.performance.reset_with_outcomes()
+        self.assertEqual(1, jobs_count)
+        self.assertEqual(1, skips)
+        self.assertEqual({"success": 1, "lock_error": 1}, outcomes)
 
 
 class TestLockRenewal(unittest.TestCase):

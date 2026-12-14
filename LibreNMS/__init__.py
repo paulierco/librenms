@@ -456,6 +456,22 @@ class RecurringTimer:
         self._event.set()
 
 
+class LockResult(Enum):
+    """Three-state outcome for Lock.lock().
+
+    Evaluates truthy only for ACQUIRED so callers treating lock() as a boolean
+    remain backwards-compatible while workers can distinguish backend errors
+    from genuine lock contention.
+    """
+
+    ACQUIRED = "acquired"
+    HELD = "held"
+    ERROR = "error"
+
+    def __bool__(self):
+        return self is LockResult.ACQUIRED
+
+
 class RenewalResult(Enum):
     """Three-state outcome for Lock.renew_lock().
 
@@ -494,9 +510,10 @@ class Lock:
             or time() > self._locks[name][1]  # owner has permission  # lock has expired
         ):
             self._locks[name] = (owner, expiration + time())
-            return self._locks[name][0] == owner
+            if self._locks[name][0] == owner:
+                return LockResult.ACQUIRED
 
-        return False
+        return LockResult.HELD
 
     def unlock(self, name, owner):
         """
@@ -687,12 +704,12 @@ class RedisLock(Lock):
 
             key = self.__key(name)
             if allow_owner_relock:
-                return bool(
-                    self._redis.eval(
-                        _REDIS_LOCK_RELOCK_SCRIPT, 1, key, owner, int(expiration)
-                    )
+                acquired = self._redis.eval(
+                    _REDIS_LOCK_RELOCK_SCRIPT, 1, key, owner, int(expiration)
                 )
-            return bool(self._redis.set(key, owner, ex=int(expiration), nx=True))
+                return LockResult.ACQUIRED if acquired else LockResult.HELD
+            acquired = self._redis.set(key, owner, ex=int(expiration), nx=True)
+            return LockResult.ACQUIRED if acquired else LockResult.HELD
         except (
             redis.exceptions.ResponseError,
             redis.exceptions.TimeoutError,
@@ -706,7 +723,7 @@ class RedisLock(Lock):
                 allow_owner_relock,
                 repr(e),
             )
-            return False
+            return LockResult.ERROR
 
     def unlock(self, name, owner):
         """
@@ -1015,6 +1032,11 @@ class PerformanceCounter(object):
         """Record a dequeued job that was skipped because its lock was already held."""
         with self._lock:
             self._skipped += 1
+
+    def add_lock_error(self):
+        """Record a dequeued job skipped because lock acquisition hit a backend error."""
+        with self._lock:
+            self._outcomes["lock_error"] = self._outcomes.get("lock_error", 0) + 1
 
     def outcomes(self):
         """Return a snapshot of per-outcome job counts since the last reset."""

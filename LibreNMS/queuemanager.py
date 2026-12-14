@@ -19,6 +19,7 @@ class WorkResult(Enum):
 
     SUCCESS = "success"
     LOCKED = "locked"
+    LOCK_ERROR = "lock_error"
     UNREACHABLE = "unreachable"
     FAILED = "failed"
 
@@ -453,14 +454,14 @@ class QueueManager:
             # Back off instead of dequeuing new work while under memory pressure.
             if self._memory_gate.pause_if_pressured(self._stop_event):
                 continue
-            if logger.isEnabledFor(logging.DEBUG):
-                logger.debug(
-                    "Worker %s checking queue %s (%s) for work",
-                    threading.current_thread().name,
-                    queue_id,
-                    self.get_queue(queue_id).qsize(),
-                )
             try:
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug(
+                        "Worker %s checking queue %s (%s) for work",
+                        threading.current_thread().name,
+                        queue_id,
+                        self.get_queue(queue_id).qsize(),
+                    )
                 # cannot break blocking request with redis-py, so timeout :(
                 device_id = self.get_queue(queue_id).get(True, 10)
             except Empty:
@@ -471,6 +472,27 @@ class QueueManager:
 
             if device_id is None:  # None returned by redis after timeout when empty
                 continue
+
+            if self._stop_event.is_set():
+                try:
+                    self.post_work(device_id, queue_id)
+                    logger.debug(
+                        "Worker %s stopping; re-queued %s to %s:%s",
+                        threading.current_thread().name,
+                        device_id,
+                        self.type,
+                        queue_id,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Worker %s stopping; failed to re-queue %s to %s:%s",
+                        threading.current_thread().name,
+                        device_id,
+                        self.type,
+                        queue_id,
+                        exc_info=True,
+                    )
+                break
 
             logger.debug(
                 "Worker %s (%s) got work %s ",
@@ -502,6 +524,8 @@ class QueueManager:
 
                 if result is False or result is WorkResult.LOCKED:
                     self.performance.add_skip()
+                elif result is WorkResult.LOCK_ERROR:
+                    self.performance.add_lock_error()
                 else:
                     runtime = t.delta()
                     logger.info(
@@ -870,7 +894,8 @@ class PingQueueManager(TimedQueueManager):
             logger.critical("DB Exception ({})".format(e))
 
     def do_work(self, context, group):
-        if self.lock(group, "group", timeout=self.config.ping.frequency):
+        lock_status = self.lock(group, "group", timeout=self.config.ping.frequency)
+        if lock_status:
             try:
                 logger.info("Running fast ping")
 
@@ -891,6 +916,8 @@ class PingQueueManager(TimedQueueManager):
             finally:
                 self.unlock(group, "group")
             return WorkResult.SUCCESS
+        if lock_status is LibreNMS.LockResult.ERROR:
+            return WorkResult.LOCK_ERROR
         return WorkResult.LOCKED
 
 
@@ -931,7 +958,8 @@ class ServicesQueueManager(TimedQueueManager):
             logger.critical("DB Exception (%s)", e)
 
     def do_work(self, device_id, group):
-        if self.lock(device_id, timeout=self.config.services.frequency):
+        lock_status = self.lock(device_id, timeout=self.config.services.frequency)
+        if lock_status:
             keep_lock = False
             result = WorkResult.SUCCESS
             try:
@@ -982,6 +1010,8 @@ class ServicesQueueManager(TimedQueueManager):
                 if not keep_lock:
                     self.unlock(device_id)
             return result
+        if lock_status is LibreNMS.LockResult.ERROR:
+            return WorkResult.LOCK_ERROR
         logger.debug("Tried to check services on %s, but it is locked", device_id)
         return WorkResult.LOCKED
 
@@ -1044,7 +1074,8 @@ class PollerQueueManager(QueueManager):
         self._lock_renewer.stop()
 
     def do_work(self, device_id, group):
-        if self.lock(device_id, timeout=self.config.poller.frequency):
+        lock_status = self.lock(device_id, timeout=self.config.poller.frequency)
+        if lock_status:
             keep_lock = False
             result = WorkResult.SUCCESS
             try:
@@ -1098,6 +1129,8 @@ class PollerQueueManager(QueueManager):
                 if not keep_lock:
                     self.unlock(device_id)
             return result
+        if lock_status is LibreNMS.LockResult.ERROR:
+            return WorkResult.LOCK_ERROR
         logger.debug("Tried to poll %s, but it is locked", device_id)
         return WorkResult.LOCKED
 
@@ -1129,7 +1162,8 @@ class DiscoveryQueueManager(TimedQueueManager):
             logger.critical("DB Exception (%s)", e)
 
     def do_work(self, device_id, group):
-        if self.lock(device_id, timeout=self.config.discovery.frequency):
+        lock_status = self.lock(device_id, timeout=self.config.discovery.frequency)
+        if lock_status:
             keep_lock = False
             result = WorkResult.SUCCESS
             try:
@@ -1177,5 +1211,7 @@ class DiscoveryQueueManager(TimedQueueManager):
                 if not keep_lock:
                     self.unlock(device_id)
             return result
+        if lock_status is LibreNMS.LockResult.ERROR:
+            return WorkResult.LOCK_ERROR
         logger.debug("Tried to discover %s, but it is locked", device_id)
         return WorkResult.LOCKED
