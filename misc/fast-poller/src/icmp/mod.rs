@@ -21,6 +21,13 @@ const ICMP_ECHO_REPLY: u8 = 0;
 const ICMPV6_ECHO_REQUEST: u8 = 128;
 const ICMPV6_ECHO_REPLY: u8 = 129;
 
+struct InflightProbe {
+    dev_indices: Vec<usize>,
+    sent_at: Instant,
+}
+
+type InflightMap<Ip> = Arc<DashMap<(Ip, u16), InflightProbe>>;
+
 /// Compute RFC 1071 16-bit one's-complement Internet Checksum.
 pub fn icmp_checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
@@ -222,9 +229,8 @@ impl IcmpPinger {
         let ips: Vec<Ipv4Addr> = targets.iter().map(|(_, ip)| *ip).collect();
         let grouped = group_indices_by_ip(&ips);
 
-        // Map (ip, seq) -> (target indices sharing ip, sent_instant)
-        let inflight: Arc<DashMap<(Ipv4Addr, u16), (Vec<usize>, Instant)>> =
-            Arc::new(DashMap::new());
+        // Map (ip, seq) -> InflightProbe (target indices sharing ip + sent_at)
+        let inflight: InflightMap<Ipv4Addr> = Arc::new(DashMap::new());
         let rtts: Arc<DashMap<usize, Vec<f64>>> = Arc::new(DashMap::new());
 
         let rx_fd = Arc::clone(&async_fd);
@@ -249,11 +255,11 @@ impl IcmpPinger {
                                 {
                                     let ident_ok = !includes_ip_header || ident == base_ident;
                                     if ident_ok {
-                                        if let Some((_, (dev_indices, sent_at))) =
-                                            rx_inflight.remove(&(src_ip, seq))
+                                        if let Some((_, probe)) = rx_inflight.remove(&(src_ip, seq))
                                         {
-                                            let rtt_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
-                                            for dev_idx in dev_indices {
+                                            let rtt_ms =
+                                                probe.sent_at.elapsed().as_secs_f64() * 1000.0;
+                                            for dev_idx in probe.dev_indices {
                                                 rx_rtts.entry(dev_idx).or_default().push(rtt_ms);
                                             }
                                         }
@@ -281,7 +287,13 @@ impl IcmpPinger {
             let pkt = build_echo_request(base_ident, seq);
             for (ip, dev_indices) in &grouped {
                 let _permit = sem.acquire().await?;
-                inflight.insert((*ip, seq), (dev_indices.clone(), Instant::now()));
+                inflight.insert(
+                    (*ip, seq),
+                    InflightProbe {
+                        dev_indices: dev_indices.clone(),
+                        sent_at: Instant::now(),
+                    },
+                );
                 let dest = SocketAddr::V4(SocketAddrV4::new(*ip, 0));
                 if let Err(e) = send_nonblocking(&async_fd, &pkt, &dest).await {
                     inflight.remove(&(*ip, seq));
@@ -322,8 +334,7 @@ impl IcmpPinger {
         let ips: Vec<Ipv6Addr> = targets.iter().map(|(_, ip)| *ip).collect();
         let grouped = group_indices_by_ip(&ips);
 
-        let inflight: Arc<DashMap<(Ipv6Addr, u16), (Vec<usize>, Instant)>> =
-            Arc::new(DashMap::new());
+        let inflight: InflightMap<Ipv6Addr> = Arc::new(DashMap::new());
         let rtts: Arc<DashMap<usize, Vec<f64>>> = Arc::new(DashMap::new());
 
         let rx_fd = Arc::clone(&async_fd);
@@ -346,11 +357,11 @@ impl IcmpPinger {
                                 if let Some((ident, seq)) = parse_icmpv6_echo_reply(bytes) {
                                     let ident_ok = !check_ident || ident == base_ident;
                                     if ident_ok {
-                                        if let Some((_, (dev_indices, sent_at))) =
-                                            rx_inflight.remove(&(src_ip, seq))
+                                        if let Some((_, probe)) = rx_inflight.remove(&(src_ip, seq))
                                         {
-                                            let rtt_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
-                                            for dev_idx in dev_indices {
+                                            let rtt_ms =
+                                                probe.sent_at.elapsed().as_secs_f64() * 1000.0;
+                                            for dev_idx in probe.dev_indices {
                                                 rx_rtts.entry(dev_idx).or_default().push(rtt_ms);
                                             }
                                         }
@@ -378,7 +389,13 @@ impl IcmpPinger {
             let pkt = build_icmpv6_echo_request(base_ident, seq);
             for (ip, dev_indices) in &grouped {
                 let _permit = sem.acquire().await?;
-                inflight.insert((*ip, seq), (dev_indices.clone(), Instant::now()));
+                inflight.insert(
+                    (*ip, seq),
+                    InflightProbe {
+                        dev_indices: dev_indices.clone(),
+                        sent_at: Instant::now(),
+                    },
+                );
                 let dest = SocketAddr::V6(SocketAddrV6::new(*ip, 0, 0, 0));
                 if let Err(e) = send_nonblocking(&async_fd, &pkt, &dest).await {
                     inflight.remove(&(*ip, seq));
