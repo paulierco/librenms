@@ -1,0 +1,32 @@
+[Unit]
+Description=LibreNMS Async Python Fast Poller Sidecar (SNMP + ICMP)
+After=network-online.target mariadb.service redis-server.service rrdcached.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=librenms
+Group=librenms
+WorkingDirectory=/opt/librenms/misc/fast-poller-py
+ExecStart=/usr/bin/python3 /opt/librenms/misc/fast-poller-py/librenms-fast-poller.py run --config /etc/librenms-fast-poller/config.toml
+Restart=always
+RestartSec=3
+
+# Allow native raw ICMPv4/ICMPv6 sockets without running as root
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+
+LimitNOFILE=65536
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/rrdcached /var/run/rrdcached
+
+Environment=PYTHONUNBUFFERED=1
+Environment=LOG_LEVEL=INFO
+
+[Install]
+WantedBy=multi-user.target

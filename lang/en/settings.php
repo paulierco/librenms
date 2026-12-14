@@ -90,6 +90,7 @@ return [
             'dispatcherservice' => ['name' => 'Dispatcher Service'],
             'poller_modules' => ['name' => 'Poller Modules'],
             'ports' => ['name' => 'Ports Poller Module'],
+            'fast_poller' => ['name' => 'Fast Poller Sidecar'],
         ],
         'system' => [
             'billing' => ['name' => 'Billing'],
@@ -1026,6 +1027,36 @@ return [
                     'description' => 'Top Ports',
                     'help' => 'Number of top ports to show on the front page',
                 ],
+            ],
+        ],
+        'fast_poller' => [
+            'enable' => [
+                'description' => 'Enable Fast Poller integration',
+                'help' => 'Enable coordination with the optional librenms-fast-poller Python sidecar daemon (misc/fast-poller-py).',
+            ],
+            'skip_php_ports' => [
+                'description' => 'Skip PHP ports polling when handled by Fast Poller',
+                'help' => 'Skip includes/polling/ports.inc.php for devices with a fresh sidecar heartbeat. Automatically falls back to PHP polling if the sidecar stops or goes stale.',
+            ],
+            'skip_php_processors' => [
+                'description' => 'Skip PHP processors (CPU) polling when handled by Fast Poller',
+                'help' => 'Skip standard numeric-OID CPU polling in LibreNMS/Modules/Processors.php when the sidecar has a fresh heartbeat. Devices with custom OS pollers or stale heartbeats automatically fall back to PHP.',
+            ],
+            'skip_php_mempools' => [
+                'description' => 'Skip PHP mempools (Memory) polling when handled by Fast Poller',
+                'help' => 'Skip SNMP mempool polling in LibreNMS/Modules/Mempools.php when the sidecar has a fresh heartbeat. Non-SNMP mempools or stale heartbeats automatically fall back to PHP.',
+            ],
+            'stale_seconds' => [
+                'description' => 'Sidecar heartbeat stale threshold',
+                'help' => 'Maximum age (in seconds) of a sidecar heartbeat before LibreNMS falls back to standard PHP polling.',
+            ],
+            'redis_prefix' => [
+                'description' => 'Sidecar Redis key prefix',
+                'help' => 'Must match [redis].key_prefix in librenms-fast-poller config.toml (default: librenms:fastpoller).',
+            ],
+            'use_db_fallback' => [
+                'description' => 'Use MariaDB ports.poll_time fallback when Redis is unavailable',
+                'help' => 'If Redis has no fresh sidecar heartbeat, also check MAX(ports.poll_time) when sidecar MariaDB write-back is enabled.',
             ],
         ],
         'fping_options' => [
