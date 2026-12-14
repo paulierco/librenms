@@ -1,0 +1,198 @@
+name: Rust Fast Ping CI
+
+on:
+  pull_request:
+    paths:
+      - 'misc/fast-ping/**'
+      - 'misc/librenms-fast-ping.service'
+      - 'LibreNMS/Polling/FastPingGate.php'
+      - 'LibreNMS/Polling/Method/Methods/IcmpPollingMethod.php'
+      - 'LibreNMS/Polling/Method/Methods/SnmpPollingMethod.php'
+      - 'tests/Unit/FastPingGateTest.php'
+      - '.github/workflows/fast-ping-rust.yml'
+  push:
+    branches:
+      - master
+    paths:
+      - 'misc/fast-ping/**'
+      - '.github/workflows/fast-ping-rust.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-lint-and-test:
+    name: Rust Fast Ping fmt, clippy, tests & bench-sim
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: misc/fast-ping
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable + rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: misc/fast-ping
+
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy lints (deny warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust unit & integration tests
+        run: cargo test --all-targets -- --nocapture
+
+      - name: Build optimized release binary
+        run: cargo build --release
+
+      - name: Run 10k-device simulated ICMP/encoding benchmark
+        run: ./target/release/librenms-fast-ping bench-sim --devices 10000
+
+  live-mariadb-redis-e2e:
+    name: Live MariaDB + Redis + Rust→PHP FastPingGate E2E
+    runs-on: ubuntu-latest
+    services:
+      mariadb:
+        image: mariadb:10.11
+        env:
+          MYSQL_ROOT_PASSWORD: rootpassword
+          MYSQL_DATABASE: librenms
+          MYSQL_USER: librenms
+          MYSQL_PASSWORD: librenms_ci_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: misc/fast-ping
+
+      - name: Load LibreNMS MariaDB schema
+        run: |
+          mysql -h 127.0.0.1 -P 3306 -u librenms -plibrenms_ci_password librenms < database/schema/mysql-schema.sql
+
+      - name: Run Rust live MariaDB & Redis integration test
+        working-directory: misc/fast-ping
+        env:
+          TEST_LIBRENMS_DB_URL: mysql://librenms:librenms_ci_password@127.0.0.1:3306/librenms
+          TEST_REDIS_URL: redis://127.0.0.1:6379/0
+          TEST_REDIS_PREFIX: librenms:fastping
+        run: cargo test --test live_services_tests -- --nocapture
+
+      - name: Setup PHP 8.4 + phpredis for cross-language Rust→Redis→PHP E2E
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: redis
+          tools: none
+
+      - name: Verify PHP FastPingGate reads raw Rust Redis hashes despite OPT_PREFIX
+        run: |
+          php -r '
+          namespace App\Facades {
+              class LibrenmsConfig {
+                  public static array $data = [];
+                  public static function get(string $k, mixed $d = null): mixed { return self::$data[$k] ?? $d; }
+              }
+          }
+          namespace Illuminate\Support\Facades {
+              class Log { public static function debug(string $m): void {} }
+              class Redis {
+                  public static \Redis $client;
+                  public static function connection(): object {
+                      return new class(self::$client) {
+                          public function __construct(private \Redis $c) {}
+                          public function client(): \Redis { return $this->c; }
+                      };
+                  }
+                  public static function hGetAll(string $k): array { return self::$client->hGetAll($k); }
+              }
+          }
+          namespace App\Models {
+              use LibreNMS\Enum\PollingMethodType;
+              class DevicePollingMethod {
+                  public function __construct(public bool $enabled, public bool $affects_availability) {}
+              }
+              class Device {
+                  public int $device_id = 0;
+                  public string $hostname = "";
+                  public ?DevicePollingMethod $icmp = null;
+                  public function pollerTarget(): string { return $this->hostname; }
+                  public function pollingMethod(PollingMethodType $t): ?DevicePollingMethod { return $t === PollingMethodType::Icmp ? $this->icmp : null; }
+              }
+          }
+          namespace {
+              require "LibreNMS/Traits/HasUnknownCase.php";
+              require "LibreNMS/Enum/FpingExitCode.php";
+              require "LibreNMS/Enum/PollingMethodType.php";
+              require "LibreNMS/Data/Source/Icmp/FpingResponse.php";
+              require "LibreNMS/Polling/FastPingGate.php";
+
+              use App\Facades\LibrenmsConfig;
+              use App\Models\Device;
+              use App\Models\DevicePollingMethod;
+              use Illuminate\Support\Facades\Redis;
+              use LibreNMS\Polling\FastPingGate;
+
+              $client = new \Redis();
+              $client->connect("127.0.0.1", 6379);
+              // Simulate Laravel default OPT_PREFIX to prove rawCommand bypass works
+              $client->setOption(\Redis::OPT_PREFIX, "librenms_database_");
+              Redis::$client = $client;
+
+              LibrenmsConfig::$data = [
+                  "fast_ping.enable" => true,
+                  "fast_ping.skip_snmp_when_down" => true,
+                  "fast_ping.stale_seconds" => 45,
+                  "fast_ping.redis_prefix" => "librenms:fastping",
+              ];
+
+              $upDev = new Device();
+              $upDev->device_id = 8101;
+              $upDev->hostname = "fp-up.lab";
+              $upDev->icmp = new DevicePollingMethod(true, true);
+
+              $downDev = new Device();
+              $downDev->device_id = 8102;
+              $downDev->hostname = "fp-down.lab";
+              $downDev->icmp = new DevicePollingMethod(true, true);
+
+              $upResp = FastPingGate::readFpingResponse($upDev);
+              assert($upResp !== null && $upResp->isAlive() && $upResp->avg_latency === 0.8);
+              assert(FastPingGate::shouldSkipSnmpProbe($upDev) === false);
+
+              $downResp = FastPingGate::readFpingResponse($downDev);
+              assert($downResp !== null && ! $downResp->isAlive() && $downResp->loss === 100);
+              assert(FastPingGate::shouldSkipSnmpProbe($downDev) === true);
+
+              echo "Cross-language Rust -> Redis (with OPT_PREFIX) -> PHP FastPingGate E2E PASSED\n";
+          }
+          '

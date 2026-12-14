@@ -1028,6 +1028,24 @@ return [
                 ],
             ],
         ],
+        'fast_ping' => [
+            'enable' => [
+                'description' => 'Enable Rust Fast Ping daemon integration',
+                'help' => 'Read high-frequency ICMP reachability and RTT from Redis published by misc/fast-ping instead of spawning fping. Automatically falls back to fping if stale.',
+            ],
+            'skip_snmp_when_down' => [
+                'description' => 'Skip SNMP probe when fast-ping marks device down',
+                'help' => 'Immediately short-circuit SNMP polling on ICMP-monitored devices freshly marked down in Redis, avoiding SNMP timeout stalls.',
+            ],
+            'stale_seconds' => [
+                'description' => 'Fast Ping Redis freshness threshold',
+                'help' => 'Maximum age (in seconds) of a fast-ping Redis record before LibreNMS falls back to standard fping/SNMP probing.',
+            ],
+            'redis_prefix' => [
+                'description' => 'Fast Ping Redis key prefix',
+                'help' => 'Must match [redis].key_prefix in librenms-fast-ping config.toml (default: librenms:fastping).',
+            ],
+        ],
         'fping_options' => [
             'count' => [
                 'description' => 'fping count',

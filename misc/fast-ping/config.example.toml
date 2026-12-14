@@ -1,0 +1,53 @@
+# librenms-fast-ping configuration example
+# Copy to /etc/librenms-fast-ping/config.toml and fill in your environment details.
+# Sensitive values can also be provided via environment variables:
+#   LIBRENMS_DB_URL, LIBRENMS_REDIS_URL, LIBRENMS_TSDB_TOKEN
+
+[general]
+# Optional LibreNMS poller_group IDs (empty = ping all enabled devices)
+poller_groups = []
+# How often to refresh enabled device list from MariaDB (seconds)
+inventory_refresh_secs = 300
+# Sweep cadence (seconds)
+interval_secs = 15
+# ICMP Echo packets sent per device per sweep
+count = 3
+# Wait window after the last packet for replies (milliseconds)
+timeout_ms = 1000
+# Delay between consecutive echo rounds (milliseconds)
+inter_round_delay_ms = 50
+# Maximum concurrent sends paced per socket
+concurrency = 512
+# OS ICMP socket buffer size in bytes (default: 8 MiB)
+socket_buffer_bytes = 8388608
+# Dry-run mode: sweep and log summary without writing to Redis/rrdcached/TSDB
+dry_run = false
+
+[database]
+url = "mysql://librenms:CHANGE_ME@127.0.0.1:3306/librenms"
+max_connections = 4
+
+[redis]
+enabled = true
+url = "redis://127.0.0.1:6379/0"
+# Must match LibreNMS setting `fast_ping.redis_prefix`
+key_prefix = "librenms:fastping"
+# TTL should be >= 2-3x interval_secs so LibreNMS auto-falls back if daemon stops
+ttl_secs = 45
+
+[rrdcached]
+enabled = false
+# Supports unix:/run/rrdcached.sock or tcp:127.0.0.1:42217
+address = "unix:/run/rrdcached.sock"
+batch_size = 500
+only_existing_files = true
+rrd_dir = "/opt/librenms/rrd"
+
+[tsdb]
+enabled = false
+# VictoriaMetrics or InfluxDB v2 Line Protocol endpoint
+write_url = "http://127.0.0.1:8428/api/v2/write?bucket=librenms"
+token = ""
+batch_lines = 2000
+timeout_ms = 5000
+gzip = true
