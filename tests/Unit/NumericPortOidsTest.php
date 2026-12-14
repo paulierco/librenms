@@ -198,7 +198,7 @@ final class NumericPortOidsTest extends TestCase
         $this->assertSame(SnmpOidOutput::Numeric, $capturedOptions->oidFormat);
 
         // NetSnmpOptions::parseCli must treat `-m ""` as empty MIB list rather than keeping defaults
-        $parsed = new NetSnmpOptions()->parseCli(['-m', '', '-M', ''], new SnmpQueryOptions);
+        $parsed = new NetSnmpOptions()->parseCli(['-m', '', '-M', '']);
         $this->assertSame([], $parsed->mibs);
         $this->assertSame([], $parsed->mibDirs);
     }
