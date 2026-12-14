@@ -13,6 +13,7 @@ use LibreNMS\Interfaces\Data\WriteInterface;
 use LibreNMS\Interfaces\Module;
 use LibreNMS\Interfaces\Polling\ProcessorPolling;
 use LibreNMS\OS;
+use LibreNMS\Polling\NumericSnmp;
 use LibreNMS\RRD\RrdDefinition;
 use LibreNMS\Traits\RequiresPollingMethod;
 use SnmpQuery;
@@ -76,7 +77,7 @@ class Processors implements Module
         } else {
             $oids = $processors->pluck('processor_oid')->filter()->all();
             if ($oids) {
-                $data = SnmpQuery::numeric()->get($oids)->values();
+                $data = NumericSnmp::optimizeQuery(SnmpQuery::numeric(), $oids)->get($oids)->values();
                 foreach ($processors as $processor) {
                     if (array_key_exists($processor->processor_oid, $data)) {
                         $processor->processor_usage = $data[$processor->processor_oid];
