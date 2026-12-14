@@ -78,6 +78,15 @@ final class SnmpAdaptiveProfilerTest extends TestCase
         $this->assertSame(12, $config->maxRepeaters);
         $this->assertSame(4, $config->timeout);
 
+        // max_repeaters=0 in DB settings means "use default" in LibreNMS UI -> adaptive applies
+        $defaultZeroMethod = new DevicePollingMethod([
+            'settings' => [
+                'max_repeaters' => 0,
+            ],
+        ]);
+        $zeroConfig = $method->config($device, $defaultZeroMethod);
+        $this->assertSame(50, $zeroConfig->maxRepeaters);
+
         // SNMPv1 or bulk=false never receives adaptive max_repeaters
         $v1Overrides = $this->profiler->configOverrides($device, ['version' => 'v1'], $defaults);
         $this->assertArrayNotHasKey('max_repeaters', $v1Overrides);

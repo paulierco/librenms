@@ -23,6 +23,7 @@ class SnmpAdaptiveProfiler
     private const int RAMP_UP_CLEAN_CYCLES = 5;
     private const int RAMP_UP_STEP = 5;
     private const float RAMP_UP_MAX_RTT_MS = 250.0;
+    private const int MAX_RTT_SAMPLES_PER_CYCLE = 64;
 
     /** @var array<int, SnmpAdaptiveProfile> */
     private array $activeProfiles = [];
@@ -65,7 +66,7 @@ class SnmpAdaptiveProfiler
         if (
             $bulkEnabled
             && $version !== 'v1'
-            && (! array_key_exists('max_repeaters', $explicitSettings) || $explicitSettings['max_repeaters'] === null)
+            && (! isset($explicitSettings['max_repeaters']) || (int) $explicitSettings['max_repeaters'] <= 0)
         ) {
             $overrides['max_repeaters'] = $profile->optimalMaxRep;
         }
@@ -73,7 +74,7 @@ class SnmpAdaptiveProfiler
         // Only apply dynamic timeout once we have at least one measured RTT cycle
         if (
             $profile->updatedAt > 0
-            && (! array_key_exists('timeout', $explicitSettings) || $explicitSettings['timeout'] === null)
+            && (! isset($explicitSettings['timeout']) || (float) $explicitSettings['timeout'] <= 0.0)
         ) {
             $overrides['timeout'] = $profile->timeoutSeconds();
         }
@@ -118,7 +119,12 @@ class SnmpAdaptiveProfiler
         if ($exitCode === 0) {
             $this->cycleStats[$deviceId]['saw_success'] = true;
 
-            if ($isSinglePdu && $event->duration > 0.0 && $event->response->isValid()) {
+            if (
+                $isSinglePdu
+                && $event->duration > 0.0
+                && $event->response->isValid()
+                && count($this->cycleStats[$deviceId]['rtt_ms']) < self::MAX_RTT_SAMPLES_PER_CYCLE
+            ) {
                 $this->cycleStats[$deviceId]['rtt_ms'][] = $event->duration * 1000.0;
             } elseif ($isWalk) {
                 $this->cycleStats[$deviceId]['saw_walk_success'] = true;
@@ -378,7 +384,7 @@ class SnmpAdaptiveProfiler
 
     private function isTimeoutError(string $stderr): bool
     {
-        return $stderr !== '' && preg_match('/Timeout: No Response|snmp\w*: Timeout|No response from/i', $stderr) === 1;
+        return $stderr !== '' && preg_match('/Timeout: No Response|snmp\w*:.*Timeout|No response from/i', $stderr) === 1;
     }
 
     private function isTooBigError(string $stderr): bool

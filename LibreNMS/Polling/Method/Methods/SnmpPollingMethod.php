@@ -71,7 +71,11 @@ final class SnmpPollingMethod extends PollingMethod
 
         $explicitSettings = array_filter(
             $deviceMethod->settings ?? [],
-            static fn (mixed $value): bool => $value !== null
+            static fn (mixed $value, int|string $key): bool => match ($key) {
+                'max_repeaters', 'timeout' => is_numeric($value) && (float) $value > 0,
+                default => $value !== null,
+            },
+            ARRAY_FILTER_USE_BOTH,
         );
         $defaults = $this->defaults($device);
         $adaptive = SnmpAdaptiveProfiler::isEnabled()
