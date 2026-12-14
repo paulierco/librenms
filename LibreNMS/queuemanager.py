@@ -454,14 +454,22 @@ class QueueManager:
             # Back off instead of dequeuing new work while under memory pressure.
             if self._memory_gate.pause_if_pressured(self._stop_event):
                 continue
-            try:
-                if logger.isEnabledFor(logging.DEBUG):
+            if logger.isEnabledFor(logging.DEBUG):
+                try:
                     logger.debug(
                         "Worker %s checking queue %s (%s) for work",
                         threading.current_thread().name,
                         queue_id,
                         self.get_queue(queue_id).qsize(),
                     )
+                except Exception as e:
+                    logger.debug(
+                        "Worker %s could not read debug queue size for %s: %s",
+                        threading.current_thread().name,
+                        queue_id,
+                        e,
+                    )
+            try:
                 # cannot break blocking request with redis-py, so timeout :(
                 device_id = self.get_queue(queue_id).get(True, 10)
             except Empty:
@@ -475,14 +483,7 @@ class QueueManager:
 
             if self._stop_event.is_set():
                 try:
-                    self.post_work(device_id, queue_id)
-                    logger.debug(
-                        "Worker %s stopping; re-queued %s to %s:%s",
-                        threading.current_thread().name,
-                        device_id,
-                        self.type,
-                        queue_id,
-                    )
+                    requeued = self.post_work(device_id, queue_id)
                 except Exception:
                     logger.warning(
                         "Worker %s stopping; failed to re-queue %s to %s:%s",
@@ -492,6 +493,23 @@ class QueueManager:
                         queue_id,
                         exc_info=True,
                     )
+                else:
+                    if requeued:
+                        logger.debug(
+                            "Worker %s stopping; re-queued %s to %s:%s",
+                            threading.current_thread().name,
+                            device_id,
+                            self.type,
+                            queue_id,
+                        )
+                    else:
+                        logger.warning(
+                            "Worker %s stopping; uncertain/failed re-queue of %s to %s:%s",
+                            threading.current_thread().name,
+                            device_id,
+                            self.type,
+                            queue_id,
+                        )
                 break
 
             logger.debug(
@@ -548,15 +566,24 @@ class QueueManager:
         :param queue_id: which queue to post to, 0 is the default
         """
         queue = self.get_queue(queue_id)
-        queue.put(payload)
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug(
-                "Posted work for %s to %s:%s queue size: %s",
-                payload,
-                self.type,
-                queue_id,
-                queue.qsize(),
-            )
+        ok = queue.put(payload) is not False
+        if ok and logger.isEnabledFor(logging.DEBUG):
+            try:
+                logger.debug(
+                    "Posted work for %s to %s:%s queue size: %s",
+                    payload,
+                    self.type,
+                    queue_id,
+                    queue.qsize(),
+                )
+            except Exception as e:
+                logger.debug(
+                    "Could not read debug queue size after posting to %s:%s: %s",
+                    self.type,
+                    queue_id,
+                    e,
+                )
+        return ok
 
     def post_work_batch(self, payloads, queue_id, base_time=None, start_offset=0):
         """
@@ -568,24 +595,38 @@ class QueueManager:
         """
         payloads = list(payloads)
         if not payloads:
-            return
+            return True
         queue = self.get_queue(queue_id)
         if hasattr(queue, "put_many"):
             if base_time is not None:
-                queue.put_many(payloads, base_time=base_time, start_offset=start_offset)
+                res = queue.put_many(
+                    payloads, base_time=base_time, start_offset=start_offset
+                )
             else:
-                queue.put_many(payloads)
+                res = queue.put_many(payloads)
+            ok = res is not False
         else:
+            ok = True
             for payload in payloads:
-                queue.put(payload)
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug(
-                "Posted %d jobs to %s:%s queue size: %s",
-                len(payloads),
-                self.type,
-                queue_id,
-                queue.qsize(),
-            )
+                if queue.put(payload) is False:
+                    ok = False
+        if ok and logger.isEnabledFor(logging.DEBUG):
+            try:
+                logger.debug(
+                    "Posted %d jobs to %s:%s queue size: %s",
+                    len(payloads),
+                    self.type,
+                    queue_id,
+                    queue.qsize(),
+                )
+            except Exception as e:
+                logger.debug(
+                    "Could not read debug queue size after batch post to %s:%s: %s",
+                    self.type,
+                    queue_id,
+                    e,
+                )
+        return ok
 
     def start(self):
         """

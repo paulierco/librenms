@@ -911,22 +911,25 @@ class RedisUniqueQueue(object):
 
         try:
             self._redis.zadd(self.key, {item: time()}, nx=True)
+            return True
         except (redis.exceptions.TimeoutError, redis.exceptions.ConnectionError) as e:
             logger.critical(
                 "Failed to put item %s in queue because of a redis timeout/connection error: %s",
                 str(item),
                 repr(e),
             )
+            return False
 
     def put_many(self, items, batch_size=250, base_time=None, start_offset=0):
         import redis  # pylint: disable=import-error
 
         items = list(items)
         if not items:
-            return
+            return True
 
         if base_time is None:
             base_time = time()
+        ok = True
         for i in range(0, len(items), batch_size):
             chunk = items[i : i + batch_size]
             # Preserve global input priority order across all chunks under BZPOPMIN
@@ -939,12 +942,14 @@ class RedisUniqueQueue(object):
                 redis.exceptions.TimeoutError,
                 redis.exceptions.ConnectionError,
             ) as e:
+                ok = False
                 logger.critical(
                     "Failed to put %d items in queue %s because of a redis timeout/connection error: %s",
                     len(mapping),
                     self.key,
                     repr(e),
                 )
+        return ok
 
     def get(self, block=True, timeout=None):
         import redis  # pylint: disable=import-error

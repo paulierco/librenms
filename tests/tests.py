@@ -469,8 +469,8 @@ class TestDebugLoggingAndQsize(unittest.TestCase):
 
         manager = _TestManager(cfg, lm, "poller", uses_groups=True, auto_start=False)
         fake_queue = mock.MagicMock()
-        qsize_calls = iter([RuntimeError("redis blip"), 1, 0])
-        fake_queue.qsize.side_effect = lambda: next(qsize_calls, 0)
+        # Persistent qsize() exception must neither kill the worker nor starve get()
+        fake_queue.qsize.side_effect = RuntimeError("redis zcard denied")
         items = iter([42])
 
         def next_item(*_args, **_kwargs):
@@ -735,6 +735,9 @@ class TestAtomicRedisLockAndQueueManagerBugs(unittest.TestCase):
             qm.QueueManager.queue_name("poller", True)
 
     def test_service_worker_requeues_popped_item_when_stopping(self):
+        import redis as redis_mod
+        import LibreNMS.queuemanager as qm
+
         cfg = _DummyQueueConfig(enabled=False)
         lm = LibreNMS.ThreadingLock()
         mgr = LibreNMS.PollerQueueManager(cfg, lm)
@@ -752,6 +755,29 @@ class TestAtomicRedisLockAndQueueManagerBugs(unittest.TestCase):
 
         call_mock.assert_not_called()
         fake_queue.put.assert_called_once_with(65)
+
+        # Redis timeout on re-queue must return False and warn instead of claiming success
+        rq = LibreNMS.RedisUniqueQueue.__new__(LibreNMS.RedisUniqueQueue)
+        rq.key = "librenms.queue:poller:0"
+        rq._redis = mock.MagicMock()
+        rq._redis.zadd.side_effect = redis_mod.exceptions.TimeoutError("timed out")
+        self.assertFalse(rq.put(65))
+        self.assertFalse(rq.put_many([65, 66]))
+
+        mgr2 = LibreNMS.PollerQueueManager(cfg, lm)
+        rq.get = mock.MagicMock(side_effect=lambda *_a, **_k: (mgr2.stop(), 65)[1])
+        mgr2._queues["poller:0"] = rq
+
+        with mock.patch("LibreNMS.call_script") as call_mock:
+            with mock.patch.object(qm.logger, "warning") as warn_mock:
+                with mock.patch.object(qm.logger, "debug") as debug_mock:
+                    mgr2._service_worker(0)
+
+        call_mock.assert_not_called()
+        warn_msgs = [c.args[0] for c in warn_mock.call_args_list]
+        debug_msgs = [c.args[0] for c in debug_mock.call_args_list]
+        self.assertTrue(any("uncertain/failed re-queue" in m for m in warn_msgs))
+        self.assertFalse(any("stopping; re-queued" in m for m in debug_msgs))
 
 
 class TestLazyQueueManagerDB(unittest.TestCase):
