@@ -30,15 +30,15 @@ async def test_live_mariadb_inventory_and_redis_fast_ping_publish() -> None:
     conn = pymysql.connect(**kwargs)
     try:
         with conn.cursor() as cur:
+            cur.execute("DELETE FROM devices WHERE device_id IN (8101, 8102)")
             cur.execute(
-                "INSERT INTO devices (device_id, hostname, ip, status, disabled) "
-                "VALUES (8101, 'fp-up.lab', %s, 1, 0), "
-                "(8102, 'fp-down.lab', %s, 1, 0) "
-                "ON DUPLICATE KEY UPDATE hostname=VALUES(hostname), disabled=0",
-                (
-                    ipaddress.IPv4Address("127.0.0.1").packed,
-                    ipaddress.IPv4Address("192.0.2.99").packed,
-                ),
+                "INSERT INTO devices (device_id, hostname, overwrite_ip, ip, community, "
+                "snmpver, port, transport, snmp_disable, disabled, status, status_reason, "
+                "poller_group, type) VALUES "
+                "(8101, 'fp-up.lab', '127.0.0.1', INET6_ATON('127.0.0.1'), 'public', "
+                "'v2c', 161, 'udp', 0, 0, 1, '', 0, 'network'), "
+                "(8102, 'fp-down.lab', '192.0.2.99', INET6_ATON('192.0.2.99'), 'public', "
+                "'v2c', 161, 'udp', 0, 0, 1, '', 0, 'network')"
             )
     finally:
         conn.close()
