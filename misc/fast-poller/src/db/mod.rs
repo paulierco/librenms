@@ -695,19 +695,19 @@ impl LibreNmsDb {
                 qb.push("SELECT CAST(")
                     .push_bind(u.port_id)
                     .push(" AS UNSIGNED) AS port_id, CAST(")
-                    .push_bind(&u.if_oper_status)
+                    .push_bind(truncate_opt_chars(u.if_oper_status.as_deref(), 16))
                     .push(" AS CHAR(16)) AS ifOperStatus, CAST(")
-                    .push_bind(&u.if_oper_status_prev)
+                    .push_bind(truncate_opt_chars(u.if_oper_status_prev.as_deref(), 16))
                     .push(" AS CHAR(16)) AS ifOperStatus_prev, CAST(")
-                    .push_bind(&u.if_admin_status)
+                    .push_bind(truncate_opt_chars(u.if_admin_status.as_deref(), 16))
                     .push(" AS CHAR(16)) AS ifAdminStatus, CAST(")
-                    .push_bind(&u.if_admin_status_prev)
+                    .push_bind(truncate_opt_chars(u.if_admin_status_prev.as_deref(), 16))
                     .push(" AS CHAR(16)) AS ifAdminStatus_prev, CAST(")
                     .push_bind(u.if_speed.map(|v| v as i64))
                     .push(" AS SIGNED) AS ifSpeed, CAST(")
                     .push_bind(u.if_speed_prev.map(|v| v as i64))
                     .push(" AS SIGNED) AS ifSpeed_prev, CAST(")
-                    .push_bind(&u.if_alias)
+                    .push_bind(truncate_opt_chars(u.if_alias.as_deref(), 255))
                     .push(" AS CHAR(255)) AS ifAlias, CAST(")
                     .push_bind(u.timestamp)
                     .push(" AS UNSIGNED) AS poll_time, CAST(")
@@ -719,19 +719,19 @@ impl LibreNmsDb {
                 qb.push(" UNION ALL SELECT ")
                     .push_bind(u.port_id)
                     .push(", ")
-                    .push_bind(&u.if_oper_status)
+                    .push_bind(truncate_opt_chars(u.if_oper_status.as_deref(), 16))
                     .push(", ")
-                    .push_bind(&u.if_oper_status_prev)
+                    .push_bind(truncate_opt_chars(u.if_oper_status_prev.as_deref(), 16))
                     .push(", ")
-                    .push_bind(&u.if_admin_status)
+                    .push_bind(truncate_opt_chars(u.if_admin_status.as_deref(), 16))
                     .push(", ")
-                    .push_bind(&u.if_admin_status_prev)
+                    .push_bind(truncate_opt_chars(u.if_admin_status_prev.as_deref(), 16))
                     .push(", ")
                     .push_bind(u.if_speed.map(|v| v as i64))
                     .push(", ")
                     .push_bind(u.if_speed_prev.map(|v| v as i64))
                     .push(", ")
-                    .push_bind(&u.if_alias)
+                    .push_bind(truncate_opt_chars(u.if_alias.as_deref(), 255))
                     .push(", ")
                     .push_bind(u.timestamp)
                     .push(", ")
@@ -770,19 +770,19 @@ impl LibreNmsDb {
                 qb.push("SELECT CAST(")
                     .push_bind(u.port_id)
                     .push(" AS UNSIGNED) AS port_id, CAST(")
-                    .push_bind(&u.if_oper_status)
+                    .push_bind(truncate_opt_chars(u.if_oper_status.as_deref(), 16))
                     .push(" AS CHAR(16)) AS ifOperStatus, CAST(")
-                    .push_bind(&u.if_oper_status_prev)
+                    .push_bind(truncate_opt_chars(u.if_oper_status_prev.as_deref(), 16))
                     .push(" AS CHAR(16)) AS ifOperStatus_prev, CAST(")
-                    .push_bind(&u.if_admin_status)
+                    .push_bind(truncate_opt_chars(u.if_admin_status.as_deref(), 16))
                     .push(" AS CHAR(16)) AS ifAdminStatus, CAST(")
-                    .push_bind(&u.if_admin_status_prev)
+                    .push_bind(truncate_opt_chars(u.if_admin_status_prev.as_deref(), 16))
                     .push(" AS CHAR(16)) AS ifAdminStatus_prev, CAST(")
                     .push_bind(u.if_speed.map(|v| v as i64))
                     .push(" AS SIGNED) AS ifSpeed, CAST(")
                     .push_bind(u.if_speed_prev.map(|v| v as i64))
                     .push(" AS SIGNED) AS ifSpeed_prev, CAST(")
-                    .push_bind(&u.if_alias)
+                    .push_bind(truncate_opt_chars(u.if_alias.as_deref(), 255))
                     .push(" AS CHAR(255)) AS ifAlias, CAST(")
                     .push_bind(u.in_octets)
                     .push(" AS UNSIGNED) AS ifInOctets, CAST(")
@@ -850,19 +850,19 @@ impl LibreNmsDb {
                 qb.push(" UNION ALL SELECT ")
                     .push_bind(u.port_id)
                     .push(", ")
-                    .push_bind(&u.if_oper_status)
+                    .push_bind(truncate_opt_chars(u.if_oper_status.as_deref(), 16))
                     .push(", ")
-                    .push_bind(&u.if_oper_status_prev)
+                    .push_bind(truncate_opt_chars(u.if_oper_status_prev.as_deref(), 16))
                     .push(", ")
-                    .push_bind(&u.if_admin_status)
+                    .push_bind(truncate_opt_chars(u.if_admin_status.as_deref(), 16))
                     .push(", ")
-                    .push_bind(&u.if_admin_status_prev)
+                    .push_bind(truncate_opt_chars(u.if_admin_status_prev.as_deref(), 16))
                     .push(", ")
                     .push_bind(u.if_speed.map(|v| v as i64))
                     .push(", ")
                     .push_bind(u.if_speed_prev.map(|v| v as i64))
                     .push(", ")
-                    .push_bind(&u.if_alias)
+                    .push_bind(truncate_opt_chars(u.if_alias.as_deref(), 255))
                     .push(", ")
                     .push_bind(u.in_octets)
                     .push(", ")
@@ -1006,7 +1006,7 @@ impl LibreNmsDb {
                         .push(" AS UNSIGNED) AS device_id, CAST(")
                         .push_bind(e.port_id)
                         .push(" AS UNSIGNED) AS port_id, CAST(")
-                        .push_bind(&e.message)
+                        .push_bind(truncate_chars(&e.message, 512))
                         .push(" AS CHAR(512)) AS message, CAST(")
                         .push_bind(e.severity)
                         .push(" AS SIGNED) AS severity");
@@ -1016,7 +1016,7 @@ impl LibreNmsDb {
                         .push(", ")
                         .push_bind(e.port_id)
                         .push(", ")
-                        .push_bind(&e.message)
+                        .push_bind(truncate_chars(&e.message, 512))
                         .push(", ")
                         .push_bind(e.severity);
                 }
@@ -1227,10 +1227,32 @@ fn unwrap_php_serialized_string(input: &str) -> Option<&str> {
     }
 }
 
+/// Truncate a UTF-8 string cleanly at `max_chars` Unicode scalar values so strict-mode
+/// `CAST(? AS CHAR(N))` never fails a batched SQL update on noisy SNMP descriptions.
+fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}
+
+fn truncate_opt_chars(s: Option<&str>, max_chars: usize) -> Option<&str> {
+    s.map(|v| truncate_chars(v, max_chars))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use cbc::cipher::BlockEncryptMut;
+
+    #[test]
+    fn truncate_chars_preserves_utf8_boundaries() {
+        let ascii = "a".repeat(300);
+        assert_eq!(truncate_chars(&ascii, 255).len(), 255);
+        let unicode = "é".repeat(10);
+        assert_eq!(truncate_chars(&unicode, 4), "éééé");
+        assert_eq!(truncate_opt_chars(None, 255), None);
+    }
 
     #[test]
     fn laravel_encrypted_secret_roundtrip_and_tamper_rejection() {
