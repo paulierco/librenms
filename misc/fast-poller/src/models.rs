@@ -18,6 +18,358 @@ impl SnmpVersion {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnmpV3AuthLevel {
+    NoAuthNoPriv,
+    AuthNoPriv,
+    AuthPriv,
+}
+
+impl SnmpV3AuthLevel {
+    pub fn from_librenms(level: &str) -> Self {
+        match level.trim().to_ascii_lowercase().as_str() {
+            "authpriv" | "ap" => Self::AuthPriv,
+            "authnopriv" | "anp" => Self::AuthNoPriv,
+            _ => Self::NoAuthNoPriv,
+        }
+    }
+
+    pub fn requires_auth(self) -> bool {
+        matches!(self, Self::AuthNoPriv | Self::AuthPriv)
+    }
+
+    pub fn requires_priv(self) -> bool {
+        matches!(self, Self::AuthPriv)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnmpV3AuthAlgo {
+    Md5,
+    Sha1,
+    Sha224,
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl SnmpV3AuthAlgo {
+    pub fn from_librenms(algo: &str) -> Self {
+        match algo.trim().to_ascii_uppercase().replace('-', "").as_str() {
+            "SHA" | "SHA1" => Self::Sha1,
+            "SHA224" => Self::Sha224,
+            "SHA256" => Self::Sha256,
+            "SHA384" => Self::Sha384,
+            "SHA512" => Self::Sha512,
+            _ => Self::Md5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnmpV3PrivAlgo {
+    Des,
+    Aes128,
+    Aes192,
+    Aes256,
+    Aes192C,
+    Aes256C,
+}
+
+impl SnmpV3PrivAlgo {
+    pub fn from_librenms(algo: &str) -> Self {
+        match algo.trim().to_ascii_uppercase().replace('_', "-").as_str() {
+            "DES" => Self::Des,
+            "AES-192" | "AES192" => Self::Aes192,
+            "AES-256" | "AES256" => Self::Aes256,
+            "AES-192-C" | "AES192C" => Self::Aes192C,
+            "AES-256-C" | "AES256C" => Self::Aes256C,
+            _ => Self::Aes128,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnmpV3Credentials {
+    pub username: String,
+    pub auth_level: SnmpV3AuthLevel,
+    pub auth_algo: SnmpV3AuthAlgo,
+    pub auth_pass: String,
+    pub priv_algo: SnmpV3PrivAlgo,
+    pub priv_pass: String,
+    pub context_name: String,
+}
+
+/// Parse a dotted numeric OID string (e.g. `.1.3.6.1.2.1.25.3.3.1.2.1` or `1.3.6.1...`) into arcs.
+/// Returns `None` for empty, textual, or malformed OIDs.
+pub fn parse_numeric_oid(raw: &str) -> Option<Vec<u64>> {
+    let trimmed = raw.trim().trim_start_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut arcs = Vec::new();
+    for part in trimmed.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        arcs.push(part.parse::<u64>().ok()?);
+    }
+    if arcs.len() < 2 || arcs[0] > 2 || (arcs[0] < 2 && arcs[1] >= 40) {
+        return None;
+    }
+    Some(arcs)
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessorInventory {
+    pub processor_id: u32,
+    pub device_id: u32,
+    pub oid: Vec<u64>,
+    pub processor_index: String,
+    pub processor_type: String,
+    pub processor_descr: String,
+    pub precision: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessorSample {
+    pub device_id: u32,
+    pub processor_id: u32,
+    pub hostname: String,
+    pub processor_type: String,
+    pub processor_index: String,
+    pub timestamp: i64,
+    pub usage: Option<f64>,
+}
+
+impl ProcessorSample {
+    /// Format LibreNMS `processor-{type}-{index}.rrd` value tuple (`ts:usage`).
+    pub fn to_rrd_values(&self) -> String {
+        match self.usage {
+            Some(v) if v.is_finite() => format!("{}:{:.2}", self.timestamp, v),
+            _ => format!("{}:U", self.timestamp),
+        }
+    }
+}
+
+/// Exact port of `App\Models\Processor::processorUsage()` mutator + `round($usage, 2)`.
+pub fn compute_processor_usage(raw_value: f64, precision: i32) -> f64 {
+    let prec = if precision == 0 {
+        1.0
+    } else {
+        precision as f64
+    };
+    let base = if prec < 0.0 { 100.0 } else { 0.0 };
+    let usage = base + (raw_value / prec);
+    (usage * 100.0).round() / 100.0
+}
+
+#[derive(Debug, Clone)]
+pub struct MempoolInventory {
+    pub mempool_id: u32,
+    pub device_id: u32,
+    pub mempool_index: String,
+    pub mempool_type: String,
+    pub mempool_class: String,
+    pub precision: i32,
+    pub mempool_descr: String,
+    pub prev_total: i64,
+    pub perc_oid: Option<Vec<u64>>,
+    pub used_oid: Option<Vec<u64>>,
+    pub free_oid: Option<Vec<u64>>,
+    pub total_oid: Option<Vec<u64>>,
+}
+
+impl MempoolInventory {
+    pub fn has_any_oid(&self) -> bool {
+        self.perc_oid.is_some()
+            || self.used_oid.is_some()
+            || self.free_oid.is_some()
+            || self.total_oid.is_some()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MempoolSample {
+    pub device_id: u32,
+    pub mempool_id: u32,
+    pub hostname: String,
+    pub mempool_type: String,
+    pub mempool_class: String,
+    pub mempool_index: String,
+    pub timestamp: i64,
+    pub used: i64,
+    pub free: i64,
+    pub total: i64,
+    pub perc: i32,
+}
+
+impl MempoolSample {
+    /// Format LibreNMS `mempool-{type}-{class}-{index}.rrd` value tuple (`ts:used:free`).
+    pub fn to_rrd_values(&self) -> String {
+        format!("{}:{}:{}", self.timestamp, self.used, self.free)
+    }
+}
+
+fn correct_integer_overflow(value: Option<f64>, max: Option<f64>) -> Result<Option<f64>, ()> {
+    let Some(mut v) = value else {
+        return Ok(None);
+    };
+    const INT_MAX: f64 = 4_294_967_296.0;
+    if v < 0.0 {
+        v += INT_MAX;
+        if max.is_some_and(|m| v > m) || v > INT_MAX {
+            return Err(());
+        }
+    }
+    Ok(Some(v))
+}
+
+fn normalize_percent(mut p: f64) -> f64 {
+    while p > 100.0 {
+        p /= 10.0;
+    }
+    p
+}
+
+/// Exact port of `App\Models\Mempool::fillUsage()` + `LibreNMS\Util\Number::fillMissingRatio()`.
+/// Returns `(total, used, free, perc)` scaled by `precision` (bytes).
+pub fn compute_mempool_usage(
+    used_raw: Option<f64>,
+    total_raw: Option<f64>,
+    free_raw: Option<f64>,
+    perc_raw: Option<f64>,
+    prev_total: i64,
+    precision: i32,
+) -> Option<(i64, i64, i64, i32)> {
+    let multiplier = if precision == 0 {
+        1.0
+    } else {
+        precision as f64
+    };
+    let mut total = correct_integer_overflow(total_raw, None).ok()?;
+    if total.is_none() && prev_total > 0 {
+        total = Some(prev_total as f64 / multiplier);
+    }
+    let used = correct_integer_overflow(used_raw, total).ok()?;
+    let free = correct_integer_overflow(free_raw, total).ok()?;
+    let perc = perc_raw.map(|p| if p != 0.0 { normalize_percent(p) } else { p });
+
+    if total.is_none() {
+        total = match (used, free, perc) {
+            (Some(u), Some(f), _) => Some(u + f),
+            (Some(u), None, Some(p)) if u != 0.0 && p != 0.0 => Some(u / (p / 100.0)),
+            (None, Some(f), Some(p))
+                if f != 0.0 && p != 0.0 && (100.0 - p).abs() > f64::EPSILON =>
+            {
+                Some(f / (1.0 - (p / 100.0)))
+            }
+            (_, _, Some(_)) => Some(100.0),
+            _ => None,
+        };
+    }
+
+    let total_val = total?;
+    if used.is_none() && free.is_none() && perc.is_none() {
+        return None;
+    }
+
+    let used_was_none = used.is_none();
+    let used_val = match used {
+        Some(u) => u,
+        None => match free {
+            Some(f) => total_val - f,
+            None => total_val * (perc.unwrap_or(0.0) / 100.0),
+        },
+    };
+
+    let perc_val = match perc {
+        Some(p) if p != 0.0 => p,
+        _ => {
+            if total_val <= 0.0 || used_val < 0.0 {
+                0.0
+            } else {
+                (used_val / total_val * 100.0).round()
+            }
+        }
+    };
+
+    let free_val = match free {
+        Some(f) => f,
+        None => {
+            if used_was_none {
+                total_val * (1.0 - (perc_val / 100.0))
+            } else {
+                total_val - used_val
+            }
+        }
+    };
+
+    Some((
+        (total_val * multiplier).round() as i64,
+        (used_val * multiplier).round() as i64,
+        (free_val * multiplier).round() as i64,
+        perc_val.round() as i32,
+    ))
+}
+
+/// Exact port of `LibreNMS\Modules\Mempools::calculateAvailable()`:
+/// on Linux-like hosts with 1 `system`, 1 `buffers`, and/or 1 `cached` mempool,
+/// adjusts `system` used/free/perc to treat buffers + cached as available memory.
+pub fn adjust_available_mempools(samples: &mut [MempoolSample]) {
+    if samples.len() <= 2 {
+        return;
+    }
+
+    let mut system_idx: Option<usize> = None;
+    let mut buffers_used: Option<i64> = None;
+    let mut cached_used: Option<i64> = None;
+
+    for (i, m) in samples.iter().enumerate() {
+        match m.mempool_class.as_str() {
+            "system" => {
+                if system_idx.is_some() {
+                    return;
+                }
+                system_idx = Some(i);
+            }
+            "buffers" => {
+                if buffers_used.is_some() {
+                    return;
+                }
+                buffers_used = Some(m.used);
+            }
+            "cached" => {
+                if cached_used.is_some() {
+                    return;
+                }
+                cached_used = Some(m.used);
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(idx) = system_idx {
+        let sys = &mut samples[idx];
+        let available_used = sys.used - buffers_used.unwrap_or(0) - cached_used.unwrap_or(0);
+        if available_used >= 0 && sys.total > 0 {
+            if let Some((total, used, free, perc)) = compute_mempool_usage(
+                Some(available_used as f64),
+                Some(sys.total as f64),
+                None,
+                None,
+                sys.total,
+                1,
+            ) {
+                sys.total = total;
+                sys.used = used;
+                sys.free = free;
+                sys.perc = perc;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DeviceInventory {
     pub device_id: u32,
@@ -25,12 +377,21 @@ pub struct DeviceInventory {
     pub target_ip: Option<IpAddr>,
     pub snmp_version: SnmpVersion,
     pub community: String,
+    pub snmp_v3: Option<SnmpV3Credentials>,
     pub snmp_port: u16,
     pub timeout_ms: Option<u64>,
     pub retries: Option<u8>,
     pub poller_group: i32,
     /// Map of ifIndex -> PortInventory for O(1) join with SNMP walk results
     pub ports_by_index: HashMap<u64, PortInventory>,
+    /// Numeric-OID CPU processors to poll via batched SNMP GET
+    pub processors: Vec<ProcessorInventory>,
+    /// True only when all DB processors for this device are pollable via numeric OID
+    pub all_processors_numeric: bool,
+    /// Numeric-OID SNMP mempools to poll via batched SNMP GET
+    pub mempools: Vec<MempoolInventory>,
+    /// True only when all DB mempools for this device are SNMP and pollable via numeric OIDs
+    pub all_mempools_numeric: bool,
 }
 
 impl DeviceInventory {
@@ -398,6 +759,10 @@ pub struct DevicePollOutcome {
     pub device_id: u32,
     pub hostname: String,
     pub samples: Vec<PortSample>,
+    pub processor_samples: Vec<ProcessorSample>,
+    pub processors_complete: bool,
+    pub mempool_samples: Vec<MempoolSample>,
+    pub mempools_complete: bool,
     pub packets_sent: u32,
     pub retries: u32,
     pub elapsed_ms: u64,

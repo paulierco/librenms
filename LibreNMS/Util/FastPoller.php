@@ -45,14 +45,8 @@ final class FastPoller
 
         $nowTs = $now ?? time();
         $staleSeconds = max(30, (int) LibrenmsConfig::get('fast_poller.stale_seconds', 180));
-        $prefix = trim((string) LibrenmsConfig::get('fast_poller.redis_prefix', 'librenms:fastpoller'), ':');
-        if ($prefix === '') {
-            $prefix = 'librenms:fastpoller';
-        }
 
-        $redisKey = "{$prefix}:device:{$deviceId}:ports";
-        $redisTs = self::readTimestampFromRedis($redisKey, 'ts');
-        if (self::isFreshTimestamp($redisTs, $staleSeconds, $nowTs)) {
+        if (self::hasFreshRedisModuleHeartbeat($deviceId, 'ports', $staleSeconds, $nowTs)) {
             return true;
         }
 
@@ -64,6 +58,51 @@ final class FastPoller
         }
 
         return false;
+    }
+
+    /**
+     * Determine whether the PHP `processors` poller module can safely skip this device
+     * because `librenms-fast-poller` has already polled all numeric CPU OIDs within `stale_seconds`.
+     */
+    public static function shouldSkipPhpProcessors(int $deviceId, ?int $now = null): bool
+    {
+        if ($deviceId <= 0 || ! self::isEnabled() || ! LibrenmsConfig::get('fast_poller.skip_php_processors', false)) {
+            return false;
+        }
+
+        $nowTs = $now ?? time();
+        $staleSeconds = max(30, (int) LibrenmsConfig::get('fast_poller.stale_seconds', 180));
+
+        return self::hasFreshRedisModuleHeartbeat($deviceId, 'processors', $staleSeconds, $nowTs);
+    }
+
+    /**
+     * Determine whether the PHP `mempools` poller module can safely skip this device
+     * because `librenms-fast-poller` has already polled all numeric SNMP mempool OIDs within `stale_seconds`.
+     */
+    public static function shouldSkipPhpMempools(int $deviceId, ?int $now = null): bool
+    {
+        if ($deviceId <= 0 || ! self::isEnabled() || ! LibrenmsConfig::get('fast_poller.skip_php_mempools', false)) {
+            return false;
+        }
+
+        $nowTs = $now ?? time();
+        $staleSeconds = max(30, (int) LibrenmsConfig::get('fast_poller.stale_seconds', 180));
+
+        return self::hasFreshRedisModuleHeartbeat($deviceId, 'mempools', $staleSeconds, $nowTs);
+    }
+
+    private static function hasFreshRedisModuleHeartbeat(int $deviceId, string $module, int $staleSeconds, int $nowTs): bool
+    {
+        $prefix = trim((string) LibrenmsConfig::get('fast_poller.redis_prefix', 'librenms:fastpoller'), ':');
+        if ($prefix === '') {
+            $prefix = 'librenms:fastpoller';
+        }
+
+        $redisKey = "{$prefix}:device:{$deviceId}:{$module}";
+        $redisTs = self::readTimestampFromRedis($redisKey, 'ts');
+
+        return self::isFreshTimestamp($redisTs, $staleSeconds, $nowTs);
     }
 
     /**

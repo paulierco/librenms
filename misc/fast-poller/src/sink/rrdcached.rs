@@ -1,8 +1,9 @@
 //! Pipelined `rrdcached` UNIX/TCP socket batch writer matching LibreNMS's exact
-//! `Rrd::safeName`, `port-id{id}.rrd` (15-DS), and `icmp-perf.rrd` (5-DS) conventions.
+//! `Rrd::safeName`, `port-id{id}.rrd` (15-DS), `processor-{type}-{index}.rrd` (1-DS),
+//! `mempool-{type}-{class}-{index}.rrd` (2-DS), and `icmp-perf.rrd` (5-DS) conventions.
 
 use crate::config::RrdcachedConfig;
-use crate::models::{PingResult, PortSample};
+use crate::models::{MempoolSample, PingResult, PortSample, ProcessorSample};
 use anyhow::{anyhow, Context, Result};
 use std::path::Path;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -29,6 +30,27 @@ pub fn port_rrd_relative_path(hostname: &str, port_id: u32) -> String {
 
 pub fn icmp_rrd_relative_path(hostname: &str) -> String {
     format!("{}/icmp-perf.rrd", rrd_safe_name(hostname))
+}
+
+pub fn processor_rrd_relative_path(hostname: &str, proc_type: &str, proc_index: &str) -> String {
+    format!(
+        "{}/{}.rrd",
+        rrd_safe_name(hostname),
+        rrd_safe_name(&format!("processor-{proc_type}-{proc_index}"))
+    )
+}
+
+pub fn mempool_rrd_relative_path(
+    hostname: &str,
+    mem_type: &str,
+    mem_class: &str,
+    mem_index: &str,
+) -> String {
+    format!(
+        "{}/{}.rrd",
+        rrd_safe_name(hostname),
+        rrd_safe_name(&format!("mempool-{mem_type}-{mem_class}-{mem_index}"))
+    )
 }
 
 pub struct RrdcachedSink {
@@ -70,8 +92,54 @@ impl RrdcachedSink {
         cmds
     }
 
+    pub fn build_processor_commands(&self, samples: &[ProcessorSample]) -> Vec<String> {
+        let mut cmds = Vec::with_capacity(samples.len());
+        for s in samples {
+            let rel =
+                processor_rrd_relative_path(&s.hostname, &s.processor_type, &s.processor_index);
+            if self.cfg.only_existing_files {
+                let full = Path::new(&self.cfg.rrd_dir).join(&rel);
+                if !full.exists() {
+                    continue;
+                }
+            }
+            cmds.push(format!("UPDATE {} {}", rel, s.to_rrd_values()));
+        }
+        cmds
+    }
+
+    pub fn build_mempool_commands(&self, samples: &[MempoolSample]) -> Vec<String> {
+        let mut cmds = Vec::with_capacity(samples.len());
+        for s in samples {
+            let rel = mempool_rrd_relative_path(
+                &s.hostname,
+                &s.mempool_type,
+                &s.mempool_class,
+                &s.mempool_index,
+            );
+            if self.cfg.only_existing_files {
+                let full = Path::new(&self.cfg.rrd_dir).join(&rel);
+                if !full.exists() {
+                    continue;
+                }
+            }
+            cmds.push(format!("UPDATE {} {}", rel, s.to_rrd_values()));
+        }
+        cmds
+    }
+
     pub async fn write_ports(&self, samples: &[PortSample]) -> Result<usize> {
         let cmds = self.build_port_commands(samples);
+        self.send_batches(&cmds).await
+    }
+
+    pub async fn write_processors(&self, samples: &[ProcessorSample]) -> Result<usize> {
+        let cmds = self.build_processor_commands(samples);
+        self.send_batches(&cmds).await
+    }
+
+    pub async fn write_mempools(&self, samples: &[MempoolSample]) -> Result<usize> {
+        let cmds = self.build_mempool_commands(samples);
         self.send_batches(&cmds).await
     }
 
@@ -181,6 +249,14 @@ mod tests {
         assert_eq!(
             icmp_rrd_relative_path("edge-rtr01"),
             "edge-rtr01/icmp-perf.rrd"
+        );
+        assert_eq!(
+            processor_rrd_relative_path("edge-rtr01", "hr", "196608"),
+            "edge-rtr01/processor-hr-196608.rrd"
+        );
+        assert_eq!(
+            mempool_rrd_relative_path("edge-rtr01", "hrstorage", "system", "1"),
+            "edge-rtr01/mempool-hrstorage-system-1.rrd"
         );
     }
 }

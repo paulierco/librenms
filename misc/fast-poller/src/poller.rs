@@ -1,20 +1,21 @@
 //! Daemon coordinator:
 //! - Periodic MariaDB inventory sync (every 5 minutes by default, decoupled from polling)
 //! - Independent 15-second ICMP sweep loop (marks dead devices in RAM + Redis)
-//! - Independent 60-second SNMPv2c/v1 multi-column GETBULK loop (skips ICMP-down devices)
+//! - Independent 60-second SNMPv3/v2c/v1 loop for ports, processors, and mempools
 //! - Dirty-only batched MariaDB updates + pipelined rrdcached + gzipped TSDB fan-out
 
 use crate::config::Config;
 use crate::db::LibreNmsDb;
 use crate::icmp::IcmpPinger;
 use crate::models::{
-    compute_dirty_update, CachedPortState, DeviceInventory, DirtyPortUpdate, PortSample,
+    compute_dirty_update, CachedPortState, DeviceInventory, DirtyPortUpdate, MempoolSample,
+    PortSample, ProcessorSample,
 };
 use crate::sink::influx::TsdbSink;
 use crate::sink::redis_state::RedisStateSink;
 use crate::sink::rrdcached::RrdcachedSink;
 use crate::snmp::adaptive::{AdaptiveBounds, AdaptiveRegistry};
-use crate::snmp::SnmpPoller;
+use crate::snmp::{SnmpPollFeatures, SnmpPoller};
 use anyhow::Result;
 use dashmap::DashMap;
 use std::sync::Arc;
@@ -52,11 +53,17 @@ impl FastPollerEngine {
             max_timeout_ms: cfg.polling.max_timeout_ms,
         }));
 
-        let snmp = Arc::new(SnmpPoller::new(
+        let snmp = Arc::new(SnmpPoller::with_features(
             adaptive,
             cfg.general.snmp_concurrency,
             cfg.general.socket_buffer_bytes,
             cfg.polling.max_retries,
+            SnmpPollFeatures {
+                poll_ports: cfg.polling.poll_ports,
+                poll_processors: cfg.polling.poll_processors,
+                poll_mempools: cfg.polling.poll_mempools,
+                max_oids_per_get: cfg.polling.max_oids_per_get,
+            },
         ));
 
         let icmp = Arc::new(IcmpPinger::new(
@@ -229,7 +236,11 @@ impl FastPollerEngine {
         let mut total_packets = 0u64;
         let mut total_retries = 0u64;
         let mut all_samples: Vec<PortSample> = Vec::new();
-        let mut polled_heartbeats: Vec<(u32, usize)> = Vec::new();
+        let mut all_processors: Vec<ProcessorSample> = Vec::new();
+        let mut all_mempools: Vec<MempoolSample> = Vec::new();
+        let mut ports_heartbeats: Vec<(u32, usize)> = Vec::new();
+        let mut processors_heartbeats: Vec<(u32, usize)> = Vec::new();
+        let mut mempools_heartbeats: Vec<(u32, usize)> = Vec::new();
 
         for o in outcomes {
             total_packets += o.packets_sent as u64;
@@ -239,8 +250,18 @@ impl FastPollerEngine {
                 warn!(device = %o.hostname, device_id = o.device_id, error = %err, "SNMP device poll failed");
             } else {
                 ok_devices += 1;
-                polled_heartbeats.push((o.device_id, o.samples.len()));
-                all_samples.extend(o.samples);
+                if !o.samples.is_empty() {
+                    ports_heartbeats.push((o.device_id, o.samples.len()));
+                    all_samples.extend(o.samples);
+                }
+                if o.processors_complete {
+                    processors_heartbeats.push((o.device_id, o.processor_samples.len()));
+                }
+                all_processors.extend(o.processor_samples);
+                if o.mempools_complete {
+                    mempools_heartbeats.push((o.device_id, o.mempool_samples.len()));
+                }
+                all_mempools.extend(o.mempool_samples);
             }
         }
 
@@ -266,36 +287,57 @@ impl FastPollerEngine {
 
         if !self.cfg.general.dry_run {
             let db_fut = async {
+                let mut total = 0usize;
                 match self.db.flush_port_updates(&dirty_updates).await {
-                    Ok(n) => n,
-                    Err(e) => {
-                        error!("MariaDB batched port flush failed: {e:#}");
-                        0
-                    }
+                    Ok(n) => total += n,
+                    Err(e) => error!("MariaDB batched port flush failed: {e:#}"),
                 }
+                match self.db.flush_processor_updates(&all_processors).await {
+                    Ok(n) => total += n,
+                    Err(e) => error!("MariaDB batched processor flush failed: {e:#}"),
+                }
+                match self.db.flush_mempool_updates(&all_mempools).await {
+                    Ok(n) => total += n,
+                    Err(e) => error!("MariaDB batched mempool flush failed: {e:#}"),
+                }
+                total
             };
             let rrd_fut = async {
                 if let Some(rrd) = &self.rrdcached {
+                    let mut total = 0usize;
                     match rrd.write_ports(&all_samples).await {
-                        Ok(n) => n,
-                        Err(e) => {
-                            error!("rrdcached port batch write failed: {e:#}");
-                            0
-                        }
+                        Ok(n) => total += n,
+                        Err(e) => error!("rrdcached port batch write failed: {e:#}"),
                     }
+                    match rrd.write_processors(&all_processors).await {
+                        Ok(n) => total += n,
+                        Err(e) => error!("rrdcached processor batch write failed: {e:#}"),
+                    }
+                    match rrd.write_mempools(&all_mempools).await {
+                        Ok(n) => total += n,
+                        Err(e) => error!("rrdcached mempool batch write failed: {e:#}"),
+                    }
+                    total
                 } else {
                     0
                 }
             };
             let tsdb_fut = async {
                 if let Some(tsdb) = &self.tsdb {
+                    let mut total = 0usize;
                     match tsdb.write_ports(&all_samples).await {
-                        Ok(n) => n,
-                        Err(e) => {
-                            error!("TSDB port batch write failed: {e:#}");
-                            0
-                        }
+                        Ok(n) => total += n,
+                        Err(e) => error!("TSDB port batch write failed: {e:#}"),
                     }
+                    match tsdb.write_processors(&all_processors).await {
+                        Ok(n) => total += n,
+                        Err(e) => error!("TSDB processor batch write failed: {e:#}"),
+                    }
+                    match tsdb.write_mempools(&all_mempools).await {
+                        Ok(n) => total += n,
+                        Err(e) => error!("TSDB mempool batch write failed: {e:#}"),
+                    }
+                    total
                 } else {
                     0
                 }
@@ -303,13 +345,26 @@ impl FastPollerEngine {
 
             let redis_fut = async {
                 if let Some(redis) = &self.redis {
-                    match redis.publish_ports_heartbeats(&polled_heartbeats).await {
-                        Ok(n) => n,
-                        Err(e) => {
-                            error!("Redis SNMP ports heartbeat publish failed: {e:#}");
-                            0
-                        }
+                    let mut total = 0usize;
+                    match redis.publish_ports_heartbeats(&ports_heartbeats).await {
+                        Ok(n) => total += n,
+                        Err(e) => error!("Redis SNMP ports heartbeat publish failed: {e:#}"),
                     }
+                    match redis
+                        .publish_processors_heartbeats(&processors_heartbeats)
+                        .await
+                    {
+                        Ok(n) => total += n,
+                        Err(e) => error!("Redis SNMP processors heartbeat publish failed: {e:#}"),
+                    }
+                    match redis
+                        .publish_mempools_heartbeats(&mempools_heartbeats)
+                        .await
+                    {
+                        Ok(n) => total += n,
+                        Err(e) => error!("Redis SNMP mempools heartbeat publish failed: {e:#}"),
+                    }
+                    total
                 } else {
                     0
                 }
@@ -327,6 +382,8 @@ impl FastPollerEngine {
             err_devices,
             skipped_down,
             ports_polled = all_samples.len(),
+            processors_polled = all_processors.len(),
+            mempools_polled = all_mempools.len(),
             metadata_dirty = metadata_dirty_count,
             snmp_packets = total_packets,
             snmp_retries = total_retries,

@@ -1,7 +1,7 @@
 # librenms-fast-poller configuration example
 # Copy to config.toml and fill in your LibreNMS environment details.
 # Sensitive values can also be supplied via environment variables:
-#   LIBRENMS_DB_URL, LIBRENMS_REDIS_URL, LIBRENMS_TSDB_TOKEN
+#   LIBRENMS_DB_URL, LIBRENMS_REDIS_URL, LIBRENMS_TSDB_TOKEN, LIBRENMS_APP_KEY (or APP_KEY)
 
 [general]
 # Optional LibreNMS poller_group IDs to poll (empty = poll all enabled devices)
@@ -28,6 +28,12 @@ icmp_interval_secs = 15
 icmp_count = 3
 # Per-packet ICMP timeout in milliseconds
 icmp_timeout_ms = 1000
+# Enable/disable SNMP polling modules
+poll_ports = true
+poll_processors = true
+poll_mempools = true
+# Maximum numeric OIDs packed into a single SNMP GET packet (processors/mempools)
+max_oids_per_get = 20
 # Enable selected-port polling (ignore disabled/deleted ports)
 only_active_ports = false
 # Adaptive SNMP GETBULK settings
@@ -48,6 +54,10 @@ write_back_enabled = false
 write_batch_size = 500
 # Only update MariaDB ports rows when status/speed/alias changes (never write raw counters to SQL)
 metadata_changes_only = true
+# Optional Laravel APP_KEY (e.g. "base64:...") required only on LibreNMS schemas that store
+# SNMP credentials in the encrypted `secrets` table instead of `devices`.
+# Can also be passed via LIBRENMS_APP_KEY or APP_KEY environment variable.
+app_key = ""
 
 [redis]
 enabled = false

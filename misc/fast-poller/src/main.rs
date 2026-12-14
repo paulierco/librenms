@@ -2,7 +2,8 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use librenms_fast_poller::config::Config;
 use librenms_fast_poller::models::{
-    compute_dirty_update, CachedPortState, DeviceInventory, PortInventory, SnmpVersion,
+    compute_dirty_update, CachedPortState, DeviceInventory, MempoolInventory, PortInventory,
+    ProcessorInventory, SnmpVersion,
 };
 use librenms_fast_poller::poller::FastPollerEngine;
 use librenms_fast_poller::sink::influx::format_port_line;
@@ -20,7 +21,7 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "librenms-fast-poller",
     version,
-    about = "Fast Rust sidecar poller (SNMPv2c/v1 + ICMP) for LibreNMS"
+    about = "Fast Rust sidecar poller (SNMPv3/v2c/v1 ports, processors, mempools + ICMP) for LibreNMS"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -135,17 +136,55 @@ async fn run_bench_mock(
             next_port_id += 1;
         }
 
+        let dev_id = (idx + 1) as u32;
         devices.push(Arc::new(DeviceInventory {
-            device_id: (idx + 1) as u32,
+            device_id: dev_id,
             hostname: format!("mock-sw-{:04}.lab", idx + 1),
             target_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             snmp_version: SnmpVersion::V2c,
             community: "public".to_string(),
+            snmp_v3: None,
             snmp_port: udp_port,
             timeout_ms: None,
             retries: Some(1),
             poller_group: 0,
             ports_by_index,
+            processors: vec![
+                ProcessorInventory {
+                    processor_id: dev_id * 10 + 1,
+                    device_id: dev_id,
+                    oid: vec![1, 3, 6, 1, 2, 1, 25, 3, 3, 1, 2, 1],
+                    processor_index: "1".into(),
+                    processor_type: "hr".into(),
+                    processor_descr: "CPU 0".into(),
+                    precision: 1,
+                },
+                ProcessorInventory {
+                    processor_id: dev_id * 10 + 2,
+                    device_id: dev_id,
+                    oid: vec![1, 3, 6, 1, 2, 1, 25, 3, 3, 1, 2, 2],
+                    processor_index: "2".into(),
+                    processor_type: "hr".into(),
+                    processor_descr: "CPU 1".into(),
+                    precision: 1,
+                },
+            ],
+            all_processors_numeric: true,
+            mempools: vec![MempoolInventory {
+                mempool_id: dev_id * 10 + 1,
+                device_id: dev_id,
+                mempool_index: "1".into(),
+                mempool_type: "hrstorage".into(),
+                mempool_class: "system".into(),
+                precision: 1024,
+                mempool_descr: "Physical memory".into(),
+                prev_total: 8_589_934_592,
+                perc_oid: None,
+                used_oid: Some(vec![1, 3, 6, 1, 2, 1, 25, 2, 3, 1, 6, 1]),
+                free_oid: None,
+                total_oid: Some(vec![1, 3, 6, 1, 2, 1, 25, 2, 3, 1, 5, 1]),
+            }],
+            all_mempools_numeric: true,
         }));
     }
 
@@ -165,6 +204,8 @@ async fn run_bench_mock(
         let poll_elapsed = t0.elapsed();
 
         let mut total_ports = 0usize;
+        let mut total_procs = 0usize;
+        let mut total_mems = 0usize;
         let mut total_pkts = 0u64;
         let mut errors = 0usize;
         let mut dirty_meta = 0usize;
@@ -176,6 +217,8 @@ async fn run_bench_mock(
             if o.error.is_some() {
                 errors += 1;
             }
+            total_procs += o.processor_samples.len();
+            total_mems += o.mempool_samples.len();
             for s in &o.samples {
                 total_ports += 1;
                 let (upd, next) = compute_dirty_update(cache.get(&s.port_id), s);
@@ -195,8 +238,9 @@ async fn run_bench_mock(
 
         println!(
             "Round {r}/{rounds}: devices={device_count} (err={errors}) | ports={total_ports} | \
-             snmp_pkts={total_pkts} | poll={:.1}ms | total={:.1}ms | throughput={:.0} ports/sec | \
-             dirty_meta_rows={dirty_meta} | rrd_payload={:.1} KiB | tsdb_payload={:.1} KiB",
+             cpus={total_procs} | mems={total_mems} | snmp_pkts={total_pkts} | poll={:.1}ms | \
+             total={:.1}ms | throughput={:.0} ports/sec | dirty_meta_rows={dirty_meta} | \
+             rrd_payload={:.1} KiB | tsdb_payload={:.1} KiB",
             poll_elapsed.as_secs_f64() * 1000.0,
             total_elapsed.as_secs_f64() * 1000.0,
             ports_per_sec,

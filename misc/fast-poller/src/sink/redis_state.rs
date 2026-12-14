@@ -24,9 +24,30 @@ impl RedisStateSink {
         Ok(Self { cfg, conn })
     }
 
-    /// Publish per-device successful SNMP port-poll heartbeats so LibreNMS's PHP `ports`
-    /// module can safely skip duplicate walks while auto-failing back if keys expire.
+    /// Publish per-device successful SNMP module heartbeats so LibreNMS's PHP modules
+    /// (`ports`, `processors`, `mempools`) can safely skip duplicate walks while auto-failing
+    /// back if keys expire.
     pub async fn publish_ports_heartbeats(&self, polled: &[(u32, usize)]) -> Result<usize> {
+        self.publish_module_heartbeats("ports", "ports", polled)
+            .await
+    }
+
+    pub async fn publish_processors_heartbeats(&self, polled: &[(u32, usize)]) -> Result<usize> {
+        self.publish_module_heartbeats("processors", "processors", polled)
+            .await
+    }
+
+    pub async fn publish_mempools_heartbeats(&self, polled: &[(u32, usize)]) -> Result<usize> {
+        self.publish_module_heartbeats("mempools", "mempools", polled)
+            .await
+    }
+
+    async fn publish_module_heartbeats(
+        &self,
+        suffix: &str,
+        count_field: &str,
+        polled: &[(u32, usize)],
+    ) -> Result<usize> {
         if polled.is_empty() {
             return Ok(0);
         }
@@ -37,14 +58,14 @@ impl RedisStateSink {
         let mut conn = self.conn.clone();
         let mut pipe = redis::pipe();
 
-        for &(device_id, port_count) in polled {
-            let key = format!("{}:device:{}:ports", self.cfg.key_prefix, device_id);
+        for &(device_id, count) in polled {
+            let key = format!("{}:device:{}:{}", self.cfg.key_prefix, device_id, suffix);
             pipe.cmd("HSET")
                 .arg(&key)
                 .arg("ts")
                 .arg(now_ts)
-                .arg("ports")
-                .arg(port_count)
+                .arg(count_field)
+                .arg(count)
                 .ignore()
                 .cmd("EXPIRE")
                 .arg(&key)
@@ -54,10 +75,11 @@ impl RedisStateSink {
 
         pipe.query_async::<()>(&mut conn)
             .await
-            .context("Redis pipeline ports heartbeat publish failed")?;
+            .with_context(|| format!("Redis pipeline {suffix} heartbeat publish failed"))?;
         debug!(
+            module = suffix,
             devices = polled.len(),
-            "published SNMP ports heartbeats to Redis"
+            "published SNMP module heartbeats to Redis"
         );
         Ok(polled.len())
     }

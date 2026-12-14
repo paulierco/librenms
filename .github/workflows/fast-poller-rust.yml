@@ -6,6 +6,8 @@ on:
       - 'misc/fast-poller/**'
       - 'misc/librenms-fast-poller.service'
       - 'LibreNMS/Util/FastPoller.php'
+      - 'LibreNMS/Modules/Processors.php'
+      - 'LibreNMS/Modules/Mempools.php'
       - 'includes/polling/ports.inc.php'
       - 'tests/Unit/FastPollerTest.php'
       - '.github/workflows/fast-poller-rust.yml'
@@ -14,6 +16,8 @@ on:
       - 'misc/fast-poller/**'
       - 'misc/librenms-fast-poller.service'
       - 'LibreNMS/Util/FastPoller.php'
+      - 'LibreNMS/Modules/Processors.php'
+      - 'LibreNMS/Modules/Mempools.php'
       - 'includes/polling/ports.inc.php'
       - 'tests/Unit/FastPollerTest.php'
       - '.github/workflows/fast-poller-rust.yml'
@@ -59,8 +63,8 @@ jobs:
         run: |
           OUT=$(./target/release/librenms-fast-poller bench-mock --devices 50 --ports-per-device 48 --concurrency 64 --rounds 2)
           echo "$OUT"
-          echo "$OUT" | grep -q "Round 1/2: devices=50 (err=0) | ports=2400"
-          echo "$OUT" | grep -q "Round 2/2: devices=50 (err=0) | ports=2400"
+          echo "$OUT" | grep -q "Round 1/2: devices=50 (err=0) | ports=2400 | cpus=100 | mems=50"
+          echo "$OUT" | grep -q "Round 2/2: devices=50 (err=0) | ports=2400 | cpus=100 | mems=50"
           echo "$OUT" | grep "Round 2/2:" | grep -q "dirty_meta_rows=0"
 
   live-mariadb-redis-e2e:
@@ -159,15 +163,21 @@ jobs:
               LibrenmsConfig::$data = [
                   "fast_poller.enable" => true,
                   "fast_poller.skip_php_ports" => true,
+                  "fast_poller.skip_php_processors" => true,
+                  "fast_poller.skip_php_mempools" => true,
                   "fast_poller.stale_seconds" => 180,
                   "fast_poller.redis_prefix" => "librenms:fastpoller",
                   "fast_poller.use_db_fallback" => false,
               ];
 
               // Device 9001 was published by Rust live_redis_heartbeat_and_icmp_publish
-              assert(FastPoller::shouldSkipPhpPorts(9001) === true, "expected device 9001 fresh in Redis");
+              assert(FastPoller::shouldSkipPhpPorts(9001) === true, "expected device 9001 ports fresh in Redis");
+              assert(FastPoller::shouldSkipPhpProcessors(9001) === true, "expected device 9001 processors fresh in Redis");
+              assert(FastPoller::shouldSkipPhpMempools(9001) === true, "expected device 9001 mempools fresh in Redis");
               // Device 9999 was never published -> must fall back to PHP polling
-              assert(FastPoller::shouldSkipPhpPorts(9999) === false, "expected device 9999 fallback");
+              assert(FastPoller::shouldSkipPhpPorts(9999) === false, "expected device 9999 ports fallback");
+              assert(FastPoller::shouldSkipPhpProcessors(9999) === false, "expected device 9999 processors fallback");
+              assert(FastPoller::shouldSkipPhpMempools(9999) === false, "expected device 9999 mempools fallback");
               // Device 9002 was marked ICMP down by Rust
               assert(FastPoller::isIcmpDown(9002) === true, "expected device 9002 ICMP down");
               assert(FastPoller::isIcmpDown(9001) === false, "expected device 9001 not ICMP down");

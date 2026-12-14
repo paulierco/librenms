@@ -1,4 +1,4 @@
-//! Pure-Rust ASN.1 BER SNMPv1 / SNMPv2c packet encoder and decoder.
+//! Pure-Rust ASN.1 BER SNMPv1 / SNMPv2c / SNMPv3 packet primitives.
 //! Zero external subprocesses, zero C Net-SNMP dependency, zero runtime MIB loading.
 
 use thiserror::Error;
@@ -23,6 +23,7 @@ pub const PDU_GET_REQUEST: u8 = 0xA0;
 pub const PDU_GET_NEXT_REQUEST: u8 = 0xA1;
 pub const PDU_GET_RESPONSE: u8 = 0xA2;
 pub const PDU_GET_BULK_REQUEST: u8 = 0xA5;
+pub const PDU_REPORT: u8 = 0xA8;
 
 #[derive(Debug, Error)]
 pub enum BerError {
@@ -74,6 +75,22 @@ impl SnmpValue {
         }
     }
 
+    /// Extract a numeric value (matching LibreNMS `Number::extract` for integer/gauge/counter/numeric string).
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            SnmpValue::Integer(v) => Some(*v as f64),
+            SnmpValue::Counter32(v) | SnmpValue::Gauge32(v) | SnmpValue::TimeTicks(v) => {
+                Some(*v as f64)
+            }
+            SnmpValue::Counter64(v) => Some(*v as f64),
+            SnmpValue::OctetString(bytes) => {
+                let s = String::from_utf8_lossy(bytes);
+                extract_first_f64(&s)
+            }
+            _ => None,
+        }
+    }
+
     pub fn is_end_or_missing(&self) -> bool {
         matches!(
             self,
@@ -86,6 +103,57 @@ impl SnmpValue {
 pub struct VarBind {
     pub oid: Vec<u64>,
     pub value: SnmpValue,
+}
+
+/// Extract the first signed decimal number from a string (e.g. `"42.5%"` -> `Some(42.5)`).
+pub fn extract_first_f64(input: &str) -> Option<f64> {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_start = bytes[i].is_ascii_digit()
+            || (bytes[i] == b'-'
+                && i + 1 < bytes.len()
+                && (bytes[i + 1].is_ascii_digit() || bytes[i + 1] == b'.'))
+            || (bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit());
+        if is_start {
+            let start = i;
+            if bytes[i] == b'-' {
+                i += 1;
+            }
+            let mut seen_dot = false;
+            let mut seen_digit = false;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_digit() {
+                    seen_digit = true;
+                    i += 1;
+                } else if bytes[i] == b'.' && !seen_dot {
+                    seen_dot = true;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if seen_digit {
+                if let Ok(v) = input[start..i].parse::<f64>() {
+                    return Some(v);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnmpPdu {
+    pub pdu_type: u8,
+    pub request_id: i32,
+    /// For GetResponse: error_status; for GetBulk: non_repeaters
+    pub error_status_or_non_repeaters: i32,
+    /// For GetResponse: error_index; for GetBulk: max_repetitions
+    pub error_index_or_max_repetitions: i32,
+    pub varbinds: Vec<VarBind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,7 +195,7 @@ pub fn encode_length(len: usize, buf: &mut Vec<u8>) {
     }
 }
 
-fn wrap_tlv(tag: u8, payload: &[u8], out: &mut Vec<u8>) {
+pub fn wrap_tlv(tag: u8, payload: &[u8], out: &mut Vec<u8>) {
     out.push(tag);
     encode_length(payload.len(), out);
     out.extend_from_slice(payload);
@@ -227,32 +295,67 @@ pub fn encode_value(val: &SnmpValue, out: &mut Vec<u8>) -> Result<(), BerError> 
     Ok(())
 }
 
-pub fn encode_message(msg: &SnmpMessage) -> Result<Vec<u8>, BerError> {
-    // 1. VarBindList
-    let mut vb_list = Vec::with_capacity(msg.varbinds.len() * 24);
-    for vb in &msg.varbinds {
+pub fn encode_pdu(pdu: &SnmpPdu, out: &mut Vec<u8>) -> Result<(), BerError> {
+    let mut vb_list = Vec::with_capacity(pdu.varbinds.len() * 24);
+    for vb in &pdu.varbinds {
         let mut vb_body = Vec::with_capacity(24);
         encode_oid(&vb.oid, &mut vb_body)?;
         encode_value(&vb.value, &mut vb_body)?;
         wrap_tlv(TAG_SEQUENCE, &vb_body, &mut vb_list);
     }
 
-    // 2. PDU body
     let mut pdu_body = Vec::with_capacity(vb_list.len() + 32);
-    encode_integer(msg.request_id as i64, &mut pdu_body);
-    encode_integer(msg.error_status_or_non_repeaters as i64, &mut pdu_body);
-    encode_integer(msg.error_index_or_max_repetitions as i64, &mut pdu_body);
+    encode_integer(pdu.request_id as i64, &mut pdu_body);
+    encode_integer(pdu.error_status_or_non_repeaters as i64, &mut pdu_body);
+    encode_integer(pdu.error_index_or_max_repetitions as i64, &mut pdu_body);
     wrap_tlv(TAG_SEQUENCE, &vb_list, &mut pdu_body);
+    wrap_tlv(pdu.pdu_type, &pdu_body, out);
+    Ok(())
+}
 
-    // 3. Top-level Message SEQUENCE
-    let mut msg_body = Vec::with_capacity(pdu_body.len() + msg.community.len() + 16);
+pub fn encode_message(msg: &SnmpMessage) -> Result<Vec<u8>, BerError> {
+    let pdu = SnmpPdu {
+        pdu_type: msg.pdu_type,
+        request_id: msg.request_id,
+        error_status_or_non_repeaters: msg.error_status_or_non_repeaters,
+        error_index_or_max_repetitions: msg.error_index_or_max_repetitions,
+        varbinds: msg.varbinds.clone(),
+    };
+    let mut pdu_tlv = Vec::with_capacity(msg.varbinds.len() * 28 + 32);
+    encode_pdu(&pdu, &mut pdu_tlv)?;
+
+    let mut msg_body = Vec::with_capacity(pdu_tlv.len() + msg.community.len() + 16);
     encode_integer(msg.version, &mut msg_body);
     wrap_tlv(TAG_OCTET_STRING, &msg.community, &mut msg_body);
-    wrap_tlv(msg.pdu_type, &pdu_body, &mut msg_body);
+    msg_body.extend_from_slice(&pdu_tlv);
 
     let mut packet = Vec::with_capacity(msg_body.len() + 8);
     wrap_tlv(TAG_SEQUENCE, &msg_body, &mut packet);
     Ok(packet)
+}
+
+pub fn build_get(
+    version: i64,
+    community: &[u8],
+    request_id: i32,
+    oids: &[Vec<u64>],
+) -> Result<Vec<u8>, BerError> {
+    let varbinds = oids
+        .iter()
+        .map(|o| VarBind {
+            oid: o.clone(),
+            value: SnmpValue::Null,
+        })
+        .collect();
+    encode_message(&SnmpMessage {
+        version,
+        community: community.to_vec(),
+        pdu_type: PDU_GET_REQUEST,
+        request_id,
+        error_status_or_non_repeaters: 0,
+        error_index_or_max_repetitions: 0,
+        varbinds,
+    })
 }
 
 pub fn build_get_bulk(
@@ -304,13 +407,13 @@ pub fn build_get_next(
     })
 }
 
-struct Cursor<'a> {
-    data: &'a [u8],
-    pos: usize,
+pub(crate) struct Cursor<'a> {
+    pub(crate) data: &'a [u8],
+    pub(crate) pos: usize,
 }
 
 impl<'a> Cursor<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
 
@@ -332,7 +435,7 @@ impl<'a> Cursor<'a> {
         Ok(s)
     }
 
-    fn read_tlv(&mut self) -> Result<(u8, &'a [u8]), BerError> {
+    pub(crate) fn read_tlv(&mut self) -> Result<(u8, &'a [u8]), BerError> {
         let tag = self.read_u8()?;
         let first_len = self.read_u8()?;
         let len = if first_len < 0x80 {
@@ -353,16 +456,29 @@ impl<'a> Cursor<'a> {
         Ok((tag, payload))
     }
 
-    fn expect_tlv(&mut self, expected: u8) -> Result<&'a [u8], BerError> {
+    pub(crate) fn expect_tlv(&mut self, expected: u8) -> Result<&'a [u8], BerError> {
         let (tag, payload) = self.read_tlv()?;
         if tag != expected {
             return Err(BerError::UnexpectedTag { expected, got: tag });
         }
         Ok(payload)
     }
+
+    /// Read an expected TLV and return `(payload_offset_in_data, payload_slice)`.
+    pub(crate) fn expect_tlv_with_offset(
+        &mut self,
+        expected: u8,
+    ) -> Result<(usize, &'a [u8]), BerError> {
+        let (tag, payload) = self.read_tlv()?;
+        if tag != expected {
+            return Err(BerError::UnexpectedTag { expected, got: tag });
+        }
+        let payload_offset = self.pos - payload.len();
+        Ok((payload_offset, payload))
+    }
 }
 
-fn decode_signed_int(bytes: &[u8]) -> Result<i64, BerError> {
+pub(crate) fn decode_signed_int(bytes: &[u8]) -> Result<i64, BerError> {
     if bytes.is_empty() || bytes.len() > 8 {
         return Err(BerError::InvalidLength);
     }
@@ -466,17 +582,14 @@ fn decode_value(tag: u8, bytes: &[u8]) -> Result<SnmpValue, BerError> {
     })
 }
 
-pub fn decode_message(packet: &[u8]) -> Result<SnmpMessage, BerError> {
-    let mut top = Cursor::new(packet);
-    let msg_bytes = top.expect_tlv(TAG_SEQUENCE)?;
-    let mut c = Cursor::new(msg_bytes);
-
-    let version = decode_signed_int(c.expect_tlv(TAG_INTEGER)?)?;
-    let community = c.expect_tlv(TAG_OCTET_STRING)?.to_vec();
-    let (pdu_type, pdu_bytes) = c.read_tlv()?;
+pub fn decode_pdu(pdu_type: u8, pdu_bytes: &[u8]) -> Result<SnmpPdu, BerError> {
     if !matches!(
         pdu_type,
-        PDU_GET_REQUEST | PDU_GET_NEXT_REQUEST | PDU_GET_RESPONSE | PDU_GET_BULK_REQUEST
+        PDU_GET_REQUEST
+            | PDU_GET_NEXT_REQUEST
+            | PDU_GET_RESPONSE
+            | PDU_GET_BULK_REQUEST
+            | PDU_REPORT
     ) {
         return Err(BerError::UnsupportedPdu(pdu_type));
     }
@@ -498,14 +611,33 @@ pub fn decode_message(packet: &[u8]) -> Result<SnmpMessage, BerError> {
         varbinds.push(VarBind { oid, value });
     }
 
-    Ok(SnmpMessage {
-        version,
-        community,
+    Ok(SnmpPdu {
         pdu_type,
         request_id,
         error_status_or_non_repeaters: err_or_non_rep,
         error_index_or_max_repetitions: idx_or_max_rep,
         varbinds,
+    })
+}
+
+pub fn decode_message(packet: &[u8]) -> Result<SnmpMessage, BerError> {
+    let mut top = Cursor::new(packet);
+    let msg_bytes = top.expect_tlv(TAG_SEQUENCE)?;
+    let mut c = Cursor::new(msg_bytes);
+
+    let version = decode_signed_int(c.expect_tlv(TAG_INTEGER)?)?;
+    let community = c.expect_tlv(TAG_OCTET_STRING)?.to_vec();
+    let (pdu_type, pdu_bytes) = c.read_tlv()?;
+    let pdu = decode_pdu(pdu_type, pdu_bytes)?;
+
+    Ok(SnmpMessage {
+        version,
+        community,
+        pdu_type: pdu.pdu_type,
+        request_id: pdu.request_id,
+        error_status_or_non_repeaters: pdu.error_status_or_non_repeaters,
+        error_index_or_max_repetitions: pdu.error_index_or_max_repetitions,
+        varbinds: pdu.varbinds,
     })
 }
 

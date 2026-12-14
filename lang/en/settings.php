@@ -1038,9 +1038,17 @@ return [
                 'description' => 'Skip PHP ports polling when handled by Fast Poller',
                 'help' => 'Skip includes/polling/ports.inc.php for devices with a fresh sidecar heartbeat. Automatically falls back to PHP polling if the sidecar stops or goes stale.',
             ],
+            'skip_php_processors' => [
+                'description' => 'Skip PHP processors (CPU) polling when handled by Fast Poller',
+                'help' => 'Skip standard numeric-OID CPU polling in LibreNMS/Modules/Processors.php when the sidecar has a fresh heartbeat. Devices with custom OS pollers or stale heartbeats automatically fall back to PHP.',
+            ],
+            'skip_php_mempools' => [
+                'description' => 'Skip PHP mempools (Memory) polling when handled by Fast Poller',
+                'help' => 'Skip SNMP mempool polling in LibreNMS/Modules/Mempools.php when the sidecar has a fresh heartbeat. Non-SNMP mempools or stale heartbeats automatically fall back to PHP.',
+            ],
             'stale_seconds' => [
                 'description' => 'Sidecar heartbeat stale threshold',
-                'help' => 'Maximum age (in seconds) of a sidecar heartbeat before LibreNMS falls back to standard PHP ports polling.',
+                'help' => 'Maximum age (in seconds) of a sidecar heartbeat before LibreNMS falls back to standard PHP polling.',
             ],
             'redis_prefix' => [
                 'description' => 'Sidecar Redis key prefix',

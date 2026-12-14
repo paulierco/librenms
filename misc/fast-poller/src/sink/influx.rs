@@ -2,7 +2,7 @@
 //! Enables sequential block-compressed time-series ingestion without per-metric RRD random I/O.
 
 use crate::config::TsdbConfig;
-use crate::models::{PingResult, PortSample};
+use crate::models::{MempoolSample, PingResult, PortSample, ProcessorSample};
 use anyhow::{anyhow, Context, Result};
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -71,6 +71,39 @@ pub fn format_port_line(s: &PortSample) -> Option<String> {
     ))
 }
 
+/// Format a `ProcessorSample` as a LibreNMS-compatible `processors` Line Protocol record.
+pub fn format_processor_line(s: &ProcessorSample) -> Option<String> {
+    let usage = s.usage?;
+    if !usage.is_finite() {
+        return None;
+    }
+    Some(format!(
+        "processors,hostname={},processor_type={},processor_index={},processor_id={} usage={usage:.2} {}",
+        escape_tag(&s.hostname),
+        escape_tag(&s.processor_type),
+        escape_tag(&s.processor_index),
+        s.processor_id,
+        s.timestamp
+    ))
+}
+
+/// Format a `MempoolSample` as a LibreNMS-compatible `mempool` Line Protocol record.
+pub fn format_mempool_line(s: &MempoolSample) -> String {
+    format!(
+        "mempool,hostname={},mempool_type={},mempool_class={},mempool_index={},mempool_id={} used={}i,free={}i,total={}i,perc={}i {}",
+        escape_tag(&s.hostname),
+        escape_tag(&s.mempool_type),
+        escape_tag(&s.mempool_class),
+        escape_tag(&s.mempool_index),
+        s.mempool_id,
+        s.used,
+        s.free,
+        s.total,
+        s.perc,
+        s.timestamp
+    )
+}
+
 /// Format a `PingResult` as a LibreNMS-compatible `icmp-perf` Line Protocol record.
 pub fn format_ping_line(p: &PingResult) -> String {
     let mut fields = format!("xmt={}u,rcv={}u,loss={:.2}", p.xmt, p.rcv, p.loss_pct);
@@ -109,6 +142,16 @@ impl TsdbSink {
 
     pub async fn write_ports(&self, samples: &[PortSample]) -> Result<usize> {
         let lines: Vec<String> = samples.iter().filter_map(format_port_line).collect();
+        self.push_lines(&lines).await
+    }
+
+    pub async fn write_processors(&self, samples: &[ProcessorSample]) -> Result<usize> {
+        let lines: Vec<String> = samples.iter().filter_map(format_processor_line).collect();
+        self.push_lines(&lines).await
+    }
+
+    pub async fn write_mempools(&self, samples: &[MempoolSample]) -> Result<usize> {
+        let lines: Vec<String> = samples.iter().map(format_mempool_line).collect();
         self.push_lines(&lines).await
     }
 

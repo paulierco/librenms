@@ -1,17 +1,18 @@
 use flate2::read::GzDecoder;
 use librenms_fast_poller::config::{Config, RrdcachedConfig, TsdbConfig};
 use librenms_fast_poller::models::{
-    compute_dirty_update, counter_delta, DeviceInventory, PingResult, PortInventory, PortSample,
-    SnmpVersion,
+    compute_dirty_update, compute_mempool_usage, compute_processor_usage, counter_delta,
+    DeviceInventory, MempoolInventory, PingResult, PortInventory, PortSample, ProcessorInventory,
+    SnmpV3AuthAlgo, SnmpV3AuthLevel, SnmpV3Credentials, SnmpV3PrivAlgo, SnmpVersion,
 };
-use librenms_fast_poller::sink::influx::TsdbSink;
+use librenms_fast_poller::sink::influx::{format_mempool_line, format_processor_line, TsdbSink};
 use librenms_fast_poller::sink::rrdcached::RrdcachedSink;
 use librenms_fast_poller::snmp::adaptive::{AdaptiveBounds, AdaptiveRegistry};
 use librenms_fast_poller::snmp::ber::{
     decode_message, encode_message, SnmpMessage, SnmpValue, VarBind, PDU_GET_BULK_REQUEST,
     PDU_GET_RESPONSE,
 };
-use librenms_fast_poller::snmp::mock::spawn_mock_agent;
+use librenms_fast_poller::snmp::mock::{spawn_mock_agent, spawn_mock_v3_agent};
 use librenms_fast_poller::snmp::oids;
 use librenms_fast_poller::snmp::SnmpPoller;
 use std::collections::{BTreeMap, HashMap};
@@ -55,12 +56,87 @@ fn make_device(
         target_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         snmp_version: version,
         community: community.to_string(),
+        snmp_v3: None,
         snmp_port,
         timeout_ms: None,
         retries: Some(3),
         poller_group: 0,
         ports_by_index,
+        processors: Vec::new(),
+        all_processors_numeric: true,
+        mempools: Vec::new(),
+        all_mempools_numeric: true,
     })
+}
+
+fn make_processors_and_mempools(
+    device_id: u32,
+) -> (Vec<ProcessorInventory>, Vec<MempoolInventory>) {
+    let procs = vec![
+        ProcessorInventory {
+            processor_id: device_id * 100 + 1,
+            device_id,
+            oid: vec![1, 3, 6, 1, 2, 1, 25, 3, 3, 1, 2, 1],
+            processor_index: "1".into(),
+            processor_type: "hr".into(),
+            processor_descr: "CPU 0".into(),
+            precision: 1,
+        },
+        ProcessorInventory {
+            processor_id: device_id * 100 + 2,
+            device_id,
+            oid: vec![1, 3, 6, 1, 2, 1, 25, 3, 3, 1, 2, 2],
+            processor_index: "2".into(),
+            processor_type: "hr".into(),
+            processor_descr: "CPU 1".into(),
+            precision: -1, // idle-to-busy: 100 - 63 = 37%
+        },
+    ];
+    let mems = vec![
+        MempoolInventory {
+            mempool_id: device_id * 100 + 1,
+            device_id,
+            mempool_index: "1".into(),
+            mempool_type: "hrstorage".into(),
+            mempool_class: "system".into(),
+            precision: 1024,
+            mempool_descr: "Physical memory".into(),
+            prev_total: 8_589_934_592,
+            perc_oid: None,
+            used_oid: Some(vec![1, 3, 6, 1, 2, 1, 25, 2, 3, 1, 6, 1]),
+            free_oid: None,
+            total_oid: Some(vec![1, 3, 6, 1, 2, 1, 25, 2, 3, 1, 5, 1]),
+        },
+        MempoolInventory {
+            mempool_id: device_id * 100 + 2,
+            device_id,
+            mempool_index: "2".into(),
+            mempool_type: "hrstorage".into(),
+            mempool_class: "buffers".into(),
+            precision: 1024,
+            mempool_descr: "Memory buffers".into(),
+            prev_total: 8_589_934_592,
+            perc_oid: None,
+            used_oid: Some(vec![1, 3, 6, 1, 2, 1, 25, 2, 3, 1, 6, 2]),
+            free_oid: None,
+            total_oid: Some(vec![1, 3, 6, 1, 2, 1, 25, 2, 3, 1, 5, 2]),
+        },
+        MempoolInventory {
+            mempool_id: device_id * 100 + 3,
+            device_id,
+            mempool_index: "3".into(),
+            mempool_type: "hrstorage".into(),
+            mempool_class: "cached".into(),
+            precision: 1024,
+            mempool_descr: "Cached memory".into(),
+            prev_total: 8_589_934_592,
+            perc_oid: None,
+            used_oid: Some(vec![1, 3, 6, 1, 2, 1, 25, 2, 3, 1, 6, 3]),
+            free_oid: None,
+            total_oid: Some(vec![1, 3, 6, 1, 2, 1, 25, 2, 3, 1, 5, 3]),
+        },
+    ];
+    (procs, mems)
 }
 
 #[tokio::test]
@@ -390,7 +466,107 @@ async fn snmp_non_increasing_oid_terminates_cleanly() {
 }
 
 #[tokio::test]
-async fn snmp_v3_skipped_and_malformed_ber_never_panics() {
+async fn snmp_v3_auth_priv_end_to_end_ports_processors_and_mempools() {
+    let creds = SnmpV3Credentials {
+        username: "librenms_v3".to_string(),
+        auth_level: SnmpV3AuthLevel::AuthPriv,
+        auth_algo: SnmpV3AuthAlgo::Sha256,
+        auth_pass: "AuthSecretPass123!".to_string(),
+        priv_algo: SnmpV3PrivAlgo::Aes128,
+        priv_pass: "PrivSecretPass456!".to_string(),
+        context_name: String::new(),
+    };
+    let engine_id = vec![0x80, 0x00, 0x1f, 0x88, 0x80, 0x11, 0x22, 0x33, 0x44];
+    let (snmp_port, agent_handle) = spawn_mock_v3_agent(10, creds.clone(), engine_id).await;
+
+    let base = make_device(
+        55,
+        "core-v3.example.net",
+        SnmpVersion::V3,
+        "",
+        snmp_port,
+        10,
+    );
+    let (procs, mems) = make_processors_and_mempools(55);
+    let mut dev = (*base).clone();
+    dev.snmp_v3 = Some(creds);
+    dev.processors = procs;
+    dev.mempools = mems;
+    let dev = Arc::new(dev);
+
+    let adaptive = Arc::new(AdaptiveRegistry::new(AdaptiveBounds {
+        initial_max_repeaters: 20,
+        min_max_repeaters: 5,
+        max_max_repeaters: 64,
+        min_timeout_ms: 500,
+        max_timeout_ms: 3000,
+    }));
+    let poller = Arc::new(SnmpPoller::new(adaptive, 4, 2 * 1024 * 1024, 2));
+
+    // Round 1: performs RFC 3414 engine discovery + authPriv polls for ports, CPUs, mempools
+    let out1 = poller.poll_device(&dev).await;
+    assert!(out1.error.is_none(), "SNMPv3 poll failed: {:?}", out1.error);
+    assert_eq!(out1.samples.len(), 10);
+    assert_eq!(out1.processor_samples.len(), 2);
+    assert!(out1.processors_complete);
+    assert_eq!(out1.processor_samples[0].usage, Some(37.0));
+    assert_eq!(out1.processor_samples[1].usage, Some(37.0)); // 100 - 63 (negative precision)
+
+    assert_eq!(out1.mempool_samples.len(), 3);
+    assert!(out1.mempools_complete);
+    let sys = out1
+        .mempool_samples
+        .iter()
+        .find(|m| m.mempool_class == "system")
+        .unwrap();
+    // 5 GiB raw used - 1 GiB buffers - 1 GiB cached = 3 GiB adjusted used out of 8 GiB = 38%
+    assert_eq!(sys.total, 8_589_934_592);
+    assert_eq!(sys.used, 3_221_225_472);
+    assert_eq!(sys.free, 5_368_709_120);
+    assert_eq!(sys.perc, 38);
+
+    // Verify line protocol & RRD formatting for CPU and mempool
+    let proc_lp = format_processor_line(&out1.processor_samples[0]).unwrap();
+    assert!(proc_lp.starts_with(
+        "processors,hostname=core-v3.example.net,processor_type=hr,processor_index=1,processor_id=5501 usage=37.00 "
+    ));
+    let mem_lp = format_mempool_line(sys);
+    assert!(mem_lp.contains("mempool,hostname=core-v3.example.net,mempool_type=hrstorage,mempool_class=system,mempool_index=1"));
+    assert!(mem_lp.contains("used=3221225472i,free=5368709120i,total=8589934592i,perc=38i"));
+
+    // Round 2: reuses cached engineID + localized Kul (fewer packets than round 1)
+    let out2 = poller.poll_device(&dev).await;
+    assert!(out2.error.is_none());
+    assert_eq!(out2.samples.len(), 10);
+    assert!(
+        out2.packets_sent < out1.packets_sent,
+        "cached SNMPv3 engine state must skip discovery on round 2"
+    );
+
+    agent_handle.abort();
+}
+
+#[test]
+fn processor_and_mempool_math_matches_librenms() {
+    assert_eq!(compute_processor_usage(42.0, 1), 42.0);
+    assert_eq!(compute_processor_usage(425.0, 10), 42.5);
+    assert_eq!(compute_processor_usage(25.0, -1), 75.0);
+
+    // Mempool with total + used only (KiB precision = 1024)
+    let (total, used, free, perc) =
+        compute_mempool_usage(Some(2048.0), Some(8192.0), None, None, 0, 1024).unwrap();
+    assert_eq!(total, 8_388_608);
+    assert_eq!(used, 2_097_152);
+    assert_eq!(free, 6_291_456);
+    assert_eq!(perc, 25);
+
+    // Percent-only mempool (no total OID, no previous total -> total = 100)
+    let (t2, u2, f2, p2) = compute_mempool_usage(None, None, None, Some(64.0), 0, 1).unwrap();
+    assert_eq!((t2, u2, f2, p2), (100, 64, 36, 64));
+}
+
+#[tokio::test]
+async fn snmp_v3_missing_creds_and_malformed_ber_never_panic() {
     let dev = make_device(44, "v3-rtr.lab", SnmpVersion::V3, "", 161, 2);
     let adaptive = Arc::new(AdaptiveRegistry::new(AdaptiveBounds {
         initial_max_repeaters: 20,

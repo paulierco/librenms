@@ -51,6 +51,10 @@ pub struct PollingConfig {
     pub icmp_interval_secs: u64,
     pub icmp_count: u16,
     pub icmp_timeout_ms: u64,
+    pub poll_ports: bool,
+    pub poll_processors: bool,
+    pub poll_mempools: bool,
+    pub max_oids_per_get: usize,
     pub only_active_ports: bool,
     pub initial_max_repeaters: u16,
     pub min_max_repeaters: u16,
@@ -67,6 +71,10 @@ impl Default for PollingConfig {
             icmp_interval_secs: 15,
             icmp_count: 3,
             icmp_timeout_ms: 1000,
+            poll_ports: true,
+            poll_processors: true,
+            poll_mempools: true,
+            max_oids_per_get: 20,
             only_active_ports: false,
             initial_max_repeaters: 40,
             min_max_repeaters: 5,
@@ -86,6 +94,9 @@ pub struct DatabaseConfig {
     pub write_back_enabled: bool,
     pub write_batch_size: usize,
     pub metadata_changes_only: bool,
+    /// Optional Laravel `APP_KEY` (e.g. `base64:...`) used to decrypt `secrets.data` on
+    /// LibreNMS installations using `device_polling_methods` + `secrets`.
+    pub app_key: String,
 }
 
 impl Default for DatabaseConfig {
@@ -96,6 +107,7 @@ impl Default for DatabaseConfig {
             write_back_enabled: false,
             write_batch_size: 500,
             metadata_changes_only: true,
+            app_key: String::new(),
         }
     }
 }
@@ -187,6 +199,12 @@ impl Config {
         if let Ok(token) = std::env::var("LIBRENMS_TSDB_TOKEN") {
             if !token.is_empty() {
                 cfg.tsdb.token = token;
+            }
+        }
+        if let Ok(app_key) = std::env::var("LIBRENMS_APP_KEY").or_else(|_| std::env::var("APP_KEY"))
+        {
+            if !app_key.is_empty() {
+                cfg.database.app_key = app_key;
             }
         }
 

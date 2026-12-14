@@ -1,14 +1,16 @@
 # Rust Fast Poller Sidecar (`librenms-fast-poller`)
 
-`misc/fast-poller/` contains an optional Rust sidecar daemon that offloads high-frequency **SNMP interface polling** (`IF-MIB` / `ifXTable`) and **ICMP ping sweeps** from PHP workers and `snmpbulkwalk`/`fping` subprocesses.
+`misc/fast-poller/` contains an optional Rust sidecar daemon that offloads high-frequency **SNMP interface polling** (`IF-MIB` / `ifXTable`), **CPU (`processors`)**, **Memory (`mempools`)**, and **ICMP ping sweeps** from PHP workers and `snmpbulkwalk`/`snmpget`/`fping` subprocesses.
 
 ## Why Use It
 
-- **Zero subprocess forks / zero MIB parsing:** Pure-Rust ASN.1 BER SNMPv2c/v1 encoder/decoder with static numeric OIDs over non-blocking Tokio UDP sockets.
+- **Zero subprocess forks / zero MIB parsing:** Pure-Rust ASN.1 BER **SNMPv3 (USM) / SNMPv2c / SNMPv1** encoder/decoder over non-blocking Tokio UDP sockets.
+- **Full SNMPv3 USM support:** RFC 3414 engine discovery & localized-key caching (`noAuthNoPriv`, `authNoPriv`, `authPriv` with `MD5`/`SHA`/`SHA-224`/`SHA-256`/`SHA-384`/`SHA-512` and `DES`/`AES-128`/`AES-192`/`AES-256`/`AES-192-C`/`AES-256-C`). Supports both classic `devices` credential columns and modern `device_polling_methods` + Laravel-encrypted `secrets` (via `database.app_key` or `LIBRENMS_APP_KEY`).
+- **Ports + CPU + Memory in one async sweep:** Walks interface tables with adaptive multi-column `GETBULK`, then batches discovered numeric `processors` and `mempools` OIDs over the same socket (including LibreNMS `processor_precision` scaling and Linux `system - buffers - cached` available-memory calculation).
 - **Adaptive per-device `GETBULK`:** Tracks live EWMA RTT and automatically adjusts `max-repetitions` and timeouts per device (backing off on `tooBig` or timeout, ramping up on fast clean responses).
 - **Single-socket async ICMP sweep:** Sweeps thousands of IPv4 devices concurrently on a 15-second cadence over one non-blocking socket (`CAP_NET_RAW` or unprivileged `ping_group_range`) and marks dead devices so SNMP skips them immediately.
-- **Decoupled storage:** Batches pipelined `UPDATE` calls to `rrdcached` (`port-id{id}.rrd` 15-DS + `icmp-perf.rrd` 5-DS), pushes gzip-compressed Line Protocol batches to VictoriaMetrics / InfluxDB v2, and optionally writes dirty-only multi-row SQL upserts to MariaDB.
-- **Fail-safe LibreNMS integration:** Off by default. When enabled, LibreNMS skips `includes/polling/ports.inc.php` only if the sidecar has published a fresh heartbeat within `fast_poller.stale_seconds`; if the sidecar stops, LibreNMS automatically falls back to standard PHP ports polling.
+- **Decoupled storage:** Batches pipelined `UPDATE` calls to `rrdcached` (`port-id{id}.rrd`, `processor-{type}-{index}.rrd`, `mempool-{type}-{class}-{index}.rrd`, `icmp-perf.rrd`), pushes gzip-compressed Line Protocol batches to VictoriaMetrics / InfluxDB v2, and optionally writes batched dirty-only updates back to MariaDB.
+- **Fail-safe LibreNMS integration:** Off by default. When enabled, LibreNMS skips PHP polling for `ports`, `processors`, and/or `mempools` only if the sidecar published a fresh heartbeat within `fast_poller.stale_seconds`; if the sidecar stops or a device has custom non-numeric OS pollers, LibreNMS automatically falls back to standard PHP polling.
 
 ## Build & Verify
 
@@ -18,7 +20,7 @@ cargo test
 cargo build --release
 ```
 
-Run the built-in local UDP benchmark (spawns local mock SNMPv2c switches):
+Run the built-in local UDP benchmark (spawns local mock switches with ports, CPUs, and mempools):
 
 ```bash
 ./target/release/librenms-fast-poller bench-mock --devices 100 --ports-per-device 48 --concurrency 128 --rounds 3
@@ -32,7 +34,7 @@ Run the built-in local UDP benchmark (spawns local mock SNMPv2c switches):
    sudo mkdir -p /etc/librenms-fast-poller
    sudo cp misc/fast-poller/config.example.toml /etc/librenms-fast-poller/config.toml
    ```
-2. Edit `/etc/librenms-fast-poller/config.toml` (keep `general.dry_run = true` initially) and run a single test cycle:
+2. Edit `/etc/librenms-fast-poller/config.toml` (keep `general.dry_run = true` initially; set `database.app_key` or `LIBRENMS_APP_KEY` if your LibreNMS uses the encrypted `secrets` table) and run a single test cycle:
    ```bash
    /usr/local/bin/librenms-fast-poller poll-once --config /etc/librenms-fast-poller/config.toml
    ```
@@ -42,8 +44,10 @@ Run the built-in local UDP benchmark (spawns local mock SNMPv2c switches):
    sudo systemctl daemon-reload
    sudo systemctl enable --now librenms-fast-poller
    ```
-4. Once heartbeats are confirmed in Redis, optionally let LibreNMS skip duplicate PHP `ports` polling:
+4. Once heartbeats are confirmed in Redis, optionally let LibreNMS skip duplicate PHP polling per module:
    ```bash
    ./lnms config:set fast_poller.enable true
    ./lnms config:set fast_poller.skip_php_ports true
+   ./lnms config:set fast_poller.skip_php_processors true
+   ./lnms config:set fast_poller.skip_php_mempools true
    ```

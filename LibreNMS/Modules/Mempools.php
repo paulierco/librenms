@@ -41,6 +41,7 @@ use LibreNMS\Interfaces\Polling\MempoolsPolling;
 use LibreNMS\Interfaces\RemovesMethodData;
 use LibreNMS\OS;
 use LibreNMS\RRD\RrdDefinition;
+use LibreNMS\Util\FastPoller;
 use LibreNMS\Util\Number;
 
 class Mempools implements Module, RemovesMethodData
@@ -116,9 +117,20 @@ class Mempools implements Module, RemovesMethodData
      */
     public function poll(OS $os, WriteInterface $datastore): void
     {
+        $deviceMempools = $os->getDevice()->mempools;
+        if (
+            $deviceMempools->isNotEmpty()
+            && $deviceMempools->every(fn (Mempool $mempool): bool => $mempool->polling_method === PollingMethodType::Snmp)
+            && FastPoller::shouldSkipPhpMempools($os->getDeviceId())
+        ) {
+            Log::info('Skipping PHP mempools polling: freshly handled by librenms-fast-poller');
+
+            return;
+        }
+
         $polled = new EloquentCollection;
 
-        foreach ($os->getDevice()->mempools->groupBy(fn (Mempool $mempool): string => $mempool->polling_method->value) as $type => $mempools) {
+        foreach ($deviceMempools->groupBy(fn (Mempool $mempool): string => $mempool->polling_method->value) as $type => $mempools) {
             $source = $os->dataSource(PollingMethodType::from($type), MempoolsPolling::class);
             if ($source !== null) {
                 $polled = $polled->merge($source->pollMempools($mempools));

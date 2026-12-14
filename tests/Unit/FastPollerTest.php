@@ -101,4 +101,34 @@ final class FastPollerTest extends TestCase
 
         $this->assertTrue(FastPoller::isIcmpDown(7, $now));
     }
+
+    public function testFreshRedisHeartbeatSkipsPhpProcessorsAndMempools(): void
+    {
+        LibrenmsConfig::set('fast_poller.enable', true);
+        LibrenmsConfig::set('fast_poller.skip_php_processors', true);
+        LibrenmsConfig::set('fast_poller.skip_php_mempools', true);
+        LibrenmsConfig::set('fast_poller.stale_seconds', 180);
+        LibrenmsConfig::set('fast_poller.redis_prefix', 'librenms:fastpoller');
+
+        $now = 1_750_000_000;
+        $seenKeys = [];
+        FastPoller::setTestReaders(function (string $key, string $field) use (&$seenKeys, $now): string {
+            $seenKeys[] = "$key:$field";
+
+            return (string) ($now - 30);
+        });
+
+        $this->assertTrue(FastPoller::shouldSkipPhpProcessors(42, $now));
+        $this->assertTrue(FastPoller::shouldSkipPhpMempools(42, $now));
+        $this->assertSame([
+            'librenms:fastpoller:device:42:processors:ts',
+            'librenms:fastpoller:device:42:mempools:ts',
+        ], $seenKeys);
+
+        // Disabled toggles must always fall back to standard PHP polling
+        LibrenmsConfig::set('fast_poller.skip_php_processors', false);
+        LibrenmsConfig::set('fast_poller.skip_php_mempools', false);
+        $this->assertFalse(FastPoller::shouldSkipPhpProcessors(42, $now));
+        $this->assertFalse(FastPoller::shouldSkipPhpMempools(42, $now));
+    }
 }
