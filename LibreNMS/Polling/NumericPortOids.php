@@ -8,7 +8,9 @@ use App\Models\Device;
 use LibreNMS\Data\Source\Snmp\SnmpQueryOptions;
 use LibreNMS\Enum\SnmpOidOutput;
 use LibreNMS\Enum\SnmpQuickPrint;
+use LibreNMS\Enum\SnmpStringOutput;
 use LibreNMS\Util\Mac;
+use LibreNMS\Util\StringHelpers;
 use SnmpQuery;
 
 /**
@@ -142,6 +144,12 @@ final class NumericPortOids
         1 => 'unknown',
         2 => 'halfDuplex',
         3 => 'fullDuplex',
+    ];
+
+    /** @var array<int, string> */
+    private const array LINK_TRAP_ENUM = [
+        1 => 'enabled',
+        2 => 'disabled',
     ];
 
     /** @var array<int, string> */
@@ -441,10 +449,20 @@ final class NumericPortOids
         297 => 'ieee8021axDrni',
         298 => 'ax25',
         299 => 'ieee19061nanocom',
+        300 => 'cpri',
+        301 => 'omni',
+        302 => 'roe',
+        303 => 'p2pOverLan',
+        304 => 'docsCableScte25d1FwdOob',
+        305 => 'docsCableScte25d1RetOob',
+        306 => 'docsCableScte25d2MacOob',
+        307 => 'lora',
+        308 => 'lorawan',
+        309 => 'waysideOsc',
     ];
 
     /**
-     * Walk a supported port OID using `-m "" -On` and merge decoded fields into `$portStats`.
+     * Walk a supported port OID using `-m "" -On -Ox` and merge decoded fields into `$portStats`.
      *
      * @param  array<int|string, array<string, mixed>>  $portStats
      * @return array<int|string, array<string, mixed>>
@@ -456,14 +474,19 @@ final class NumericPortOids
             return $portStats;
         }
 
-        $query = SnmpQuery::device($device)->options(self::zeroMibOptions($allowUnordered));
+        $os = $device->os ?: 'generic';
+        $options = self::zeroMibOptions($allowUnordered, hexStrings: true)
+            ->createPerWalkInstance($os, $oidName)
+            ->createPerWalkInstance($os, "IF-MIB::$oidName");
+
+        $query = SnmpQuery::device($device)->options($options);
         $values = $query->walk($numericOid)->values();
 
-        return self::mergeNumericValues($values, $portStats);
+        return self::mergeNumericValues($values, $portStats, hexStrings: true);
     }
 
     /**
-     * Fetch multiple supported port OIDs for a single `ifIndex` using `-m "" -On`.
+     * Fetch multiple supported port OIDs for a single `ifIndex` using `-m "" -On -Ox`.
      *
      * @param  string[]  $oidNames
      * @param  array<int|string, array<string, mixed>>  $portStats
@@ -484,11 +507,11 @@ final class NumericPortOids
         }
 
         $values = SnmpQuery::device($device)
-            ->options(self::zeroMibOptions(false))
+            ->options(self::zeroMibOptions(false, hexStrings: true))
             ->get($numericOids)
             ->values();
 
-        return self::mergeNumericValues($values, $portStats);
+        return self::mergeNumericValues($values, $portStats, hexStrings: true);
     }
 
     /**
@@ -498,7 +521,7 @@ final class NumericPortOids
      * @param  array<int|string, array<string, mixed>>  $portStats
      * @return array<int|string, array<string, mixed>>
      */
-    public static function mergeNumericValues(array $numericValues, array $portStats): array
+    public static function mergeNumericValues(array $numericValues, array $portStats, bool $hexStrings = false): array
     {
         foreach ($numericValues as $oid => $rawValue) {
             $normalized = str_starts_with($oid, '.') ? $oid : ".$oid";
@@ -519,13 +542,13 @@ final class NumericPortOids
             }
 
             $ifIndex = (int) $indexStr;
-            $portStats[$ifIndex][$field] = self::decodeValue($field, (string) $rawValue);
+            $portStats[$ifIndex][$field] = self::decodeValue($field, (string) $rawValue, $hexStrings);
         }
 
         return $portStats;
     }
 
-    public static function decodeValue(string $field, string $value): string
+    public static function decodeValue(string $field, string $value, bool $hexStrings = false): string
     {
         $trimmed = trim($value);
 
@@ -536,6 +559,9 @@ final class NumericPortOids
             'ifConnectorPresent', 'ifPromiscuousMode' => ctype_digit($trimmed)
                 ? (self::TRUTH_VALUE_ENUM[(int) $trimmed] ?? $trimmed)
                 : $trimmed,
+            'ifLinkUpDownTrapEnable' => ctype_digit($trimmed)
+                ? (self::LINK_TRAP_ENUM[(int) $trimmed] ?? $trimmed)
+                : $trimmed,
             'dot3StatsDuplexStatus' => ctype_digit($trimmed)
                 ? (self::DUPLEX_STATUS_ENUM[(int) $trimmed] ?? $trimmed)
                 : $trimmed,
@@ -543,6 +569,7 @@ final class NumericPortOids
                 ? (self::IANA_IF_TYPE_ENUM[(int) $trimmed] ?? $trimmed)
                 : $trimmed,
             'ifPhysAddress' => self::decodePhysAddress($trimmed),
+            'ifDescr', 'ifName', 'ifAlias' => self::decodeTextString($trimmed, $hexStrings),
             default => self::stripOuterQuotes($trimmed),
         };
     }
@@ -559,6 +586,29 @@ final class NumericPortOids
         return $mac->isValid() ? $mac->readable() : $unwrapped;
     }
 
+    private static function decodeTextString(string $trimmed, bool $hexStrings): string
+    {
+        $explicitHex = preg_match('/^Hex-STRING:\s*/i', $trimmed) === 1;
+        $candidate = $explicitHex ? (preg_replace('/^Hex-STRING:\s*/i', '', $trimmed) ?? $trimmed) : $trimmed;
+        $candidate = self::stripOuterQuotes(trim($candidate));
+
+        if (($hexStrings || $explicitHex) && $candidate !== '') {
+            $compact = preg_replace('/\s+/', '', $candidate) ?? '';
+            if (strlen($compact) % 2 === 0 && ctype_xdigit($compact)) {
+                $binary = hex2bin($compact);
+                if ($binary !== false) {
+                    $cleaned = rtrim($binary, "\0");
+
+                    return StringHelpers::isValidUtf8($cleaned)
+                        ? $cleaned
+                        : (StringHelpers::inferEncoding($cleaned) ?? $cleaned);
+                }
+            }
+        }
+
+        return self::stripOuterQuotes($trimmed);
+    }
+
     private static function stripOuterQuotes(string $value): string
     {
         if (strlen($value) >= 2 && str_starts_with($value, '"') && str_ends_with($value, '"')) {
@@ -568,7 +618,7 @@ final class NumericPortOids
         return $value;
     }
 
-    private static function zeroMibOptions(bool $allowUnordered): SnmpQueryOptions
+    private static function zeroMibOptions(bool $allowUnordered, bool $hexStrings = true): SnmpQueryOptions
     {
         return new SnmpQueryOptions(
             mibs: [],
@@ -578,6 +628,7 @@ final class NumericPortOids
             numericEnums: true,
             numericTimeticks: true,
             printUnits: false,
+            stringFormat: $hexStrings ? SnmpStringOutput::Hex : SnmpStringOutput::Guess,
             quickPrint: SnmpQuickPrint::Equals,
         );
     }

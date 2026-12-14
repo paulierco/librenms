@@ -17,6 +17,7 @@ use LibreNMS\Data\Source\Snmp\SnmpResponse;
 use LibreNMS\Enum\PollingMethodType;
 use LibreNMS\Enum\SecretType;
 use LibreNMS\Enum\SnmpOidOutput;
+use LibreNMS\Enum\SnmpStringOutput;
 use LibreNMS\Polling\Method\Config\SnmpConfig;
 use LibreNMS\Polling\Method\Methods\SnmpPollingMethod;
 use LibreNMS\Polling\NumericPortOids;
@@ -151,5 +152,86 @@ final class NumericPortOidsTest extends TestCase
         $this->assertSame('fullDuplex', $p['dot3StatsDuplexStatus']);
         $this->assertSame('200', $p['dot1qPvid']);
         $this->assertCount(12, $p);
+    }
+
+    public function testDecodesExtendedIanaTypesLinkTrapHexStringsAndEdgeMacs(): void
+    {
+        // Extended IANAifType 300..309 and ifLinkUpDownTrapEnable
+        $this->assertSame('cpri', NumericPortOids::decodeValue('ifType', '300'));
+        $this->assertSame('lorawan', NumericPortOids::decodeValue('ifType', '308'));
+        $this->assertSame('waysideOsc', NumericPortOids::decodeValue('ifType', '309'));
+        $this->assertSame('enabled', NumericPortOids::decodeValue('ifLinkUpDownTrapEnable', '1'));
+        $this->assertSame('disabled', NumericPortOids::decodeValue('ifLinkUpDownTrapEnable', '2'));
+
+        // Lossless hex mode (-Ox): printable MAC with leading/trailing space + quotes stays intact
+        $this->assertSame('20:61:62:63:64:20', NumericPortOids::decodeValue('ifPhysAddress', '20 61 62 63 64 20', hexStrings: true));
+        $this->assertSame('22:5c:20:0a:0d:22', NumericPortOids::decodeValue('ifPhysAddress', '22 5C 20 0A 0D 22', hexStrings: true));
+
+        // Lossless hex mode (-Ox): UTF-8, trailing NUL, and multi-line hex strings decode cleanly
+        $utf8Hex = '55 70 6C 69 6E 6B 20 C3 A9 00'; // "Uplink é\0"
+        $this->assertSame('Uplink é', NumericPortOids::decodeValue('ifAlias', $utf8Hex, hexStrings: true));
+        $this->assertSame('Uplink é', NumericPortOids::decodeValue('ifAlias', "Hex-STRING: $utf8Hex"));
+        $this->assertSame('Gi1/0/1', NumericPortOids::decodeValue('ifName', '47 69 31 2F 30 2F 31', hexStrings: true));
+        $this->assertSame('', NumericPortOids::decodeValue('ifAlias', '', hexStrings: true));
+        // Plain-string mode (hexStrings=false) never misinterprets valid-hex ASCII names like "dead"
+        $this->assertSame('dead', NumericPortOids::decodeValue('ifDescr', 'dead'));
+    }
+
+    public function testNoMibsForcesNumericOidFormatAndParseCliHandlesEmptyMibFlag(): void
+    {
+        $capturedOptions = null;
+        $mockBackend = $this->createStub(SnmpBackendInterface::class);
+        $mockBackend->method('get')->willReturnCallback(
+            function (string $target, array $oids, SnmpConfig $config, SnmpQueryOptions $options) use (&$capturedOptions): SnmpResponse {
+                $capturedOptions = clone $options;
+
+                return new SnmpResponse(['.1.3.6.1.2.1.1.3.0' => '12345']);
+            }
+        );
+
+        $device = $this->makeDeviceWithSnmpConfig();
+        new SnmpQueryBuilder($mockBackend)->device($device)->noMibs()->get('.1.3.6.1.2.1.1.3.0');
+
+        $this->assertInstanceOf(SnmpQueryOptions::class, $capturedOptions);
+        $this->assertSame([], $capturedOptions->mibs);
+        $this->assertSame([], $capturedOptions->mibDirs);
+        $this->assertSame(SnmpOidOutput::Numeric, $capturedOptions->oidFormat);
+
+        // NetSnmpOptions::parseCli must treat `-m ""` as empty MIB list rather than keeping defaults
+        $parsed = new NetSnmpOptions()->parseCli(['-m', '', '-M', ''], new SnmpQueryOptions);
+        $this->assertSame([], $parsed->mibs);
+        $this->assertSame([], $parsed->mibDirs);
+    }
+
+    public function testWalkAppliesOsUnorderedAndNoBulkOverridesAndUsesHexStrings(): void
+    {
+        $capturedOptions = null;
+        $mockBackend = $this->createStub(SnmpBackendInterface::class);
+        $mockBackend->method('walk')->willReturnCallback(
+            function (string $target, string $oid, SnmpConfig $config, SnmpQueryOptions $options) use (&$capturedOptions): SnmpResponse {
+                $capturedOptions = clone $options;
+
+                return new SnmpResponse([
+                    '.1.3.6.1.2.1.2.2.1.2.1' => '47 69 30 2F 31',
+                ]);
+            }
+        );
+
+        $this->app->instance(SnmpBackendInterface::class, $mockBackend);
+
+        $device = $this->makeDeviceWithSnmpConfig();
+        $device->os = 'custom_numeric_test_os';
+        LibrenmsConfig::set('os.custom_numeric_test_os.oids.unordered', ['IF-MIB::ifDescr']);
+        LibrenmsConfig::set('os.custom_numeric_test_os.oids.no_bulk', ['ifDescr']);
+
+        $stats = NumericPortOids::walk($device, 'ifDescr', []);
+
+        $this->assertInstanceOf(SnmpQueryOptions::class, $capturedOptions);
+        $this->assertSame([], $capturedOptions->mibs);
+        $this->assertSame(SnmpOidOutput::Numeric, $capturedOptions->oidFormat);
+        $this->assertSame(SnmpStringOutput::Hex, $capturedOptions->stringFormat);
+        $this->assertTrue($capturedOptions->tolerateUnorderedIndexes);
+        $this->assertFalse($capturedOptions->allowBulk);
+        $this->assertSame('Gi0/1', $stats[1]['ifDescr']);
     }
 }

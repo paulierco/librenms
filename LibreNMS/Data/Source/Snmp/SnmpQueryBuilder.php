@@ -145,6 +145,7 @@ class SnmpQueryBuilder implements SnmpQueryInterface
     {
         $this->options->mibs = [];
         $this->options->mibDirs = [];
+        $this->options->oidFormat = SnmpOidOutput::Numeric;
 
         return $this;
     }
