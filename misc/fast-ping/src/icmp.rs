@@ -7,6 +7,7 @@ use anyhow::{anyhow, Result};
 use dashmap::DashMap;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -93,6 +94,22 @@ pub fn parse_icmpv6_echo_reply(buf: &[u8]) -> Option<(u16, u16)> {
     let ident = u16::from_be_bytes([buf[4], buf[5]]);
     let seq = u16::from_be_bytes([buf[6], buf[7]]);
     Some((ident, seq))
+}
+
+/// Group target indices by unique IP so devices sharing a NAT/overwrite IP receive fan-out RTT
+/// without overwriting each other in the inflight map.
+pub fn group_indices_by_ip<T: Copy + Eq + Hash>(ips: &[T]) -> Vec<(T, Vec<usize>)> {
+    let mut index_by_ip: HashMap<T, usize> = HashMap::with_capacity(ips.len());
+    let mut groups: Vec<(T, Vec<usize>)> = Vec::with_capacity(ips.len());
+    for (idx, &ip) in ips.iter().enumerate() {
+        if let Some(&g_idx) = index_by_ip.get(&ip) {
+            groups[g_idx].1.push(idx);
+        } else {
+            index_by_ip.insert(ip, groups.len());
+            groups.push((ip, vec![idx]));
+        }
+    }
+    groups
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -199,7 +216,10 @@ impl DualStackPinger {
         let async_fd = Arc::new(unsafe { AsyncFd::register(sock)? });
 
         let base_ident: u16 = (std::process::id() as u16) ^ 0x5049;
-        let inflight: Arc<DashMap<(Ipv4Addr, u16), (usize, Instant)>> = Arc::new(DashMap::new());
+        let ips: Vec<Ipv4Addr> = targets.iter().map(|(_, ip)| *ip).collect();
+        let grouped = group_indices_by_ip(&ips);
+        let inflight: Arc<DashMap<(Ipv4Addr, u16), (Vec<usize>, Instant)>> =
+            Arc::new(DashMap::new());
         let rtts: Arc<DashMap<usize, Vec<f64>>> = Arc::new(DashMap::new());
 
         let rx_fd = Arc::clone(&async_fd);
@@ -224,13 +244,13 @@ impl DualStackPinger {
                                 {
                                     let ident_ok = !includes_ip_header || ident == base_ident;
                                     if ident_ok {
-                                        if let Some((_, (idx, sent_at))) =
+                                        if let Some((_, (dev_indices, sent_at))) =
                                             rx_inflight.remove(&(src_ip, seq))
                                         {
-                                            rx_rtts
-                                                .entry(idx)
-                                                .or_default()
-                                                .push(sent_at.elapsed().as_secs_f64() * 1000.0);
+                                            let rtt_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
+                                            for idx in dev_indices {
+                                                rx_rtts.entry(idx).or_default().push(rtt_ms);
+                                            }
                                         }
                                     }
                                 }
@@ -254,11 +274,12 @@ impl DualStackPinger {
         for round in 0..self.count {
             let seq = round + 1;
             let pkt = build_icmpv4_echo_request(base_ident, seq);
-            for (idx, (_, ip)) in targets.iter().enumerate() {
+            for (ip, dev_indices) in &grouped {
                 let _permit = sem.acquire().await?;
-                inflight.insert((*ip, seq), (idx, Instant::now()));
+                inflight.insert((*ip, seq), (dev_indices.clone(), Instant::now()));
                 let dest = SocketAddr::V4(SocketAddrV4::new(*ip, 0));
                 if let Err(e) = send_nonblocking(&async_fd, &pkt, &dest).await {
+                    inflight.remove(&(*ip, seq));
                     warn!("ICMPv4 send to {ip} failed: {e}");
                 }
             }
@@ -290,7 +311,10 @@ impl DualStackPinger {
         let async_fd = Arc::new(unsafe { AsyncFd::register(sock)? });
 
         let base_ident: u16 = (std::process::id() as u16) ^ 0x5036;
-        let inflight: Arc<DashMap<(Ipv6Addr, u16), (usize, Instant)>> = Arc::new(DashMap::new());
+        let ips: Vec<Ipv6Addr> = targets.iter().map(|(_, ip)| *ip).collect();
+        let grouped = group_indices_by_ip(&ips);
+        let inflight: Arc<DashMap<(Ipv6Addr, u16), (Vec<usize>, Instant)>> =
+            Arc::new(DashMap::new());
         let rtts: Arc<DashMap<usize, Vec<f64>>> = Arc::new(DashMap::new());
 
         let rx_fd = Arc::clone(&async_fd);
@@ -313,13 +337,13 @@ impl DualStackPinger {
                                 if let Some((ident, seq)) = parse_icmpv6_echo_reply(bytes) {
                                     let ident_ok = !check_ident || ident == base_ident;
                                     if ident_ok {
-                                        if let Some((_, (idx, sent_at))) =
+                                        if let Some((_, (dev_indices, sent_at))) =
                                             rx_inflight.remove(&(src_ip, seq))
                                         {
-                                            rx_rtts
-                                                .entry(idx)
-                                                .or_default()
-                                                .push(sent_at.elapsed().as_secs_f64() * 1000.0);
+                                            let rtt_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
+                                            for idx in dev_indices {
+                                                rx_rtts.entry(idx).or_default().push(rtt_ms);
+                                            }
                                         }
                                     }
                                 }
@@ -343,11 +367,12 @@ impl DualStackPinger {
         for round in 0..self.count {
             let seq = round + 1;
             let pkt = build_icmpv6_echo_request(base_ident, seq);
-            for (idx, (_, ip)) in targets.iter().enumerate() {
+            for (ip, dev_indices) in &grouped {
                 let _permit = sem.acquire().await?;
-                inflight.insert((*ip, seq), (idx, Instant::now()));
+                inflight.insert((*ip, seq), (dev_indices.clone(), Instant::now()));
                 let dest = SocketAddr::V6(SocketAddrV6::new(*ip, 0, 0, 0));
                 if let Err(e) = send_nonblocking(&async_fd, &pkt, &dest).await {
+                    inflight.remove(&(*ip, seq));
                     warn!("ICMPv6 send to {ip} failed: {e}");
                 }
             }
@@ -458,5 +483,15 @@ mod tests {
         let mut v6_rep = v6_req;
         v6_rep[0] = ICMPV6_ECHO_REPLY;
         assert_eq!(parse_icmpv6_echo_reply(&v6_rep), Some((0xABCD, 9)));
+    }
+
+    #[test]
+    fn shared_ip_grouping_preserves_all_devices() {
+        let ip1 = Ipv4Addr::new(192, 0, 2, 10);
+        let ip2 = Ipv4Addr::new(192, 0, 2, 20);
+        let grouped = group_indices_by_ip(&[ip1, ip2, ip1]);
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0], (ip1, vec![0, 2]));
+        assert_eq!(grouped[1], (ip2, vec![1]));
     }
 }
