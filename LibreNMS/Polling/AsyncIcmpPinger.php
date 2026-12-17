@@ -100,6 +100,8 @@ final class AsyncIcmpPinger
         $sweepNonce = random_int(1, 0x7FFFFFFF);
         /** @var array<string, float> $sentAt */
         $sentAt = [];
+        /** @var array<int, int> $sentPerDevice */
+        $sentPerDevice = [];
         /** @var array<int, list<float>> $rtts */
         $rtts = [];
 
@@ -155,6 +157,7 @@ final class AsyncIcmpPinger
                 $ok = @socket_sendto($sock, $pkt, strlen($pkt), 0, $t['ip'], 0);
                 if ($ok !== false) {
                     $sentAt["{$did}:{$round}"] = $now;
+                    $sentPerDevice[$did] = ($sentPerDevice[$did] ?? 0) + 1;
                 }
                 $sentInBurst++;
                 if ($sentInBurst >= $burst) {
@@ -195,19 +198,24 @@ final class AsyncIcmpPinger
         $results = [];
         foreach ($targets as $t) {
             $did = $t['device_id'];
+            $xmt = $sentPerDevice[$did] ?? 0;
+            // Local socket/send failure (0 packets transmitted) is unknown — never publish false DOWN
+            if ($xmt <= 0) {
+                continue;
+            }
             $samples = $rtts[$did] ?? [];
-            $rcv = count($samples);
+            $rcv = min($xmt, count($samples));
             $up = $rcv > 0;
-            $lossPct = (($count - $rcv) / $count) * 100.0;
+            $lossPct = (($xmt - $rcv) / $xmt) * 100.0;
             $results[] = [
                 'device_id' => $did,
                 'hostname' => $t['hostname'],
                 'ip' => $t['ip'],
-                'xmt' => $count,
+                'xmt' => $xmt,
                 'rcv' => $rcv,
                 'up' => $up,
                 'min_ms' => $up ? min($samples) : 0.0,
-                'avg_ms' => $up ? array_sum($samples) / $rcv : 0.0,
+                'avg_ms' => $up ? array_sum($samples) / count($samples) : 0.0,
                 'max_ms' => $up ? max($samples) : 0.0,
                 'loss_pct' => $lossPct,
             ];
