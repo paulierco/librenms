@@ -38,6 +38,8 @@ LUA;
 
     private float $lastLocalPrune = 0.0;
 
+    private float $lastReconnectAttempt = 0.0;
+
     public function __construct(
         private readonly string $prefix = 'librenms:dispatcher:',
         private readonly string $ownerId = '',
@@ -68,11 +70,17 @@ LUA;
         }
     }
 
-    public function reconnect(): bool
+    public function reconnect(float $minIntervalSeconds = 10.0): bool
     {
         if (! $this->requireDistributed && ! $this->redis instanceof Connection) {
             return false;
         }
+
+        $now = microtime(true);
+        if ($minIntervalSeconds > 0.0 && ($now - $this->lastReconnectAttempt) < $minIntervalSeconds) {
+            return false;
+        }
+        $this->lastReconnectAttempt = $now;
 
         try {
             $conn = Redis::connection($this->connectionName);
