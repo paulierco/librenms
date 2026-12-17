@@ -6,6 +6,7 @@ use App\Data\Graphing\GraphImage;
 use App\Data\Graphing\GraphParameters;
 use App\Facades\LibrenmsConfig;
 use App\Models\Device;
+use App\Models\Port;
 use App\Models\Sensor;
 use Illuminate\Support\Facades\Http;
 use LibreNMS\Enum\ImageFormat;
@@ -107,28 +108,44 @@ class VictoriaMetricsGraph
         $device = ($params->deviceId ?? 0) > 0 ? Device::find($params->deviceId) : null;
         $host = $device ? self::escapePromLabel((string) $device->hostname) : null;
 
-        if ($fullType === 'port_bits' && ($portId !== null || $host !== null)) {
-            $sel = $portId !== null ? "port_id=\"{$portId}\"" : "hostname=\"{$host}\"";
+        $portSel = null;
+        if (($fullType === 'port_bits' || $fullType === 'port_errors') && ($portId !== null || $host !== null)) {
+            if ($portId !== null) {
+                $port = Port::with('device')->find($portId);
+                $pHost = $port?->device ? self::escapePromLabel((string) $port->device->hostname) : null;
+                $pIfName = ($port && $port->ifName !== null && $port->ifName !== '') ? self::escapePromLabel((string) $port->ifName) : null;
+                $portSel = ($pHost !== null && $pIfName !== null)
+                    ? ["port_id=\"{$portId}\"", "hostname=\"{$pHost}\",ifName=\"{$pIfName}\""]
+                    : ["port_id=\"{$portId}\""];
+            } else {
+                $portSel = ["hostname=\"{$host}\""];
+            }
+        }
+
+        if ($fullType === 'port_bits' && $portSel !== null) {
+            $inParts = array_map(static fn (string $s): string => "rate(ports_INOCTETS{{$s}}[5m]) or rate(ports_ifInOctets{{$s}}[5m])", $portSel);
+            $outParts = array_map(static fn (string $s): string => "rate(ports_OUTOCTETS{{$s}}[5m]) or rate(ports_ifOutOctets{{$s}}[5m])", $portSel);
 
             return [
                 'title' => 'Port Traffic (VictoriaMetrics)',
                 'unit' => 'bps',
                 'queries' => [
-                    ['label' => 'Inbound', 'color' => '#22c55e', 'promql' => "(rate(ports_INOCTETS{{$sel}}[5m]) or rate(ports_ifInOctets{{$sel}}[5m])) * 8"],
-                    ['label' => 'Outbound', 'color' => '#3b82f6', 'promql' => "(rate(ports_OUTOCTETS{{$sel}}[5m]) or rate(ports_ifOutOctets{{$sel}}[5m])) * 8"],
+                    ['label' => 'Inbound', 'color' => '#22c55e', 'promql' => "(" . implode(" or ", $inParts) . ") * 8"],
+                    ['label' => 'Outbound', 'color' => '#3b82f6', 'promql' => "(" . implode(" or ", $outParts) . ") * 8"],
                 ],
             ];
         }
 
-        if ($fullType === 'port_errors' && ($portId !== null || $host !== null)) {
-            $sel = $portId !== null ? "port_id=\"{$portId}\"" : "hostname=\"{$host}\"";
+        if ($fullType === 'port_errors' && $portSel !== null) {
+            $inParts = array_map(static fn (string $s): string => "rate(ports_INERRORS{{$s}}[5m]) or rate(ports_ifInErrors{{$s}}[5m])", $portSel);
+            $outParts = array_map(static fn (string $s): string => "rate(ports_OUTERRORS{{$s}}[5m]) or rate(ports_ifOutErrors{{$s}}[5m])", $portSel);
 
             return [
                 'title' => 'Port Errors (VictoriaMetrics)',
                 'unit' => 'err/s',
                 'queries' => [
-                    ['label' => 'In Errors', 'color' => '#ef4444', 'promql' => "rate(ports_INERRORS{{$sel}}[5m]) or rate(ports_ifInErrors{{$sel}}[5m])"],
-                    ['label' => 'Out Errors', 'color' => '#f97316', 'promql' => "rate(ports_OUTERRORS{{$sel}}[5m]) or rate(ports_ifOutErrors{{$sel}}[5m])"],
+                    ['label' => 'In Errors', 'color' => '#ef4444', 'promql' => implode(" or ", $inParts)],
+                    ['label' => 'Out Errors', 'color' => '#f97316', 'promql' => implode(" or ", $outParts)],
                 ],
             ];
         }
