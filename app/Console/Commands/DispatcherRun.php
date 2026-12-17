@@ -127,11 +127,15 @@ class DispatcherRun extends LnmsCommand
         while ($running) {
             $now = microtime(true);
 
-            // 1. Poller queue
-            if ($pollerEnabled && $pollQueue === [] && ($now - $lastPollStart) >= $pollerFreq) {
+            // 1. Poller queue: check frequently (every <=10s) for due devices so devices
+            // finishing mid-cycle are never skipped to 2x pollerFreq.
+            $pollCheckInterval = min(10, max(2, (int) floor($pollerFreq / 6)));
+            if ($pollerEnabled && $pollQueue === [] && ($now - $lastPollStart) >= $pollCheckInterval) {
                 $lastPollStart = $now;
                 $pollQueue = self::fetchDueDeviceIds($pollerGroups, $runOnce ? 0 : $pollerFreq);
-                $this->line(sprintf('Queued %d devices for polling', count($pollQueue)));
+                if ($pollQueue !== []) {
+                    $this->line(sprintf('Queued %d devices for polling', count($pollQueue)));
+                }
             }
 
             $this->drainDeviceQueue(
@@ -147,11 +151,14 @@ class DispatcherRun extends LnmsCommand
             );
 
             if (! $runOnce) {
-                // 2. Discovery queue
-                if ($discoveryEnabled && $discoveryWorkers > 0 && $discoverQueue === [] && ($now - $lastDiscoverStart) >= $discoveryFreq) {
+                // 2. Discovery queue: check every 60s for due devices
+                $discoverCheckInterval = min(60, $discoveryFreq);
+                if ($discoveryEnabled && $discoveryWorkers > 0 && $discoverQueue === [] && ($now - $lastDiscoverStart) >= $discoverCheckInterval) {
                     $lastDiscoverStart = $now;
                     $discoverQueue = self::fetchDueDiscoveryDeviceIds($pollerGroups, $discoveryFreq);
-                    $this->line(sprintf('Queued %d devices for discovery', count($discoverQueue)));
+                    if ($discoverQueue !== []) {
+                        $this->line(sprintf('Queued %d devices for discovery', count($discoverQueue)));
+                    }
                 }
                 if ($discoveryEnabled && $discoveryWorkers > 0) {
                     $this->drainDeviceQueue(
