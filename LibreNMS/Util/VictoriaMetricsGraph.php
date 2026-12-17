@@ -270,8 +270,8 @@ class VictoriaMetricsGraph
                 'title' => 'Port Traffic (VictoriaMetrics)',
                 'unit' => 'bps',
                 'queries' => [
-                    ['label' => 'Inbound', 'color' => '#22c55e', 'promql' => '(' . implode(' or ', $inParts) . ') * 8'],
-                    ['label' => 'Outbound', 'color' => '#3b82f6', 'promql' => '(' . implode(' or ', $outParts) . ') * 8'],
+                    ['label' => 'Inbound', 'color' => '#22c55e', 'promql' => 'max(' . implode(' or ', $inParts) . ') * 8'],
+                    ['label' => 'Outbound', 'color' => '#3b82f6', 'promql' => 'max(' . implode(' or ', $outParts) . ') * 8'],
                 ],
             ];
         }
@@ -284,8 +284,8 @@ class VictoriaMetricsGraph
                 'title' => 'Port Errors (VictoriaMetrics)',
                 'unit' => 'err/s',
                 'queries' => [
-                    ['label' => 'In Errors', 'color' => '#ef4444', 'promql' => implode(' or ', $inParts)],
-                    ['label' => 'Out Errors', 'color' => '#f97316', 'promql' => implode(' or ', $outParts)],
+                    ['label' => 'In Errors', 'color' => '#ef4444', 'promql' => 'max(' . implode(' or ', $inParts) . ')'],
+                    ['label' => 'Out Errors', 'color' => '#f97316', 'promql' => 'max(' . implode(' or ', $outParts) . ')'],
                 ],
             ];
         }
