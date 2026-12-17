@@ -2492,6 +2492,35 @@
             "order": 0,
             "type": "integer"
         },
+        "fast_ping.enable": {
+            "default": false,
+            "group": "poller",
+            "section": "ping",
+            "order": 10,
+            "type": "boolean"
+        },
+        "fast_ping.skip_snmp_when_down": {
+            "default": true,
+            "group": "poller",
+            "section": "ping",
+            "order": 11,
+            "type": "boolean"
+        },
+        "fast_ping.stale_seconds": {
+            "default": 45,
+            "units": "seconds",
+            "group": "poller",
+            "section": "ping",
+            "order": 12,
+            "type": "integer"
+        },
+        "fast_ping.redis_prefix": {
+            "default": "librenms:fastping",
+            "group": "poller",
+            "section": "ping",
+            "order": 13,
+            "type": "text"
+        },
         "favicon": {
             "default": "",
             "group": "webui",
