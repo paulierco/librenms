@@ -7820,20 +7820,23 @@
             "section": "ping",
             "type": "integer",
             "default": 15,
-            "units": "seconds"
+            "units": "seconds",
+            "order": 23
         },
         "fast_ping.count": {
             "group": "poller",
             "section": "ping",
             "type": "integer",
-            "default": 3
+            "default": 3,
+            "order": 33
         },
         "fast_ping.timeout_ms": {
             "group": "poller",
             "section": "ping",
             "type": "integer",
             "default": 1000,
-            "units": "ms"
+            "units": "ms",
+            "order": 43
         }
     }
 }
