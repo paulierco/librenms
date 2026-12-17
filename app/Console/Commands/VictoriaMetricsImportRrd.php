@@ -235,7 +235,6 @@ class VictoriaMetricsImportRrd extends LnmsCommand
         return $errors === 0 ? self::SUCCESS : self::FAILURE;
     }
 
-
     /**
      * @param  list<string>  $buffer
      */
