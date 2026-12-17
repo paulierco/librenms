@@ -29,3 +29,8 @@ su - librenms -c "/opt/librenms/lnms dispatcher:run -w 16 -g 1 -i 300"
 ```
 
 A ready-to-use systemd unit is included at `misc/librenms-dispatcher-php.service`.
+
+## Prerequisites & Required Packages
+- **PHP 8.4 / 8.5+ CLI** with `proc_open` enabled (not in `disable_functions`) and `ext-pcntl` (graceful `SIGTERM`/`SIGINT` worker drain).
+- **Redis (optional, recommended for distributed pollers):** Works with both `php-redis` (`php8.5-redis`, recommended for lowest latency) and LibreNMS's default Predis client; automatically falls back to local in-memory locks on single-node installs without Redis.
+- **No Python or Rust packages required.**
