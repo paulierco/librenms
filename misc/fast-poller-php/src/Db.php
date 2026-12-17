@@ -206,6 +206,27 @@ final class Db
             ? " INNER JOIN devices d ON d.device_id = t.device_id WHERE d.disabled = 0 AND d.poller_group IN (" . implode(",", array_fill(0, count($pollerGroups), "?")) . ")"
             : " WHERE 1=1";
 
+        // Load per-port alias (`ifName:<ifName>`) and speed (`ifSpeed:<ifName>`) overrides from devices_attribs
+        $portOverrides = [];
+        try {
+            $attrSql = "SELECT t.device_id, t.attrib_type, t.attrib_value FROM devices_attribs t" . $filterSql
+                . " AND (t.attrib_type LIKE 'ifName:%' OR t.attrib_type LIKE 'ifSpeed:%')";
+            $aStmt = $this->pdo->prepare($attrSql);
+            $aStmt->execute($params);
+            while ($ar = $aStmt->fetch()) {
+                $adid = (int) $ar["device_id"];
+                $atype = (string) $ar["attrib_type"];
+                $aval = (string) ($ar["attrib_value"] ?? "");
+                if (str_starts_with($atype, "ifName:")) {
+                    $portOverrides[$adid]["alias"][substr($atype, 7)] = $aval;
+                } elseif (str_starts_with($atype, "ifSpeed:") && is_numeric($aval)) {
+                    $portOverrides[$adid]["speed"][substr($atype, 8)] = (int) $aval;
+                }
+            }
+        } catch (\Throwable) {
+            // Optional table/attributes; proceed without overrides if unavailable
+        }
+
         $pStmt = $this->pdo->prepare(
             "SELECT t.port_id, t.device_id, t.ifIndex, t.ifName, t.ifDescr, t.ifAlias, t.ifOperStatus, t.ifAdminStatus, t.ifSpeed "
             . "FROM ports t" . $filterSql . " AND t.deleted = 0 AND t.disabled = 0"
@@ -214,14 +235,17 @@ final class Db
         while ($r = $pStmt->fetch()) {
             $did = (int) $r["device_id"];
             if (isset($devices[$did])) {
+                $ifName = (string) ($r["ifName"] ?? "");
                 $devices[$did]["ports"][(int) $r["ifIndex"]] = [
                     "port_id" => (int) $r["port_id"],
                     "ifIndex" => (int) $r["ifIndex"],
-                    "ifName" => (string) ($r["ifName"] ?? ""),
+                    "ifName" => $ifName,
                     "ifAlias" => (string) ($r["ifAlias"] ?? ""),
                     "ifOperStatus" => (string) ($r["ifOperStatus"] ?? ""),
                     "ifAdminStatus" => (string) ($r["ifAdminStatus"] ?? ""),
                     "ifSpeed" => (int) ($r["ifSpeed"] ?? 0),
+                    "alias_override" => $portOverrides[$did]["alias"][$ifName] ?? null,
+                    "speed_override" => $portOverrides[$did]["speed"][$ifName] ?? null,
                 ];
             }
         }
@@ -336,51 +360,92 @@ final class Db
 
         if ($portUpdates !== []) {
             usort($portUpdates, fn ($a, $b) => $a["port_id"] <=> $b["port_id"]);
-            $events = [];
             foreach (array_chunk($portUpdates, $batchSize) as $chunk) {
-                $union = [];
-                $params = [];
-                foreach ($chunk as $i => $u) {
-                    $union[] = $i === 0
-                        ? "SELECT CAST(? AS UNSIGNED) AS port_id, CAST(? AS CHAR(16)) AS ifOperStatus, CAST(? AS CHAR(16)) AS ifAdminStatus, CAST(? AS SIGNED) AS ifSpeed, CAST(? AS CHAR(255)) AS ifAlias"
-                        : "SELECT ?, ?, ?, ?, ?";
-                    array_push($params, $u["port_id"], $u["oper"], $u["admin"], $u["speed"], $u["alias"]);
+                $this->pdo->beginTransaction();
+                try {
+                    // Lock and re-read eligible rows inside the transaction so transitions are derived from persisted state
+                    $ids = array_column($chunk, "port_id");
+                    $inPh = implode(",", array_fill(0, count($ids), "?"));
+                    $selStmt = $this->pdo->prepare(
+                        "SELECT port_id, device_id, ifName, ifOperStatus, ifAdminStatus, ifSpeed, ifAlias "
+                        . "FROM ports WHERE port_id IN ({$inPh}) AND deleted = 0 AND disabled = 0 FOR UPDATE"
+                    );
+                    $selStmt->execute($ids);
+                    $persisted = [];
+                    while ($row = $selStmt->fetch()) {
+                        $persisted[(int) $row["port_id"]] = $row;
+                    }
 
-                    if ($emitEventlog && isset($u["device_id"]) && $u["device_id"] > 0) {
-                        $ifName = $u["ifName"] ?? ("port#" . $u["port_id"]);
-                        if (isset($u["prev_oper"]) && $u["prev_oper"] !== "" && $u["prev_oper"] !== $u["oper"]) {
-                            $sev = $u["oper"] === "down" ? 4 : 3;
-                            $events[] = [$u["device_id"], "Interface {$ifName} changed oper status: {$u["prev_oper"]} -> {$u["oper"]}", $u["port_id"], $sev];
+                    $union = [];
+                    $params = [];
+                    $events = [];
+                    $eligibleCount = 0;
+                    foreach ($chunk as $u) {
+                        $pid = $u["port_id"];
+                        if (!isset($persisted[$pid])) {
+                            continue;
                         }
-                        if (isset($u["prev_admin"]) && $u["prev_admin"] !== "" && $u["prev_admin"] !== $u["admin"]) {
-                            $events[] = [$u["device_id"], "Interface {$ifName} changed admin status: {$u["prev_admin"]} -> {$u["admin"]}", $u["port_id"], 3];
+                        $cur = $persisted[$pid];
+                        if (isset($u["device_id"]) && $u["device_id"] > 0 && (int) $cur["device_id"] !== $u["device_id"]) {
+                            continue;
                         }
-                        if (isset($u["prev_speed"]) && $u["prev_speed"] > 0 && $u["speed"] > 0 && $u["prev_speed"] !== $u["speed"]) {
-                            $events[] = [$u["device_id"], "Interface {$ifName} changed speed: {$u["prev_speed"]} -> {$u["speed"]}", $u["port_id"], 3];
+
+                        $union[] = $eligibleCount === 0
+                            ? "SELECT CAST(? AS UNSIGNED) AS port_id, CAST(? AS CHAR(16)) AS ifOperStatus, CAST(? AS CHAR(16)) AS ifAdminStatus, CAST(? AS SIGNED) AS ifSpeed, CAST(? AS CHAR(255)) AS ifAlias"
+                            : "SELECT ?, ?, ?, ?, ?";
+                        array_push($params, $pid, $u["oper"], $u["admin"], $u["speed"], $u["alias"]);
+                        $eligibleCount++;
+
+                        if ($emitEventlog) {
+                            $did = (int) $cur["device_id"];
+                            $ifName = (string) ($cur["ifName"] !== "" ? $cur["ifName"] : ($u["ifName"] ?? "port#{$pid}"));
+                            $curOper = (string) ($cur["ifOperStatus"] ?? "");
+                            $curAdmin = (string) ($cur["ifAdminStatus"] ?? "");
+                            $curSpeed = (int) ($cur["ifSpeed"] ?? 0);
+                            if ($curOper !== "" && $curOper !== $u["oper"]) {
+                                $sev = $u["oper"] === "down" ? 4 : 3;
+                                $events[] = [$did, "Interface {$ifName} changed oper status: {$curOper} -> {$u["oper"]}", $pid, $sev];
+                            }
+                            if ($curAdmin !== "" && $curAdmin !== $u["admin"]) {
+                                $events[] = [$did, "Interface {$ifName} changed admin status: {$curAdmin} -> {$u["admin"]}", $pid, 3];
+                            }
+                            if ($curSpeed > 0 && $u["speed"] > 0 && $curSpeed !== $u["speed"]) {
+                                $events[] = [$did, "Interface {$ifName} changed speed: {$curSpeed} -> {$u["speed"]}", $pid, 3];
+                            }
                         }
                     }
-                }
-                $sql = "UPDATE ports p INNER JOIN (" . implode(" UNION ALL ", $union) . ") v ON p.port_id = v.port_id "
-                     . "SET p.ifOperStatus_prev = IF(CAST(p.ifOperStatus AS BINARY) <> CAST(v.ifOperStatus AS BINARY), p.ifOperStatus, p.ifOperStatus_prev), "
-                     . "p.ifAdminStatus_prev = IF(CAST(p.ifAdminStatus AS BINARY) <> CAST(v.ifAdminStatus AS BINARY), p.ifAdminStatus, p.ifAdminStatus_prev), "
-                     . "p.ifSpeed_prev = IF(p.ifSpeed <> v.ifSpeed, p.ifSpeed, p.ifSpeed_prev), "
-                     . "p.ifOperStatus = v.ifOperStatus, p.ifAdminStatus = v.ifAdminStatus, p.ifSpeed = v.ifSpeed, p.ifAlias = v.ifAlias "
-                     . "WHERE p.deleted = 0 AND p.disabled = 0";
-                $stmt = $this->pdo->prepare($sql);
-                $stmt->execute($params);
-                $written += count($chunk);
-            }
 
-            if ($events !== []) {
-                $nowStr = gmdate("Y-m-d H:i:s");
-                foreach (array_chunk($events, 200) as $evChunk) {
-                    $ph = implode(",", array_fill(0, count($evChunk), "(?, ?, ?, 'interface', ?, '', ?)"));
-                    $evParams = [];
-                    foreach ($evChunk as [$did, $msg, $pid, $sev]) {
-                        array_push($evParams, $nowStr, $did, $msg, (string) $pid, $sev);
+                    if ($eligibleCount > 0) {
+                        $sql = "UPDATE ports p INNER JOIN (" . implode(" UNION ALL ", $union) . ") v ON p.port_id = v.port_id "
+                             . "SET p.ifOperStatus_prev = IF(CAST(p.ifOperStatus AS BINARY) <> CAST(v.ifOperStatus AS BINARY), p.ifOperStatus, p.ifOperStatus_prev), "
+                             . "p.ifAdminStatus_prev = IF(CAST(p.ifAdminStatus AS BINARY) <> CAST(v.ifAdminStatus AS BINARY), p.ifAdminStatus, p.ifAdminStatus_prev), "
+                             . "p.ifSpeed_prev = IF(p.ifSpeed <> v.ifSpeed, p.ifSpeed, p.ifSpeed_prev), "
+                             . "p.ifOperStatus = v.ifOperStatus, p.ifAdminStatus = v.ifAdminStatus, p.ifSpeed = v.ifSpeed, p.ifAlias = v.ifAlias "
+                             . "WHERE p.deleted = 0 AND p.disabled = 0";
+                        $stmt = $this->pdo->prepare($sql);
+                        $stmt->execute($params);
+
+                        if ($events !== []) {
+                            $nowStr = gmdate("Y-m-d H:i:s");
+                            foreach (array_chunk($events, 200) as $evChunk) {
+                                $ph = implode(",", array_fill(0, count($evChunk), "(?, ?, ?, 'interface', ?, '', ?)"));
+                                $evParams = [];
+                                foreach ($evChunk as [$did, $msg, $pid, $sev]) {
+                                    array_push($evParams, $nowStr, $did, $msg, (string) $pid, $sev);
+                                }
+                                $evStmt = $this->pdo->prepare("INSERT INTO eventlog (datetime, device_id, message, type, reference, username, severity) VALUES {$ph}");
+                                $evStmt->execute($evParams);
+                            }
+                        }
+                        $written += $eligibleCount;
                     }
-                    $evStmt = $this->pdo->prepare("INSERT INTO eventlog (datetime, device_id, message, type, reference, username, severity) VALUES {$ph}");
-                    $evStmt->execute($evParams);
+
+                    $this->pdo->commit();
+                } catch (\Throwable $e) {
+                    if ($this->pdo->inTransaction()) {
+                        $this->pdo->rollBack();
+                    }
+                    throw $e;
                 }
             }
         }
@@ -505,10 +570,10 @@ final class Db
             }
             $sql = "UPDATE ports p INNER JOIN (" . implode(" UNION ALL ", $union) . ") v ON p.port_id = v.port_id "
                  . "SET p.ifInOctets_rate = v.ifInOctets_rate, p.ifOutOctets_rate = v.ifOutOctets_rate, "
-                 . "p.ifInUcastPkts_rate = IF(v.ifInUcastPkts_rate >= 0, v.ifInUcastPkts_rate, p.ifInUcastPkts_rate), "
-                 . "p.ifOutUcastPkts_rate = IF(v.ifOutUcastPkts_rate >= 0, v.ifOutUcastPkts_rate, p.ifOutUcastPkts_rate), "
-                 . "p.ifInErrors_rate = IF(v.ifInErrors_rate >= 0, v.ifInErrors_rate, p.ifInErrors_rate), "
-                 . "p.ifOutErrors_rate = IF(v.ifOutErrors_rate >= 0, v.ifOutErrors_rate, p.ifOutErrors_rate) "
+                 . "p.ifInUcastPkts_rate = IF(v.ifInUcastPkts_rate >= 0, v.ifInUcastPkts_rate, NULL), "
+                 . "p.ifOutUcastPkts_rate = IF(v.ifOutUcastPkts_rate >= 0, v.ifOutUcastPkts_rate, NULL), "
+                 . "p.ifInErrors_rate = IF(v.ifInErrors_rate >= 0, v.ifInErrors_rate, NULL), "
+                 . "p.ifOutErrors_rate = IF(v.ifOutErrors_rate >= 0, v.ifOutErrors_rate, NULL) "
                  . "WHERE p.deleted = 0 AND p.disabled = 0";
             $stmt = $this->pdo->prepare($sql);
             $stmt->execute($params);

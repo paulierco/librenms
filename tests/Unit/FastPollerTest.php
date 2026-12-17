@@ -66,8 +66,16 @@ final class FastPollerTest extends TestCase
         LibrenmsConfig::set('fast_poller.use_db_fallback', true);
 
         $now = 1_750_000_000;
+        // When Redis is unreachable (null ports_php_sync), DB fallback must NOT suppress PHP
         FastPoller::setTestReaders(
             fn (): null => null,
+            fn (int $deviceId): ?int => $deviceId === 99 ? ($now - 20) : null
+        );
+        $this->assertFalse(FastPoller::shouldSkipPhpPorts(99, $now));
+
+        // When an older ports_php_sync baseline is present in Redis and DB poll_time is strictly newer, DB fallback applies
+        FastPoller::setTestReaders(
+            fn (string $key, string $field): ?string => str_ends_with($key, ':ports_php_sync') ? (string) ($now - 120) : null,
             fn (int $deviceId): ?int => $deviceId === 99 ? ($now - 20) : null
         );
 

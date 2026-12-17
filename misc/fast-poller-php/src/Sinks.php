@@ -70,8 +70,12 @@ LUA;
                 $did = $st["device_id"];
                 $ts = (string) $st["ts"];
                 foreach (["ports_ok" => "ports", "procs_ok" => "processors", "mems_ok" => "mempools", "sensors_ok" => "sensors"] as $flag => $mod) {
+                    if (!array_key_exists($flag, $st) || $st[$flag] === null) {
+                        // Module was not attempted by this sidecar; leave untouched
+                        continue;
+                    }
                     $k = "{$prefix}:device:{$did}:{$mod}";
-                    if (!empty($st[$flag])) {
+                    if ($st[$flag] === true) {
                         $pipe->eval(self::LUA_SET_IF_NEWER, [$k, $ts, (string) $ttl], 1);
                         $isSuccessOp[] = true;
                     } else {
@@ -117,7 +121,10 @@ LUA;
         foreach ($deviceStates as $st) {
             $did = $st["device_id"];
             $ts = (string) $st["ts"];
-            foreach (["ports", "processors", "mempools", "sensors"] as $mod) {
+            foreach (["ports_ok" => "ports", "procs_ok" => "processors", "mems_ok" => "mempools", "sensors_ok" => "sensors"] as $flag => $mod) {
+                if (!array_key_exists($flag, $st) || $st[$flag] === null) {
+                    continue;
+                }
                 $entries[] = ["{$prefix}:device:{$did}:{$mod}", $ts];
             }
         }
@@ -250,8 +257,11 @@ LUA;
                 $did = $st["device_id"];
                 $ts = (string) $st["ts"];
                 foreach (["ports_ok" => "ports", "procs_ok" => "processors", "mems_ok" => "mempools", "sensors_ok" => "sensors"] as $flag => $mod) {
+                    if (!array_key_exists($flag, $st) || $st[$flag] === null) {
+                        continue;
+                    }
                     $k = "{$prefix}:device:{$did}:{$mod}";
-                    if (!empty($st[$flag])) {
+                    if ($st[$flag] === true) {
                         $buf .= $encode(["EVAL", self::LUA_SET_IF_NEWER, "1", $k, $ts, $ttlStr]);
                         $isSuccessOp[] = true;
                     } else {

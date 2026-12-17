@@ -49,7 +49,7 @@ $hotPath = new HotPathEngine();
 /** @var array<int, array{device_id?:int, port_id:int, ts:int, in_oct:int, out_oct:int, in_pkt:?int, out_pkt:?int, in_err:?int, out_err:?int}> $prevPortCounters */
 $prevPortCounters = [];
 
-$runCycle = function () use ($db, $poller, $hotPath, &$prevPortCounters, $cfg, $pollerGroups, $dryRun, $writeBack, $batchSize, $rateFlushInterval, $emitEventlog): void {
+$runCycle = function () use ($db, $poller, $hotPath, &$prevPortCounters, $cfg, $pollerGroups, $dryRun, $writeBack, $batchSize, $rateFlushInterval, $emitEventlog): bool {
     $t0 = microtime(true);
     $devices = $db->loadInventory($pollerGroups);
     $tInv = microtime(true);
@@ -60,6 +60,7 @@ $runCycle = function () use ($db, $poller, $hotPath, &$prevPortCounters, $cfg, $
     $redisWritten = 0;
     $rrdWritten = 0;
     $tsdbWritten = 0;
+    $cycleOk = true;
 
     if (!$dryRun) {
         $rrdEnabled = (bool) $cfg->get("rrdcached", "enabled", false);
@@ -179,6 +180,7 @@ $runCycle = function () use ($db, $poller, $hotPath, &$prevPortCounters, $cfg, $
         if ($hasTimeSeriesSink && $rrdOk && $tsdbOk && $dbOk) {
             $redisWritten = Sinks::writeRedis($cfg, $redisStates);
         } else {
+            $cycleOk = false;
             Sinks::invalidateRedis($cfg, $redisStates);
         }
     }
@@ -187,8 +189,9 @@ $runCycle = function () use ($db, $poller, $hotPath, &$prevPortCounters, $cfg, $
     $invMs = (int) round(($tInv - $t0) * 1000);
     fprintf(
         STDERR,
-        "INFO completed PHP-8.5-async SNMP cycle ok_devices=%d err_devices=%d ports=%d cpus=%d mems=%d sensors=%d snmp_packets=%d snmp_retries=%d db_written=%d redis_written=%d rrd_written=%d tsdb_written=%d inv_ms=%d elapsed_ms=%d\n",
+        "INFO completed PHP-8.5-async SNMP cycle ok_devices=%d partial_devices=%d err_devices=%d ports=%d cpus=%d mems=%d sensors=%d snmp_packets=%d snmp_retries=%d db_written=%d redis_written=%d rrd_written=%d tsdb_written=%d inv_ms=%d elapsed_ms=%d\n",
         $res["ok_devices"],
+        $res["partial_devices"] ?? 0,
         $res["err_devices"],
         $res["ports_polled"],
         $res["processors_polled"],
@@ -203,11 +206,13 @@ $runCycle = function () use ($db, $poller, $hotPath, &$prevPortCounters, $cfg, $
         $invMs,
         $elapsedMs
     );
+
+    return $cycleOk;
 };
 
 if ($cmd === "poll-once") {
-    $runCycle();
-    exit(0);
+    $ok = $runCycle();
+    exit($ok ? 0 : 1);
 }
 
 while (true) {

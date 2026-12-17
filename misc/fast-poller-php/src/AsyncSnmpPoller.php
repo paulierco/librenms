@@ -79,6 +79,7 @@ final class AsyncSnmpPoller
         $nextReqId = 1000;
 
         $okDevices = 0;
+        $partialDevices = 0;
         $errDevices = 0;
         $packetsSent = 0;
         $retriesTotal = 0;
@@ -139,36 +140,46 @@ final class AsyncSnmpPoller
         };
 
         $finishDevice = function (array $st, bool $ok) use (
-            &$okDevices, &$errDevices, &$portsPolled, &$procsPolled, &$memsPolled, &$sensorsPolled,
+            &$okDevices, &$partialDevices, &$errDevices, &$portsPolled, &$procsPolled, &$memsPolled, &$sensorsPolled,
             &$portUpdates, &$portCounters, &$procUpdates, &$memUpdates, &$sensorUpdates, &$rrdLines, &$rrdItems, &$tsdbLines, &$redisStates,
-            $ts, $rrdEnabled, $rrdDir, $rrdOnlyExisting, $tsdbEnabled, $metaOnly, $pollSensors
+            $ts, $rrdEnabled, $rrdDir, $rrdOnlyExisting, $tsdbEnabled, $metaOnly, $pollPorts, $pollProcs, $pollMems, $pollSensors
         ): void {
+            $dev = $st["dev"];
+            $did = $dev["device_id"];
+            $portsAttempted = $pollPorts && $dev["version"] !== 1 && count($dev["ports"]) > 0;
+            $procsAttempted = $pollProcs && count($dev["processors"]) > 0;
+            $memsAttempted = $pollMems && count($dev["mempools"]) > 0;
+            $sensorsAttempted = $pollSensors && ($dev["sensors_complete"] ?? false) && count($dev["sensors"] ?? []) > 0;
+
             if (!$ok) {
                 $errDevices++;
                 $redisStates[] = [
-                    "device_id" => $st["dev"]["device_id"],
+                    "device_id" => $did,
                     "ts" => $ts,
-                    "ports_ok" => false,
-                    "procs_ok" => false,
-                    "mems_ok" => false,
-                    "sensors_ok" => false,
+                    "ports_ok" => $portsAttempted ? false : null,
+                    "procs_ok" => $procsAttempted ? false : null,
+                    "mems_ok" => $memsAttempted ? false : null,
+                    "sensors_ok" => $sensorsAttempted ? false : null,
                 ];
                 return;
             }
-            $okDevices++;
-            $dev = $st["dev"];
-            $did = $dev["device_id"];
+            if (!empty($st["ports_error"]) || !empty($st["scalar_error"])) {
+                $partialDevices++;
+            } else {
+                $okDevices++;
+            }
             $host = $dev["hostname"];
             $hostTag = Sinks::escapeTag($host);
 
             $expectedPorts = count($dev["ports"]);
             $completePorts = 0;
             $missingPortRrds = 0;
+            $needsPhpTune = false;
             $devPortUpdates = [];
             $devPortCounters = [];
             $devPortRrd = [];
             $devPortTsdb = [];
-            if (empty($st["ports_error"]) && $dev["version"] !== 1 && $expectedPorts > 0) {
+            if ($portsAttempted && empty($st["ports_error"])) {
                 foreach ($dev["ports"] as $ifIdx => $inv) {
                     $cols = $st["port_data"][$ifIdx] ?? null;
                     if (!is_array($cols)) {
@@ -195,8 +206,23 @@ final class AsyncSnmpPoller
                     $outErr = isset($cols[".1.3.6.1.2.1.2.2.1.20"]) ? (int) $cols[".1.3.6.1.2.1.2.2.1.20"] : null;
                     $inDisc = isset($cols[".1.3.6.1.2.1.2.2.1.13"]) ? (int) $cols[".1.3.6.1.2.1.2.2.1.13"] : null;
                     $outDisc = isset($cols[".1.3.6.1.2.1.2.2.1.19"]) ? (int) $cols[".1.3.6.1.2.1.2.2.1.19"] : null;
-                    $hs = isset($cols[".1.3.6.1.2.1.31.1.1.1.15"]) ? ((int) $cols[".1.3.6.1.2.1.31.1.1.1.15"]) * 1000000 : $inv["ifSpeed"];
-                    $alias = isset($cols[".1.3.6.1.2.1.31.1.1.1.18"]) ? (string) $cols[".1.3.6.1.2.1.31.1.1.1.18"] : $inv["ifAlias"];
+
+                    // Honor LibreNMS per-port speed & alias overrides (`devices_attribs`)
+                    $hs = isset($inv["speed_override"])
+                        ? (int) $inv["speed_override"]
+                        : (isset($cols[".1.3.6.1.2.1.31.1.1.1.15"]) ? ((int) $cols[".1.3.6.1.2.1.31.1.1.1.15"]) * 1000000 : $inv["ifSpeed"]);
+                    if (isset($inv["alias_override"])) {
+                        $alias = $inv["alias_override"] === "1" ? $inv["ifAlias"] : (string) $inv["alias_override"];
+                    } else {
+                        $alias = isset($cols[".1.3.6.1.2.1.31.1.1.1.18"]) ? (string) $cols[".1.3.6.1.2.1.31.1.1.1.18"] : $inv["ifAlias"];
+                    }
+
+                    // Defer to standard PHP on a speed increase so `rrdtool tune` raises RRD max limits cleanly
+                    if ($rrdEnabled && $inv["ifSpeed"] > 0 && $hs > $inv["ifSpeed"]) {
+                        $needsPhpTune = true;
+                        break;
+                    }
+
                     $admin = self::STATUS_MAP[$adminCode];
                     $oper = self::STATUS_MAP[$operCode];
 
@@ -260,8 +286,8 @@ final class AsyncSnmpPoller
                     }
                 }
             }
-            $pOk = $expectedPorts > 0 && $completePorts === $expectedPorts && $missingPortRrds === 0;
-            if ($pOk) {
+            $pOk = $portsAttempted ? (! $needsPhpTune && $completePorts === $expectedPorts && $missingPortRrds === 0) : null;
+            if ($pOk === true) {
                 $portsPolled += $completePorts;
                 array_push($portUpdates, ...$devPortUpdates);
                 array_push($portCounters, ...$devPortCounters);
@@ -272,14 +298,14 @@ final class AsyncSnmpPoller
                 array_push($tsdbLines, ...$devPortTsdb);
             }
 
-            $prOk = false;
+            $prOk = $procsAttempted ? false : null;
             $expectedProcs = count($dev["processors"]);
             $devProcsOk = 0;
             $missingProcRrds = 0;
             $devProcUpdates = [];
             $devProcRrd = [];
             $devProcTsdb = [];
-            if (empty($st["scalar_error"]) && $expectedProcs > 0) {
+            if ($procsAttempted && empty($st["scalar_error"])) {
                 foreach ($dev["processors"] as $pr) {
                     $oid = "." . ltrim($pr["oid"], ".");
                     if (isset($st["scalar_data"][$oid]) && is_numeric($st["scalar_data"][$oid])) {
@@ -311,14 +337,14 @@ final class AsyncSnmpPoller
                 }
             }
 
-            $mOk = false;
+            $mOk = $memsAttempted ? false : null;
             $expectedMems = count($dev["mempools"]);
             $devMemsOk = 0;
             $missingMemRrds = 0;
             $devMemUpdates = [];
             $devMemRrd = [];
             $devMemTsdb = [];
-            if (empty($st["scalar_error"]) && $expectedMems > 0) {
+            if ($memsAttempted && empty($st["scalar_error"])) {
                 foreach ($dev["mempools"] as $mp) {
                     $uOid = $mp["used_oid"] !== "" ? "." . ltrim($mp["used_oid"], ".") : ".1.3.6.1.2.1.25.2.3.1.6.{$mp["index"]}";
                     $tOid = $mp["total_oid"] !== "" ? "." . ltrim($mp["total_oid"], ".") : ".1.3.6.1.2.1.25.2.3.1.5.{$mp["index"]}";
@@ -363,9 +389,9 @@ final class AsyncSnmpPoller
                 }
             }
 
-            $sOk = false;
+            $sOk = $sensorsAttempted ? false : null;
             $devSensors = $dev["sensors"] ?? [];
-            if (empty($st["scalar_error"]) && $pollSensors && ($dev["sensors_complete"] ?? false) && $devSensors !== []) {
+            if ($sensorsAttempted && empty($st["scalar_error"])) {
                 $devSensorsOk = 0;
                 $missingSensorRrds = 0;
                 $devSensorUpdates = [];
@@ -693,6 +719,7 @@ final class AsyncSnmpPoller
 
         return [
             "ok_devices" => $okDevices,
+            "partial_devices" => $partialDevices,
             "err_devices" => $errDevices,
             "ports_polled" => $portsPolled,
             "processors_polled" => $procsPolled,
