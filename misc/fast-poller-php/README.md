@@ -18,3 +18,12 @@ php -d memory_limit=2G -d opcache.enable_cli=1 -d opcache.jit=tracing -d opcache
 ## Deployment Notes
 - **Redis client:** Uses `ext-redis` (`php8.5-redis`) when installed for maximum pipeline throughput, and automatically falls back to a built-in pure-PHP TCP RESP client when `ext-redis` is not present (e.g. Predis-only LibreNMS installs).
 - **Heartbeat keys:** Publishes `HSET <key_prefix>:device:<device_id>:<module> ts <unix_ts>` (`ports`, `processors`, `mempools`) with TTL `ttl_secs`, matching `LibreNMS\Util\FastPoller`.
+
+## Prerequisites & Required Packages
+- **PHP 8.4 / 8.5+ CLI** with OPcache JIT (`-d opcache.enable_cli=1 -d opcache.jit=tracing`).
+- **Required PHP extensions:** `pdo_mysql`, `sockets`, `openssl` (SNMPv3 & Laravel `APP_KEY` decryption), `curl` (VictoriaMetrics/InfluxDBv2 TSDB sink), `zlib` (gzip batching).
+- **Recommended (optional):** `php-redis` (`ext-redis`, e.g. `php8.5-redis`) for fastest Redis heartbeat pipelining; falls back automatically to pure-PHP TCP RESP if not installed.
+- **Ubuntu/Debian example:**
+  ```bash
+  sudo apt-get install -y php8.5-cli php8.5-mysql php8.5-curl php8.5-redis
+  ```
