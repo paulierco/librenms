@@ -14,8 +14,9 @@ use Illuminate\Support\Facades\Http;
 use LibreNMS\Enum\ImageFormat;
 
 /**
- * Opt-in VictoriaMetrics PromQL graph renderer for core LibreNMS graph families
- * (ports, processors, mempools, ICMP, sensors). Supports co-existence with RRD
+ * Opt-in VictoriaMetrics PromQL graph renderer for LibreNMS graph families
+ * (ports, device aggregate traffic, processors, mempools, storage, ICMP,
+ * sensors, uptime, and poller performance). Supports co-existence with RRD
  * (`graph.backend = auto`) or full RRD replacement (`graph.backend = victoriametrics`).
  */
 class VictoriaMetricsGraph
@@ -70,7 +71,7 @@ class VictoriaMetricsGraph
                 }
                 $json = $resp->json();
                 $results = $json['data']['result'] ?? [];
-                foreach ($results as $r) {
+                foreach ($results as $rIdx => $r) {
                     $pts = [];
                     foreach ($r['values'] ?? [] as $pair) {
                         if (isset($pair[0], $pair[1]) && is_numeric($pair[1])) {
@@ -78,9 +79,11 @@ class VictoriaMetricsGraph
                         }
                     }
                     if ($pts !== []) {
+                        $label = self::resolveSeriesLabel($q['label'], $r['metric'] ?? [], count($results) > 1);
+                        $color = count($results) > 1 ? self::paletteColor($rIdx) : $q['color'];
                         $seriesList[] = [
-                            'label' => $q['label'],
-                            'color' => $q['color'],
+                            'label' => $label,
+                            'color' => $color,
                             'points' => $pts,
                         ];
                     }
@@ -161,11 +164,13 @@ class VictoriaMetricsGraph
                         }
                     }
                     if ($map !== []) {
+                        $label = self::resolveSeriesLabel($q['label'], $r['metric'] ?? [], count($results) > 1);
+                        $color = count($results) > 1 ? self::paletteColor($rIdx) : $q['color'];
                         $rawSeries[] = [
                             'key' => 'vm_' . $idx . '_' . $rIdx,
-                            'label' => $q['label'],
-                            'color' => $q['color'],
-                            'invert' => ($type === 'port_bits' || $type === 'port_errors') && $idx === 1,
+                            'label' => $label,
+                            'color' => $color,
+                            'invert' => ($type === 'port_bits' || $type === 'device_bits' || $type === 'port_errors') && $idx === 1,
                             'map' => $map,
                         ];
                     }
@@ -187,7 +192,7 @@ class VictoriaMetricsGraph
         $timestamps = array_keys($allTimestamps);
         sort($timestamps, SORT_NUMERIC);
 
-        $isPortBits = $type === 'port_bits';
+        $isTraffic = $type === 'port_bits' || $type === 'device_bits';
         $isPercent = $spec['unit'] === '%';
 
         $seriesDtos = [];
@@ -196,10 +201,10 @@ class VictoriaMetricsGraph
             foreach ($timestamps as $ts) {
                 $avg[] = $s['map'][$ts] ?? null;
             }
-            $fillColor = $isPortBits
+            $fillColor = $isTraffic
                 ? ($s['invert'] ? '#8080C0' : '#90B040')
                 : null;
-            $lineColor = $isPortBits
+            $lineColor = $isTraffic
                 ? ($s['invert'] ? '#606090' : '#608720')
                 : $s['color'];
 
@@ -218,7 +223,7 @@ class VictoriaMetricsGraph
                 avg: $avg,
                 min: null,
                 max: null,
-                percentileColor: $isPortBits ? $lineColor : null,
+                percentileColor: $isTraffic ? $lineColor : null,
             );
         }
 
@@ -233,7 +238,7 @@ class VictoriaMetricsGraph
             ],
             series: $seriesDtos,
             thresholds: [],
-            percentiles: $isPortBits ? [95] : [],
+            percentiles: $isTraffic ? [95] : [],
         );
     }
 
@@ -290,12 +295,26 @@ class VictoriaMetricsGraph
             ];
         }
 
-        if (($fullType === 'device_processor' || $fullType === 'processor_usage') && $host !== null) {
+        if ($fullType === 'device_bits' && $host !== null) {
+            $inExpr = "sum(rate(ports_INOCTETS{hostname=\"{$host}\"}[5m]) or rate(ports_ifInOctets{hostname=\"{$host}\"}[5m]) or ports_ifInOctets_rate{hostname=\"{$host}\"}) * 8";
+            $outExpr = "sum(rate(ports_OUTOCTETS{hostname=\"{$host}\"}[5m]) or rate(ports_ifOutOctets{hostname=\"{$host}\"}[5m]) or ports_ifOutOctets_rate{hostname=\"{$host}\"}) * 8";
+
+            return [
+                'title' => 'Total Traffic (VictoriaMetrics)',
+                'unit' => 'bps',
+                'queries' => [
+                    ['label' => 'Inbound', 'color' => '#22c55e', 'promql' => $inExpr],
+                    ['label' => 'Outbound', 'color' => '#3b82f6', 'promql' => $outExpr],
+                ],
+            ];
+        }
+
+        if (($fullType === 'device_processor' || $fullType === 'device_processor_stacked' || $fullType === 'processor_usage') && $host !== null) {
             return [
                 'title' => 'CPU Usage (VictoriaMetrics)',
                 'unit' => '%',
                 'queries' => [
-                    ['label' => 'CPU %', 'color' => '#f97316', 'promql' => "avg(processors_usage{hostname=\"{$host}\"})"],
+                    ['label' => 'CPU %', 'color' => '#f97316', 'promql' => "avg(processors_usage{hostname=\"{$host}\"}) or avg(processor_usage{hostname=\"{$host}\"})"],
                 ],
             ];
         }
@@ -305,7 +324,59 @@ class VictoriaMetricsGraph
                 'title' => 'Memory Usage (VictoriaMetrics)',
                 'unit' => '%',
                 'queries' => [
-                    ['label' => 'Mem %', 'color' => '#a855f7', 'promql' => "avg(mempools_perc{hostname=\"{$host}\"})"],
+                    [
+                        'label' => 'Mem %',
+                        'color' => '#a855f7',
+                        'promql' => "avg(mempools_perc{hostname=\"{$host}\"}) or (sum(mempool_used{hostname=\"{$host}\"}) / clamp_min(sum(mempool_used{hostname=\"{$host}\"}) + sum(mempool_free{hostname=\"{$host}\"}), 1) * 100)",
+                    ],
+                ],
+            ];
+        }
+
+        if (($fullType === 'device_storage' || $fullType === 'storage_usage') && $host !== null) {
+            return [
+                'title' => 'Storage Usage (VictoriaMetrics)',
+                'unit' => '%',
+                'queries' => [
+                    [
+                        'label' => 'Storage %',
+                        'color' => '#0ea5e9',
+                        'promql' => "avg(storage_perc{hostname=\"{$host}\"}) or (sum(storage_used{hostname=\"{$host}\"}) / clamp_min(sum(storage_used{hostname=\"{$host}\"}) + sum(storage_free{hostname=\"{$host}\"}), 1) * 100)",
+                    ],
+                ],
+            ];
+        }
+
+        if ($fullType === 'device_uptime' && $host !== null) {
+            return [
+                'title' => 'Uptime (VictoriaMetrics)',
+                'unit' => 'days',
+                'queries' => [
+                    ['label' => 'Uptime', 'color' => '#14b8a6', 'promql' => "uptime_uptime{hostname=\"{$host}\"} / 86400"],
+                ],
+            ];
+        }
+
+        if ($fullType === 'device_poller_perf' && $host !== null) {
+            return [
+                'title' => 'Poller Performance (VictoriaMetrics)',
+                'unit' => 's',
+                'queries' => [
+                    [
+                        'label' => 'Poll Time',
+                        'color' => '#6366f1',
+                        'promql' => "{__name__=~\"poller[-_]perf_poller\",hostname=\"{$host}\",module=\"\"} or sum({__name__=~\"poller[-_]perf_poller\",hostname=\"{$host}\",module!=\"\"})",
+                    ],
+                ],
+            ];
+        }
+
+        if ($fullType === 'device_poller_modules_perf' && $host !== null) {
+            return [
+                'title' => 'Poller Modules Performance (VictoriaMetrics)',
+                'unit' => 's',
+                'queries' => [
+                    ['label' => 'Module', 'color' => '#8b5cf6', 'promql' => "{__name__=~\"poller[-_]perf_poller\",hostname=\"{$host}\",module!=\"\"}"],
                 ],
             ];
         }
@@ -432,6 +503,35 @@ class VictoriaMetricsGraph
         $svg .= '</svg>';
 
         return $svg;
+    }
+
+    /**
+     * @param  array<string, string>  $metric
+     */
+    private static function resolveSeriesLabel(string $fallback, array $metric, bool $multiSeries): string
+    {
+        if (! $multiSeries) {
+            return $fallback;
+        }
+
+        foreach (['module', 'storage_descr', 'ifName', 'descr'] as $key) {
+            if (isset($metric[$key]) && $metric[$key] !== '') {
+                return $metric[$key];
+            }
+        }
+
+        return $fallback;
+    }
+
+    private static function paletteColor(int $index): string
+    {
+        $palette = [
+            '#3b82f6', '#22c55e', '#f97316', '#a855f7', '#06b6d4',
+            '#ef4444', '#eab308', '#ec4899', '#14b8a6', '#6366f1',
+            '#84cc16', '#f43f5e',
+        ];
+
+        return $palette[$index % count($palette)];
     }
 
     private static function escapePromLabel(string $v): string

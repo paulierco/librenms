@@ -26,6 +26,7 @@ class VictoriaMetricsImportRrd extends LnmsCommand
         $this->addOption('hours', null, InputOption::VALUE_REQUIRED, 'Number of hours of RRD history to import', '48');
         $this->addOption('hostname', null, InputOption::VALUE_REQUIRED, 'Restrict import to a single device hostname');
         $this->addOption('batch-size', null, InputOption::VALUE_REQUIRED, 'Influx line-protocol lines per HTTP write batch', '5000');
+        $this->addOption('all', null, InputOption::VALUE_NONE, 'Also backfill extended RRDs (storage, uptime, poller-perf, poller-perf modules)');
         $this->addOption('dry-run', null, InputOption::VALUE_NONE, 'Scan and parse RRD files without writing to VictoriaMetrics');
     }
 
@@ -34,6 +35,7 @@ class VictoriaMetricsImportRrd extends LnmsCommand
         $hours = max(1, (int) $this->option('hours'));
         $hostnameFilter = $this->option('hostname');
         $batchSize = max(500, (int) $this->option('batch-size'));
+        $includeAll = (bool) $this->option('all');
         $dryRun = (bool) $this->option('dry-run');
 
         $rrdDir = rtrim((string) LibrenmsConfig::get('rrd_dir', base_path('rrd')), '/');
@@ -58,9 +60,10 @@ class VictoriaMetricsImportRrd extends LnmsCommand
         }
 
         $this->info(sprintf(
-            'Backfilling last %dh of RRD history into VictoriaMetrics (%d devices, read-only on RRD%s)...',
+            'Backfilling last %dh of RRD history into VictoriaMetrics (%d devices, %s, read-only on RRD%s)...',
             $hours,
             $devices->count(),
+            $includeAll ? 'core+extended' : 'core',
             $dryRun ? ', dry-run' : ''
         ));
 
@@ -212,6 +215,80 @@ class VictoriaMetricsImportRrd extends LnmsCommand
                     $val = $row['values']['sensor'] ?? null;
                     if ($val !== null) {
                         $buffer[] = "sensor,hostname={$hostTag},sensor_id={$sensor->sensor_id},sensor_class={$sCls},sensor_type={$sType},sensor_index={$sIdx} sensor={$val} {$row['ts']}";
+                        if (count($buffer) >= $batchSize) {
+                            $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
+                        }
+                    }
+                }
+            }
+
+            if ($includeAll) {
+                // 6. Uptime
+                $uptimeFile = $hostDir . '/uptime.rrd';
+                if (is_file($uptimeFile)) {
+                    $filesRead++;
+                    foreach (self::fetchRrd($rrdtool, $uptimeFile, $start, $end) as $row) {
+                        $up = $row['values']['uptime'] ?? null;
+                        if ($up !== null) {
+                            $buffer[] = "uptime,hostname={$hostTag} uptime={$up} {$row['ts']}";
+                            if (count($buffer) >= $batchSize) {
+                                $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
+                            }
+                        }
+                    }
+                }
+
+                // 7. Poller performance (overall + per-module)
+                $pollerFile = $hostDir . '/poller-perf.rrd';
+                if (is_file($pollerFile)) {
+                    $filesRead++;
+                    foreach (self::fetchRrd($rrdtool, $pollerFile, $start, $end) as $row) {
+                        $val = $row['values']['poller'] ?? null;
+                        if ($val !== null) {
+                            $buffer[] = "poller-perf,hostname={$hostTag} poller={$val} {$row['ts']}";
+                            if (count($buffer) >= $batchSize) {
+                                $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
+                            }
+                        }
+                    }
+                }
+
+                $moduleFiles = glob($hostDir . '/poller-perf-*.rrd') ?: [];
+                foreach ($moduleFiles as $modFile) {
+                    $base = basename($modFile, '.rrd');
+                    $moduleName = substr($base, strlen('poller-perf-'));
+                    if ($moduleName === '') {
+                        continue;
+                    }
+                    $filesRead++;
+                    $modTag = self::escapeTag($moduleName);
+                    foreach (self::fetchRrd($rrdtool, $modFile, $start, $end) as $row) {
+                        $val = $row['values']['poller'] ?? null;
+                        if ($val !== null) {
+                            $buffer[] = "poller-perf,hostname={$hostTag},module={$modTag} poller={$val} {$row['ts']}";
+                            if (count($buffer) >= $batchSize) {
+                                $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
+                            }
+                        }
+                    }
+                }
+
+                // 8. Storage
+                $storageFiles = glob($hostDir . '/storage-*.rrd') ?: [];
+                foreach ($storageFiles as $stFile) {
+                    $base = basename($stFile, '.rrd');
+                    $stTag = self::escapeTag(substr($base, strlen('storage-')));
+                    $filesRead++;
+                    foreach (self::fetchRrd($rrdtool, $stFile, $start, $end) as $row) {
+                        $used = $row['values']['used'] ?? null;
+                        $free = $row['values']['free'] ?? null;
+                        if ($used === null) {
+                            continue;
+                        }
+                        $freeVal = $free ?? 0.0;
+                        $total = $used + $freeVal;
+                        $perc = $total > 0.0 ? round(($used / $total) * 100.0, 2) : 0.0;
+                        $buffer[] = "storage,hostname={$hostTag},storage_descr={$stTag} used={$used},free={$freeVal},perc={$perc} {$row['ts']}";
                         if (count($buffer) >= $batchSize) {
                             $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
                         }
