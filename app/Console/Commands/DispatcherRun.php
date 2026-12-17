@@ -235,10 +235,10 @@ class DispatcherRun extends LnmsCommand
             $node->poller_frequency = $interval;
             $node->save();
 
-            $stat = PollerClusterStat::query()->firstOrNew([
-                'parent_poller' => $node->id,
-                'poller_type' => 'poller',
-            ]);
+            $stat = PollerClusterStat::query()
+                ->where('parent_poller', $node->id)
+                ->where('poller_type', 'poller')
+                ->first() ?? new PollerClusterStat();
             $stat->parent_poller = (int) $node->id;
             $stat->poller_type = 'poller';
             $stat->workers = $maxWorkers;
