@@ -241,7 +241,7 @@ final class Db
         }
 
         $mStmt = $this->pdo->prepare(
-            "SELECT t.mempool_id, t.device_id, t.mempool_index, t.mempool_type, t.mempool_precision, t.mempool_used_oid, t.mempool_total_oid "
+            "SELECT t.mempool_id, t.device_id, t.mempool_index, t.mempool_type, t.mempool_class, t.mempool_precision, t.mempool_used_oid, t.mempool_total_oid "
             . "FROM mempools t" . $filterSql
         );
         $mStmt->execute($params);
@@ -252,6 +252,7 @@ final class Db
                     "mempool_id" => (int) $r["mempool_id"],
                     "index" => (string) $r["mempool_index"],
                     "type" => (string) $r["mempool_type"],
+                    "class" => (string) ($r["mempool_class"] ?? ""),
                     "precision" => max(1, (int) ($r["mempool_precision"] ?: 1)),
                     "used_oid" => (string) ($r["mempool_used_oid"] ?? ""),
                     "total_oid" => (string) ($r["mempool_total_oid"] ?? ""),
