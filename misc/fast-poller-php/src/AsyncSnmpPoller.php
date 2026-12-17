@@ -181,14 +181,14 @@ final class AsyncSnmpPoller
                     ];
                 }
                 if ($rrdEnabled) {
-                    $rel = "{$host}/port-id-{$inv["port_id"]}.rrd";
+                    $rel = "{$host}/port-id{$inv["port_id"]}.rrd";
                     if (!$rrdOnlyExisting || is_file("{$rrdDir}/{$rel}")) {
-                        $rrdLines[] = "UPDATE {$rel} {$ts}:{$inOct}:{$outOct}:{$inErr}:{$outErr}:{$inPkt}:{$outPkt}:0:0:0:0:{$inDisc}:{$outDisc}:0:0:0";
+                        $rrdLines[] = "UPDATE {$rel} {$ts}:{$inOct}:{$outOct}:{$inErr}:{$outErr}:{$inPkt}:{$outPkt}:U:U:{$inDisc}:{$outDisc}:U:U:U:U:U";
                     }
                 }
                 if ($tsdbEnabled) {
                     $ifNameTag = Sinks::escapeTag($inv["ifName"] !== "" ? $inv["ifName"] : "if{$ifIdx}");
-                    $tsdbLines[] = "ports,hostname={$hostTag},ifName={$ifNameTag} ifInOctets={$inOct},ifOutOctets={$outOct},ifInUcastPkts={$inPkt},ifOutUcastPkts={$outPkt},ifInErrors={$inErr},ifOutErrors={$outErr} {$ts}";
+                    $tsdbLines[] = "ports,hostname={$hostTag},port_id={$inv["port_id"]},ifName={$ifNameTag} ifInOctets={$inOct},ifOutOctets={$outOct},ifInUcastPkts={$inPkt},ifOutUcastPkts={$outPkt},ifInErrors={$inErr},ifOutErrors={$outErr} {$ts}";
                 }
             }
 
@@ -225,7 +225,13 @@ final class AsyncSnmpPoller
                     $perc = $total > 0 ? (int) round(($used / $total) * 100.0) : 0;
                     $memUpdates[] = ["id" => $mp["mempool_id"], "perc" => $perc, "used" => $used, "total" => $total, "free" => $free];
                     if ($rrdEnabled) {
-                        $rel = "{$host}/mempool-{$mp["type"]}-{$mp["index"]}.rrd";
+                        $mpClass = $mp["class"] ?? "";
+                        $rel = $mpClass !== ""
+                            ? "{$host}/mempool-{$mp["type"]}-{$mpClass}-{$mp["index"]}.rrd"
+                            : "{$host}/mempool-{$mp["type"]}-{$mp["index"]}.rrd";
+                        if ($rrdOnlyExisting && !is_file("{$rrdDir}/{$rel}") && $mpClass !== "") {
+                            $rel = "{$host}/mempool-{$mp["type"]}-{$mp["index"]}.rrd";
+                        }
                         if (!$rrdOnlyExisting || is_file("{$rrdDir}/{$rel}")) {
                             $rrdLines[] = "UPDATE {$rel} {$ts}:{$used}:{$free}";
                         }
