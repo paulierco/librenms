@@ -403,7 +403,7 @@ class DispatcherRun extends LnmsCommand
 
         /** @var array<int, int|string> $ids */
         $ids = Device::query()
-            ->isNotDisabled()
+            ->where('disabled', 0)
             ->when($pollerGroups !== [], static fn (Builder $query): Builder => $query->whereIn('poller_group', $pollerGroups))
             ->when($cutoff !== null, static fn (Builder $query): Builder => $query->where(static function (Builder $q) use ($cutoff): void {
                 $q->whereNull('last_polled')->orWhere('last_polled', '<=', $cutoff);
@@ -427,7 +427,7 @@ class DispatcherRun extends LnmsCommand
 
         /** @var array<int, int|string> $ids */
         $ids = Device::query()
-            ->isNotDisabled()
+            ->where('disabled', 0)
             ->when($pollerGroups !== [], static fn (Builder $query): Builder => $query->whereIn('poller_group', $pollerGroups))
             ->when($cutoff !== null, static fn (Builder $query): Builder => $query->where(static function (Builder $q) use ($cutoff): void {
                 $q->whereNull('last_discovered')->orWhere('last_discovered', '<=', $cutoff);
@@ -449,7 +449,7 @@ class DispatcherRun extends LnmsCommand
     {
         /** @var array<int, int|string> $ids */
         $ids = Device::query()
-            ->isNotDisabled()
+            ->where('disabled', 0)
             ->whereHas('services')
             ->when($pollerGroups !== [], static fn (Builder $query): Builder => $query->whereIn('poller_group', $pollerGroups))
             ->pluck('device_id')
