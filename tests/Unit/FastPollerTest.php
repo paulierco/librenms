@@ -105,6 +105,23 @@ final class FastPollerTest extends TestCase
         $this->assertSame('librenms:fastpoller:device:99:ports_php_sync:ts:360', $writtenKey);
     }
 
+    public function testDbFallbackRespectsFreshRedisFailureMarker(): void
+    {
+        LibrenmsConfig::set('fast_poller.enable', true);
+        LibrenmsConfig::set('fast_poller.skip_php_ports', true);
+        LibrenmsConfig::set('fast_poller.stale_seconds', 180);
+        LibrenmsConfig::set('fast_poller.use_db_fallback', true);
+
+        $now = 1_750_000_000;
+        FastPoller::setTestReaders(
+            fn (string $key, string $field): ?string => $field === 'fail_ts' ? (string) ($now - 10) : null,
+            fn (int $deviceId): ?int => $deviceId === 99 ? ($now - 20) : null
+        );
+
+        // Recent SQL timestamp must NOT override a fresh Redis failure marker
+        $this->assertFalse(FastPoller::shouldSkipPhpPorts(99, $now));
+    }
+
     public function testTimestampFreshnessBounds(): void
     {
         $now = 1_750_000_000;

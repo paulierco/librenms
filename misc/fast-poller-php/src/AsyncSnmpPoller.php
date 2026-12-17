@@ -203,10 +203,15 @@ final class AsyncSnmpPoller
                     $dirty = !$metaOnly || $oper !== $inv["ifOperStatus"] || $admin !== $inv["ifAdminStatus"] || $hs !== $inv["ifSpeed"] || $alias !== $inv["ifAlias"];
                     if ($dirty) {
                         $devPortUpdates[] = [
+                            "device_id" => $did,
                             "port_id" => $inv["port_id"],
+                            "ifName" => $inv["ifName"] !== "" ? $inv["ifName"] : "if{$ifIdx}",
                             "oper" => $oper,
+                            "prev_oper" => $inv["ifOperStatus"],
                             "admin" => $admin,
+                            "prev_admin" => $inv["ifAdminStatus"],
                             "speed" => $hs,
+                            "prev_speed" => $inv["ifSpeed"],
                             "alias" => substr($alias, 0, 255),
                         ];
                     }
@@ -280,7 +285,7 @@ final class AsyncSnmpPoller
                     if (isset($st["scalar_data"][$oid]) && is_numeric($st["scalar_data"][$oid])) {
                         $devProcsOk++;
                         $usage = (int) round(((float) $st["scalar_data"][$oid]) / $pr["precision"]);
-                        $devProcUpdates[] = ["id" => $pr["processor_id"], "usage" => $usage];
+                        $devProcUpdates[] = ["device_id" => $did, "id" => $pr["processor_id"], "usage" => $usage];
                         if ($rrdEnabled) {
                             $rel = "{$host}/processor-{$pr["type"]}-{$pr["index"]}.rrd";
                             if ($rrdOnlyExisting && !is_file("{$rrdDir}/{$rel}")) {
@@ -326,7 +331,7 @@ final class AsyncSnmpPoller
                         $devMemsOk++;
                         $free = max(0, $total - $used);
                         $perc = (int) round(($used / $total) * 100.0);
-                        $devMemUpdates[] = ["id" => $mp["mempool_id"], "perc" => $perc, "used" => $used, "total" => $total, "free" => $free];
+                        $devMemUpdates[] = ["device_id" => $did, "id" => $mp["mempool_id"], "perc" => $perc, "used" => $used, "total" => $total, "free" => $free];
                         if ($rrdEnabled) {
                             $mpClass = $mp["class"] ?? "";
                             $rel = $mpClass !== ""
@@ -371,7 +376,7 @@ final class AsyncSnmpPoller
                     if (isset($st["scalar_data"][$sOid]) && is_numeric($st["scalar_data"][$sOid])) {
                         $devSensorsOk++;
                         $val = round((((float) $st["scalar_data"][$sOid]) * $sn["multiplier"]) / $sn["divisor"], 4);
-                        $devSensorUpdates[] = ["id" => $sn["sensor_id"], "val" => $val];
+                        $devSensorUpdates[] = ["device_id" => $did, "id" => $sn["sensor_id"], "val" => $val];
                         if ($rrdEnabled) {
                             $safeClass = preg_replace("/[^a-zA-Z0-9,._\\-]/", "_", $sn["class"]) ?: $sn["class"];
                             $safeType = preg_replace("/[^a-zA-Z0-9,._\\-]/", "_", $sn["type"]) ?: $sn["type"];

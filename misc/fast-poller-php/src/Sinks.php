@@ -8,8 +8,9 @@ final class Sinks
 {
     private const LUA_SET_IF_NEWER = <<<'LUA'
 local cur = tonumber(redis.call("HGET", KEYS[1], "ts") or "0") or 0
+local failTs = tonumber(redis.call("HGET", KEYS[1], "fail_ts") or "0") or 0
 local nextTs = tonumber(ARGV[1]) or 0
-if nextTs >= cur then
+if nextTs > failTs and nextTs >= cur then
     redis.call("HSET", KEYS[1], "ts", ARGV[1])
     redis.call("EXPIRE", KEYS[1], tonumber(ARGV[2]))
     return 1
@@ -19,9 +20,16 @@ LUA;
 
     private const LUA_DEL_IF_NOT_NEWER = <<<'LUA'
 local cur = tonumber(redis.call("HGET", KEYS[1], "ts") or "0") or 0
+local curFail = tonumber(redis.call("HGET", KEYS[1], "fail_ts") or "0") or 0
 local failTs = tonumber(ARGV[1]) or 0
-if cur <= failTs then
-    return redis.call("DEL", KEYS[1])
+local ttl = tonumber(ARGV[2]) or 120
+if failTs >= cur then
+    redis.call("HDEL", KEYS[1], "ts")
+    if failTs > curFail then
+        redis.call("HSET", KEYS[1], "fail_ts", ARGV[1])
+    end
+    redis.call("EXPIRE", KEYS[1], ttl)
+    return 1
 end
 return 0
 LUA;
@@ -38,6 +46,7 @@ LUA;
         $pass = !empty($u["pass"]) ? urldecode((string) $u["pass"]) : null;
         $db = isset($u["path"]) ? (int) ltrim($u["path"], "/") : 0;
         $prefix = rtrim((string) $cfg->get("redis", "key_prefix", "librenms:fastpoller"), ":");
+        $ttlStr = (string) max(30, (int) $cfg->get("redis", "ttl_secs", 120));
         $ttl = (int) $cfg->get("redis", "ttl_secs", 120);
 
         if (!class_exists(\Redis::class)) {
@@ -56,6 +65,7 @@ LUA;
         $written = 0;
         foreach (array_chunk($deviceStates, 500) as $chunk) {
             $pipe = $redis->multi(\Redis::PIPELINE);
+            $isSuccessOp = [];
             foreach ($chunk as $st) {
                 $did = $st["device_id"];
                 $ts = (string) $st["ts"];
@@ -63,14 +73,22 @@ LUA;
                     $k = "{$prefix}:device:{$did}:{$mod}";
                     if (!empty($st[$flag])) {
                         $pipe->eval(self::LUA_SET_IF_NEWER, [$k, $ts, (string) $ttl], 1);
-                        $written++;
+                        $isSuccessOp[] = true;
                     } else {
-                        // Clear any prior success marker on timeout or partial cycle so PHP falls back immediately
-                        $pipe->eval(self::LUA_DEL_IF_NOT_NEWER, [$k, $ts], 1);
+                        // Record timestamped failure and remove ts so delayed older successes cannot override it
+                        $pipe->eval(self::LUA_DEL_IF_NOT_NEWER, [$k, $ts, (string) $ttl], 1);
+                        $isSuccessOp[] = false;
                     }
                 }
             }
-            $pipe->exec();
+            $results = $pipe->exec();
+            if (is_array($results)) {
+                foreach ($results as $idx => $val) {
+                    if (($isSuccessOp[$idx] ?? false) && (int) $val === 1) {
+                        $written++;
+                    }
+                }
+            }
         }
         $redis->close();
         return $written;
@@ -93,6 +111,7 @@ LUA;
         $pass = !empty($u["pass"]) ? urldecode((string) $u["pass"]) : null;
         $db = isset($u["path"]) ? (int) ltrim($u["path"], "/") : 0;
         $prefix = rtrim((string) $cfg->get("redis", "key_prefix", "librenms:fastpoller"), ":");
+        $ttlStr = (string) max(30, (int) $cfg->get("redis", "ttl_secs", 120));
 
         $entries = [];
         foreach ($deviceStates as $st) {
@@ -120,7 +139,7 @@ LUA;
                 foreach (array_chunk($entries, 500) as $chunk) {
                     $pipe = $redis->multi(\Redis::PIPELINE);
                     foreach ($chunk as [$k, $ts]) {
-                        $pipe->eval(self::LUA_DEL_IF_NOT_NEWER, [$k, $ts], 1);
+                        $pipe->eval(self::LUA_DEL_IF_NOT_NEWER, [$k, $ts, $ttlStr], 1);
                     }
                     $res = $pipe->exec();
                     if (is_array($res)) {
@@ -158,7 +177,7 @@ LUA;
             foreach (array_chunk($entries, 250) as $chunk) {
                 $buf = "";
                 foreach ($chunk as [$k, $ts]) {
-                    $buf .= $encode(["EVAL", self::LUA_DEL_IF_NOT_NEWER, "1", $k, $ts]);
+                    $buf .= $encode(["EVAL", self::LUA_DEL_IF_NOT_NEWER, "1", $k, $ts, $ttlStr]);
                 }
                 fwrite($sock, $buf);
                 for ($i = 0; $i < count($chunk); $i++) {
@@ -226,7 +245,7 @@ LUA;
         $ttlStr = (string) $ttl;
         foreach (array_chunk($deviceStates, 250) as $chunk) {
             $buf = "";
-            $cmds = 0;
+            $isSuccessOp = [];
             foreach ($chunk as $st) {
                 $did = $st["device_id"];
                 $ts = (string) $st["ts"];
@@ -234,17 +253,24 @@ LUA;
                     $k = "{$prefix}:device:{$did}:{$mod}";
                     if (!empty($st[$flag])) {
                         $buf .= $encode(["EVAL", self::LUA_SET_IF_NEWER, "1", $k, $ts, $ttlStr]);
-                        $cmds++;
-                        $written++;
+                        $isSuccessOp[] = true;
                     } else {
-                        $buf .= $encode(["EVAL", self::LUA_DEL_IF_NOT_NEWER, "1", $k, $ts]);
-                        $cmds++;
+                        $buf .= $encode(["EVAL", self::LUA_DEL_IF_NOT_NEWER, "1", $k, $ts, $ttlStr]);
+                        $isSuccessOp[] = false;
                     }
                 }
             }
-            if ($cmds > 0) {
+            if ($isSuccessOp !== []) {
                 fwrite($sock, $buf);
-                $readReplies($sock, $cmds);
+                foreach ($isSuccessOp as $isOk) {
+                    $line = fgets($sock);
+                    if ($line === false) {
+                        break;
+                    }
+                    if ($isOk && trim($line) === ":1") {
+                        $written++;
+                    }
+                }
             }
         }
 

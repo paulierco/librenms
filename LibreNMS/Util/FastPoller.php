@@ -73,9 +73,12 @@ final class FastPoller
             return true;
         }
 
-        // Note: DB fallback requires SQL poll_time writes (`metadata_changes_only = false` or
-        // `rate_flush_interval_secs <= stale_seconds`) and must not self-trigger on PHP's own sync write.
+        // Note: DB fallback must never override a recorded Redis failure (`fail_ts`) or self-trigger on PHP's own sync write.
         if ((bool) LibrenmsConfig::get('fast_poller.use_db_fallback', false)) {
+            $failTs = self::readTimestampFromRedis(self::redisPrefix() . ":device:{$deviceId}:ports", 'fail_ts');
+            if (self::isFreshTimestamp($failTs, $staleSeconds, $nowTs)) {
+                return false;
+            }
             $dbTs = self::readLatestPortPollTimeFromDb($deviceId);
             $phpSyncTs = self::readTimestampFromRedis(self::redisPrefix() . ":device:{$deviceId}:ports_php_sync", 'ts');
             $isOwnPhpWrite = $phpSyncTs !== null && $dbTs !== null && $dbTs <= ($phpSyncTs + 5);

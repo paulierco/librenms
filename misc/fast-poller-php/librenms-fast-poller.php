@@ -41,14 +41,15 @@ $dryRun = (bool) $cfg->get("general", "dry_run", false);
 $writeBack = (bool) $cfg->get("database", "write_back_enabled", false);
 $batchSize = max(100, (int) $cfg->get("database", "write_batch_size", 500));
 $rateFlushInterval = max(0, (int) $cfg->get("database", "rate_flush_interval_secs", 300));
+$emitEventlog = (bool) $cfg->get("database", "emit_eventlog", true);
 $intervalSecs = max(5, (int) $cfg->get("polling", "snmp_interval_secs", 60));
 
 $poller = new AsyncSnmpPoller();
 $hotPath = new HotPathEngine();
-/** @var array<int, array{ts:int, in_oct:int, out_oct:int, in_pkt:int, out_pkt:int, in_err:int, out_err:int}> $prevPortCounters */
+/** @var array<int, array{device_id?:int, port_id:int, ts:int, in_oct:int, out_oct:int, in_pkt:?int, out_pkt:?int, in_err:?int, out_err:?int}> $prevPortCounters */
 $prevPortCounters = [];
 
-$runCycle = function () use ($db, $poller, $hotPath, &$prevPortCounters, $cfg, $pollerGroups, $dryRun, $writeBack, $batchSize, $rateFlushInterval): void {
+$runCycle = function () use ($db, $poller, $hotPath, &$prevPortCounters, $cfg, $pollerGroups, $dryRun, $writeBack, $batchSize, $rateFlushInterval, $emitEventlog): void {
     $t0 = microtime(true);
     $devices = $db->loadInventory($pollerGroups);
     $tInv = microtime(true);
@@ -111,10 +112,27 @@ $runCycle = function () use ($db, $poller, $hotPath, &$prevPortCounters, $cfg, $
             unset($st);
         }
 
-        // 2. Write SQL updates ONLY if required time-series sinks succeeded (and exclude ports whose RRD write failed)
+        // 2. Write SQL updates ONLY if required time-series sinks succeeded, filtering out any RRD-rejected device:module pairs
         if ($writeBack && $hasTimeSeriesSink && $rrdOk && $tsdbOk) {
             try {
-                $dbWritten = $db->flushBatchedUpdates($res["port_updates"], $res["proc_updates"], $res["mem_updates"], $batchSize, $res["sensor_updates"] ?? []);
+                $filterMod = static function (array $rows, string $mod) use ($rrdFailedModules): array {
+                    if ($rrdFailedModules === []) {
+                        return $rows;
+                    }
+                    return array_values(array_filter(
+                        $rows,
+                        static fn (array $r): bool => !isset($r["device_id"]) || !isset($rrdFailedModules[$r["device_id"] . ":" . $mod])
+                    ));
+                };
+
+                $dbWritten = $db->flushBatchedUpdates(
+                    $filterMod($res["port_updates"], "ports"),
+                    $filterMod($res["proc_updates"], "processors"),
+                    $filterMod($res["mem_updates"], "mempools"),
+                    $batchSize,
+                    $filterMod($res["sensor_updates"] ?? [], "sensors"),
+                    $emitEventlog
+                );
 
                 $nowTs = (int) ($res["ts"] ?? time());
                 $doRateFlush = $hotPath->shouldFlushTelemetrySql($nowTs, $rateFlushInterval);
@@ -125,57 +143,24 @@ $runCycle = function () use ($db, $poller, $hotPath, &$prevPortCounters, $cfg, $
                         continue;
                     }
                     $prev = $prevPortCounters[$pid] ?? null;
-                    $allPresent = $prev !== null
-                        && $cur["ts"] > $prev["ts"]
-                        && $cur["in_pkt"] !== null && $prev["in_pkt"] !== null
-                        && $cur["out_pkt"] !== null && $prev["out_pkt"] !== null
-                        && $cur["in_err"] !== null && $prev["in_err"] !== null
-                        && $cur["out_err"] !== null && $prev["out_err"] !== null;
-
-                    if ($doRateFlush && $allPresent) {
+                    if ($doRateFlush && $prev !== null && $cur["ts"] > $prev["ts"]) {
                         $dt = $cur["ts"] - $prev["ts"];
-                        // Guard counter resets / reboots across all 6 core counter columns
-                        $monotonic = $cur["in_oct"] >= $prev["in_oct"]
-                            && $cur["out_oct"] >= $prev["out_oct"]
-                            && $cur["in_pkt"] >= $prev["in_pkt"]
-                            && $cur["out_pkt"] >= $prev["out_pkt"]
-                            && $cur["in_err"] >= $prev["in_err"]
-                            && $cur["out_err"] >= $prev["out_err"];
-
-                        if ($monotonic) {
-                            $dIn = $cur["in_oct"] - $prev["in_oct"];
-                            $dOut = $cur["out_oct"] - $prev["out_oct"];
-                            $dInPkt = $cur["in_pkt"] - $prev["in_pkt"];
-                            $dOutPkt = $cur["out_pkt"] - $prev["out_pkt"];
-                            $dInErr = $cur["in_err"] - $prev["in_err"];
-                            $dOutErr = $cur["out_err"] - $prev["out_err"];
+                        // Always update octet rates when monotonic; optional packet/error rates update independently when present
+                        if ($cur["in_oct"] >= $prev["in_oct"] && $cur["out_oct"] >= $prev["out_oct"]) {
+                            $calcOptRate = static function (?int $c, ?int $p, int $dt): ?int {
+                                if ($c === null || $p === null || $c < $p) {
+                                    return null;
+                                }
+                                return (int) round(($c - $p) / $dt);
+                            };
                             $rateUpdates[] = [
                                 "port_id" => $pid,
-                                "ts" => $cur["ts"],
-                                "in_oct" => $cur["in_oct"],
-                                "out_oct" => $cur["out_oct"],
-                                "in_oct_prev" => $prev["in_oct"],
-                                "out_oct_prev" => $prev["out_oct"],
-                                "in_oct_delta" => $dIn,
-                                "out_oct_delta" => $dOut,
-                                "in_oct_rate" => (int) round($dIn / $dt),
-                                "out_oct_rate" => (int) round($dOut / $dt),
-                                "in_pkt" => $cur["in_pkt"],
-                                "out_pkt" => $cur["out_pkt"],
-                                "in_pkt_prev" => $prev["in_pkt"],
-                                "out_pkt_prev" => $prev["out_pkt"],
-                                "in_pkt_delta" => $dInPkt,
-                                "out_pkt_delta" => $dOutPkt,
-                                "in_pkt_rate" => (int) round($dInPkt / $dt),
-                                "out_pkt_rate" => (int) round($dOutPkt / $dt),
-                                "in_err" => $cur["in_err"],
-                                "out_err" => $cur["out_err"],
-                                "in_err_prev" => $prev["in_err"],
-                                "out_err_prev" => $prev["out_err"],
-                                "in_err_delta" => $dInErr,
-                                "out_err_delta" => $dOutErr,
-                                "in_err_rate" => (int) round($dInErr / $dt),
-                                "out_err_rate" => (int) round($dOutErr / $dt),
+                                "in_oct_rate" => (int) round(($cur["in_oct"] - $prev["in_oct"]) / $dt),
+                                "out_oct_rate" => (int) round(($cur["out_oct"] - $prev["out_oct"]) / $dt),
+                                "in_pkt_rate" => $calcOptRate($cur["in_pkt"], $prev["in_pkt"], $dt),
+                                "out_pkt_rate" => $calcOptRate($cur["out_pkt"], $prev["out_pkt"], $dt),
+                                "in_err_rate" => $calcOptRate($cur["in_err"], $prev["in_err"], $dt),
+                                "out_err_rate" => $calcOptRate($cur["out_err"], $prev["out_err"], $dt),
                             ];
                         }
                     }
