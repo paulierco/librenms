@@ -173,6 +173,22 @@ final class FastPoller
         return self::hasFreshRedisModuleHeartbeat($deviceId, 'mempools', $staleSeconds, $nowTs);
     }
 
+    /**
+     * Determine whether the PHP `sensors` poller module can safely skip this device
+     * because `librenms-fast-poller` has already polled all numeric SNMP sensor OIDs within `stale_seconds`.
+     */
+    public static function shouldSkipPhpSensors(int $deviceId, ?int $now = null): bool
+    {
+        if ($deviceId <= 0 || ! self::isEnabled() || ! LibrenmsConfig::get('fast_poller.skip_php_sensors', false)) {
+            return false;
+        }
+
+        $nowTs = $now ?? time();
+        $staleSeconds = max(30, (int) LibrenmsConfig::get('fast_poller.stale_seconds', 180));
+
+        return self::hasFreshRedisModuleHeartbeat($deviceId, 'sensors', $staleSeconds, $nowTs);
+    }
+
     private static function redisPrefix(): string
     {
         $prefix = trim((string) LibrenmsConfig::get('fast_poller.redis_prefix', 'librenms:fastpoller'), ':');
