@@ -28,3 +28,9 @@ php -d opcache.enable_cli=1 -d opcache.jit=tracing /opt/librenms/lnms fast-ping:
 # Run continuously (15s interval)
 php -d opcache.enable_cli=1 -d opcache.jit=tracing /opt/librenms/lnms fast-ping:run --interval=15
 ```
+
+## Prerequisites & Required Packages
+- **PHP 8.4 / 8.5+ CLI** with `ext-sockets` (`sockets`) and `ext-pcntl` (graceful `SIGTERM`/`SIGINT` shutdown).
+- **Optional:** `php-redis` (`php8.5-redis`, recommended; `./lnms fast-ping:run` also works with LibreNMS's default Predis client), `php-curl` (if using standalone TSDB sink).
+- **Linux kernel sysctl (required for unprivileged `librenms` user):**
+  `net.ipv4.ping_group_range = 0 2147483647`
