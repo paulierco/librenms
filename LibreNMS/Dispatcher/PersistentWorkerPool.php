@@ -38,13 +38,31 @@ final class PersistentWorkerPool
     private int $spawnedWorkers = 0;
 
     public function __construct(
-        private readonly int $maxWorkers,
+        private int $maxWorkers,
         private readonly MemoryPressureGate $memGate,
         private readonly string $lnmsBin,
         private readonly string $baseDir,
         private readonly int $maxJobsPerWorker = 200,
         private readonly int $maxMemoryMb = 256,
     ) {
+    }
+
+    /**
+     * Dynamically resize the warm worker pool without restarting the dispatcher.
+     * Excess idle workers are shut down immediately; busy workers drain naturally.
+     */
+    public function setMaxWorkers(int $maxWorkers): void
+    {
+        $this->maxWorkers = max(1, $maxWorkers);
+        foreach (array_keys($this->workers) as $slotId) {
+            if (count($this->workers) <= $this->maxWorkers) {
+                break;
+            }
+            if (! $this->workers[$slotId]['busy']) {
+                @fwrite($this->workers[$slotId]['stdin'], "quit\n");
+                $this->destroyWorker($slotId, forceKill: false);
+            }
+        }
     }
 
     public function hasCapacity(): bool

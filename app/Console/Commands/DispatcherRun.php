@@ -135,6 +135,9 @@ class DispatcherRun extends LnmsCommand
         $lastPingStart = 0.0;
         $lastUpdateStart = microtime(true);
         $lastClusterCheckin = 0.0;
+        $lastClusterConfigReload = microtime(true);
+        $cliWorkersOverride = $this->option('workers') !== null;
+        $cliIntervalOverride = $this->option('interval') !== null;
         $intervalDevices = ['poller' => 0, 'discovery' => 0, 'services' => 0, 'alerting' => 0, 'billing' => 0, 'ping' => 0];
         $intervalSeconds = ['poller' => 0.0, 'discovery' => 0.0, 'services' => 0.0, 'alerting' => 0.0, 'billing' => 0.0, 'ping' => 0.0];
 
@@ -195,6 +198,36 @@ class DispatcherRun extends LnmsCommand
 
         while ($running) {
             $now = microtime(true);
+
+            // 0. Hot-reload PollerCluster settings every 60s so Web UI changes take effect without restarting systemd
+            if (! $runOnce && ($now - $lastClusterConfigReload) >= 60.0) {
+                $lastClusterConfigReload = $now;
+                try {
+                    $freshNode = PollerCluster::query()->where('node_id', $nodeId)->first();
+                    if ($freshNode !== null) {
+                        if (! $cliWorkersOverride && $freshNode->poller_workers !== null) {
+                            $newWorkers = max(1, (int) $freshNode->poller_workers);
+                            if ($newWorkers !== $pollerWorkers) {
+                                $this->info("Hot-reloaded poller_workers: {$pollerWorkers} -> {$newWorkers}");
+                                $pollerWorkers = $newWorkers;
+                                if ($pollerPool instanceof PersistentWorkerPool) {
+                                    $pollerPool->setMaxWorkers($pollerWorkers);
+                                }
+                            }
+                        }
+                        if (! $cliIntervalOverride && $freshNode->poller_frequency !== null) {
+                            $newFreq = max(10, (int) $freshNode->poller_frequency);
+                            if ($newFreq !== $pollerFreq) {
+                                $this->info("Hot-reloaded poller_frequency: {$pollerFreq}s -> {$newFreq}s");
+                                $pollerFreq = $newFreq;
+                                $pollerTimeout = max(10.0, (float) ($this->option('timeout') ?? max(30, $pollerFreq - 10)));
+                            }
+                        }
+                    }
+                } catch (\Throwable) {
+                    // Keep existing settings if DB is momentarily unavailable
+                }
+            }
 
             // 1. Poller queue: wall-clock cycle buckets (matching librenms-service.py)
             // so poll duration never causes 60s cadence drift; per-cycle Redis locks
