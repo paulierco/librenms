@@ -2520,6 +2520,13 @@
             "order": 3,
             "type": "boolean"
         },
+        "fast_poller.skip_php_sensors": {
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 35,
+            "type": "boolean",
+            "default": false
+        },
         "fast_poller.stale_seconds": {
             "default": 180,
             "units": "seconds",

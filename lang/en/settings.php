@@ -1046,6 +1046,10 @@ return [
                 'description' => 'Skip PHP mempools (Memory) polling when handled by Fast Poller',
                 'help' => 'Skip SNMP mempool polling in LibreNMS/Modules/Mempools.php when the sidecar has a fresh heartbeat. Non-SNMP mempools or stale heartbeats automatically fall back to PHP.',
             ],
+            'skip_php_sensors' => [
+                'description' => 'Skip PHP sensors polling when fast-poller is fresh',
+                'help' => 'Skips redundant PHP sensor SNMP polling when the async fast-poller has freshly polled numeric sensor OIDs.',
+            ],
             'stale_seconds' => [
                 'description' => 'Sidecar heartbeat stale threshold',
                 'help' => 'Maximum age (in seconds) of a sidecar heartbeat before LibreNMS falls back to standard PHP polling.',
