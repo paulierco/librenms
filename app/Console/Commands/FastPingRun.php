@@ -70,35 +70,44 @@ class FastPingRun extends LnmsCommand
                         if ($r['up']) {
                             $upCount++;
                         }
-                        $key = "{$redisPrefix}:device:{$r['device_id']}";
+                        $key = "{$redisPrefix}:device:{$r['device_id']}:icmp";
                         $lossStr = ($r['up'] && $r['loss_pct'] >= 99.5) ? '99' : (string) (int) round($r['loss_pct']);
-                        if ($rawClient instanceof \Redis) {
+                        $fields = [
+                            'up' => $r['up'] ? '1' : '0',
+                            'ts' => (string) $nowTs,
+                            'xmt' => (string) $r['xmt'],
+                            'rcv' => (string) $r['rcv'],
+                            'loss_pct' => $lossStr,
+                            'min_ms' => sprintf('%.3f', $r['min_ms']),
+                            'avg_ms' => sprintf('%.3f', $r['avg_ms']),
+                            'max_ms' => sprintf('%.3f', $r['max_ms']),
+                            'target' => $r['ip'],
+                        ];
+                        if (is_object($rawClient) && method_exists($rawClient, 'executeRaw')) {
+                            $hsetArgs = ['HSET', $key];
+                            foreach ($fields as $f => $v) {
+                                $hsetArgs[] = $f;
+                                $hsetArgs[] = $v;
+                            }
+                            $rawClient->executeRaw($hsetArgs);
+                            $rawClient->executeRaw(['EXPIRE', $key, (string) $redisTtl]);
+                        } elseif ($rawClient instanceof \Redis) {
                             $rawClient->rawcommand(
                                 'HSET',
                                 $key,
-                                'up', $r['up'] ? '1' : '0',
-                                'ts', (string) $nowTs,
-                                'xmt', (string) $r['xmt'],
-                                'rcv', (string) $r['rcv'],
-                                'loss', $lossStr,
-                                'min', sprintf('%.3f', $r['min_ms']),
-                                'avg', sprintf('%.3f', $r['avg_ms']),
-                                'max', sprintf('%.3f', $r['max_ms']),
-                                'target', $r['ip'],
+                                'up', $fields['up'],
+                                'ts', $fields['ts'],
+                                'xmt', $fields['xmt'],
+                                'rcv', $fields['rcv'],
+                                'loss_pct', $fields['loss_pct'],
+                                'min_ms', $fields['min_ms'],
+                                'avg_ms', $fields['avg_ms'],
+                                'max_ms', $fields['max_ms'],
+                                'target', $fields['target'],
                             );
                             $rawClient->rawcommand('EXPIRE', $key, (string) $redisTtl);
                         } else {
-                            $redis->hMset($key, [
-                                'up' => $r['up'] ? '1' : '0',
-                                'ts' => (string) $nowTs,
-                                'xmt' => (string) $r['xmt'],
-                                'rcv' => (string) $r['rcv'],
-                                'loss' => $lossStr,
-                                'min' => sprintf('%.3f', $r['min_ms']),
-                                'avg' => sprintf('%.3f', $r['avg_ms']),
-                                'max' => sprintf('%.3f', $r['max_ms']),
-                                'target' => $r['ip'],
-                            ]);
+                            $redis->hMset($key, $fields);
                             $redis->expire($key, $redisTtl);
                         }
                     }

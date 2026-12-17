@@ -100,16 +100,16 @@ $runSweep = function () use ($loadTargets, $pinger, $cfg, $dryRun): void {
         foreach (array_chunk($results, 2000) as $chunk) {
             $pipe = $redis->multi(\Redis::PIPELINE);
             foreach ($chunk as $r) {
-                $k = "{$prefix}:device:{$r["device_id"]}";
+                $k = "{$prefix}:device:{$r["device_id"]}:icmp";
                 $pipe->hMSet($k, [
                     "up" => $r["up"] ? "1" : "0",
-                    "loss" => (string) ((int) round($r["loss_pct"])),
-                    "min" => sprintf("%.3f", $r["min_ms"]),
-                    "avg" => sprintf("%.3f", $r["avg_ms"]),
-                    "max" => sprintf("%.3f", $r["max_ms"]),
+                    "loss_pct" => ($r["up"] && $r["loss_pct"] >= 99.5) ? "99" : (string) ((int) round($r["loss_pct"])),
+                    "min_ms" => sprintf("%.3f", $r["min_ms"]),
+                    "avg_ms" => sprintf("%.3f", $r["avg_ms"]),
+                    "max_ms" => sprintf("%.3f", $r["max_ms"]),
                     "xmt" => (string) $r["xmt"],
                     "rcv" => (string) $r["rcv"],
-                    "target_ip" => $r["ip"],
+                    "target" => $r["ip"],
                     "ts" => (string) $ts,
                 ]);
                 $pipe->expire($k, $ttl);
