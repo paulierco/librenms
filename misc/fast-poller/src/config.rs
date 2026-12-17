@@ -180,7 +180,7 @@ impl Default for TsdbConfig {
             write_url: "http://127.0.0.1:8428/api/v2/write?bucket=librenms".to_string(),
             token: String::new(),
             batch_lines: 2000,
-            timeout_ms: 5000,
+            timeout_ms: 30_000,
             gzip: true,
         }
     }

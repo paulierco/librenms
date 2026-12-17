@@ -10,7 +10,7 @@ use reqwest::Client;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::time::Duration;
-use tracing::debug;
+use tracing::{debug, warn};
 
 pub fn escape_tag(val: &str) -> String {
     if val.is_empty() {
@@ -144,23 +144,43 @@ impl TsdbSink {
     }
 
     pub async fn write_ports(&self, samples: &[PortSample]) -> Result<usize> {
-        let lines: Vec<String> = samples.iter().filter_map(format_port_line).collect();
-        self.push_lines(&lines).await
+        let batch_size = self.cfg.batch_lines.clamp(1, 20_000);
+        let mut total = 0usize;
+        for chunk in samples.chunks(batch_size) {
+            let lines: Vec<String> = chunk.iter().filter_map(format_port_line).collect();
+            total += self.push_lines(&lines).await?;
+        }
+        Ok(total)
     }
 
     pub async fn write_processors(&self, samples: &[ProcessorSample]) -> Result<usize> {
-        let lines: Vec<String> = samples.iter().filter_map(format_processor_line).collect();
-        self.push_lines(&lines).await
+        let batch_size = self.cfg.batch_lines.clamp(1, 20_000);
+        let mut total = 0usize;
+        for chunk in samples.chunks(batch_size) {
+            let lines: Vec<String> = chunk.iter().filter_map(format_processor_line).collect();
+            total += self.push_lines(&lines).await?;
+        }
+        Ok(total)
     }
 
     pub async fn write_mempools(&self, samples: &[MempoolSample]) -> Result<usize> {
-        let lines: Vec<String> = samples.iter().map(format_mempool_line).collect();
-        self.push_lines(&lines).await
+        let batch_size = self.cfg.batch_lines.clamp(1, 20_000);
+        let mut total = 0usize;
+        for chunk in samples.chunks(batch_size) {
+            let lines: Vec<String> = chunk.iter().map(format_mempool_line).collect();
+            total += self.push_lines(&lines).await?;
+        }
+        Ok(total)
     }
 
     pub async fn write_pings(&self, pings: &[PingResult]) -> Result<usize> {
-        let lines: Vec<String> = pings.iter().map(format_ping_line).collect();
-        self.push_lines(&lines).await
+        let batch_size = self.cfg.batch_lines.clamp(1, 20_000);
+        let mut total = 0usize;
+        for chunk in pings.chunks(batch_size) {
+            let lines: Vec<String> = chunk.iter().map(format_ping_line).collect();
+            total += self.push_lines(&lines).await?;
+        }
+        Ok(total)
     }
 
     async fn push_lines(&self, lines: &[String]) -> Result<usize> {
@@ -172,30 +192,58 @@ impl TsdbSink {
 
         for chunk in lines.chunks(batch_size) {
             let body_text = chunk.join("\n");
-            let mut req = self
-                .client
-                .post(&self.cfg.write_url)
-                .header("Content-Type", "text/plain; charset=utf-8");
-
-            req = if self.cfg.gzip {
+            let payload: Vec<u8> = if self.cfg.gzip {
                 let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
                 enc.write_all(body_text.as_bytes())?;
-                let gz = enc.finish()?;
-                req.header("Content-Encoding", "gzip").body(gz)
+                enc.finish()?
             } else {
-                req.body(body_text)
+                body_text.into_bytes()
             };
-            if !self.cfg.token.is_empty() {
-                req = req.header("Authorization", format!("Token {}", self.cfg.token));
+
+            let max_attempts = 3usize;
+            let mut last_err: Option<anyhow::Error> = None;
+            for attempt in 1..=max_attempts {
+                let mut req = self
+                    .client
+                    .post(&self.cfg.write_url)
+                    .header("Content-Type", "text/plain; charset=utf-8");
+                if self.cfg.gzip {
+                    req = req.header("Content-Encoding", "gzip");
+                }
+                if !self.cfg.token.is_empty() {
+                    req = req.header("Authorization", format!("Token {}", self.cfg.token));
+                }
+                match req.body(payload.clone()).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        last_err = None;
+                        break;
+                    }
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let text = resp.text().await.unwrap_or_default();
+                        let err = anyhow!("TSDB write returned HTTP {status}: {text}");
+                        if !(status.is_server_error() || status.as_u16() == 429)
+                            || attempt == max_attempts
+                        {
+                            return Err(err);
+                        }
+                        warn!(attempt, %status, "TSDB transient HTTP error; retrying");
+                        last_err = Some(err);
+                    }
+                    Err(e) => {
+                        let err = anyhow::Error::from(e)
+                            .context(format!("TSDB POST failed to {}", self.cfg.write_url));
+                        if attempt == max_attempts {
+                            return Err(err);
+                        }
+                        warn!(attempt, error = %err, "TSDB POST error; retrying");
+                        last_err = Some(err);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(500 * (1u64 << (attempt - 1)))).await;
             }
-            let resp = req
-                .send()
-                .await
-                .with_context(|| format!("TSDB POST failed to {}", self.cfg.write_url))?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
-                return Err(anyhow!("TSDB write returned HTTP {status}: {text}"));
+            if let Some(err) = last_err {
+                return Err(err);
             }
             total += chunk.len();
         }
