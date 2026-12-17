@@ -13,17 +13,25 @@ final class Sinks
             return 0;
         }
         $u = parse_url((string) $cfg->get("redis", "url", "redis://127.0.0.1:6379/0"));
-        $redis = new \Redis();
-        $redis->connect($u["host"] ?? "127.0.0.1", (int) ($u["port"] ?? 6379), 2.0);
-        if (!empty($u["pass"])) {
-            $redis->auth(urldecode((string) $u["pass"]));
-        }
+        $host = $u["host"] ?? "127.0.0.1";
+        $port = (int) ($u["port"] ?? 6379);
+        $pass = !empty($u["pass"]) ? urldecode((string) $u["pass"]) : null;
         $db = isset($u["path"]) ? (int) ltrim($u["path"], "/") : 0;
+        $prefix = rtrim((string) $cfg->get("redis", "key_prefix", "librenms:fastpoller"), ":");
+        $ttl = (int) $cfg->get("redis", "ttl_secs", 120);
+
+        if (!class_exists(\Redis::class)) {
+            return self::writeRedisResp($host, $port, $pass, $db, $prefix, $ttl, $deviceStates);
+        }
+
+        $redis = new \Redis();
+        $redis->connect($host, $port, 2.0);
+        if ($pass !== null && $pass !== "") {
+            $redis->auth($pass);
+        }
         if ($db > 0) {
             $redis->select($db);
         }
-        $prefix = rtrim((string) $cfg->get("redis", "key_prefix", "librenms:fastpoller"), ":");
-        $ttl = (int) $cfg->get("redis", "ttl_secs", 120);
 
         $written = 0;
         foreach (array_chunk($deviceStates, 1000) as $chunk) {
@@ -32,19 +40,19 @@ final class Sinks
                 $did = $st["device_id"];
                 $ts = (string) $st["ts"];
                 if ($st["ports_ok"]) {
-                    $k = "{$prefix}:ports:{$did}";
+                    $k = "{$prefix}:device:{$did}:ports";
                     $pipe->hSet($k, "ts", $ts);
                     $pipe->expire($k, $ttl);
                     $written++;
                 }
                 if ($st["procs_ok"]) {
-                    $k = "{$prefix}:processors:{$did}";
+                    $k = "{$prefix}:device:{$did}:processors";
                     $pipe->hSet($k, "ts", $ts);
                     $pipe->expire($k, $ttl);
                     $written++;
                 }
                 if ($st["mems_ok"]) {
-                    $k = "{$prefix}:mempools:{$did}";
+                    $k = "{$prefix}:device:{$did}:mempools";
                     $pipe->hSet($k, "ts", $ts);
                     $pipe->expire($k, $ttl);
                     $written++;
@@ -53,6 +61,81 @@ final class Sinks
             $pipe->exec();
         }
         $redis->close();
+        return $written;
+    }
+
+    /**
+     * Zero-dependency pure-PHP TCP RESP pipelined fallback when ext-redis (php-redis) is not installed.
+     *
+     * @param array<int, array{device_id:int, ts:int, ports_ok:bool, procs_ok:bool, mems_ok:bool}> $deviceStates
+     */
+    private static function writeRedisResp(
+        string $host,
+        int $port,
+        ?string $pass,
+        int $db,
+        string $prefix,
+        int $ttl,
+        array $deviceStates,
+    ): int {
+        $sock = @stream_socket_client("tcp://{$host}:{$port}", $errno, $errstr, 2.0);
+        if (!is_resource($sock)) {
+            return 0;
+        }
+        stream_set_timeout($sock, 2);
+
+        $encode = static function (array $parts): string {
+            $out = "*" . count($parts) . "\r\n";
+            foreach ($parts as $p) {
+                $s = (string) $p;
+                $out .= "$" . strlen($s) . "\r\n" . $s . "\r\n";
+            }
+            return $out;
+        };
+
+        $readReplies = static function ($fp, int $count): void {
+            for ($i = 0; $i < $count; $i++) {
+                $line = fgets($fp);
+                if ($line === false) {
+                    break;
+                }
+            }
+        };
+
+        if ($pass !== null && $pass !== "") {
+            fwrite($sock, $encode(["AUTH", $pass]));
+            $readReplies($sock, 1);
+        }
+        if ($db > 0) {
+            fwrite($sock, $encode(["SELECT", (string) $db]));
+            $readReplies($sock, 1);
+        }
+
+        $written = 0;
+        $ttlStr = (string) $ttl;
+        foreach (array_chunk($deviceStates, 500) as $chunk) {
+            $buf = "";
+            $cmds = 0;
+            foreach ($chunk as $st) {
+                $did = $st["device_id"];
+                $ts = (string) $st["ts"];
+                foreach (["ports_ok" => "ports", "procs_ok" => "processors", "mems_ok" => "mempools"] as $flag => $mod) {
+                    if ($st[$flag]) {
+                        $k = "{$prefix}:device:{$did}:{$mod}";
+                        $buf .= $encode(["HSET", $k, "ts", $ts]);
+                        $buf .= $encode(["EXPIRE", $k, $ttlStr]);
+                        $cmds += 2;
+                        $written++;
+                    }
+                }
+            }
+            if ($cmds > 0) {
+                fwrite($sock, $buf);
+                $readReplies($sock, $cmds);
+            }
+        }
+
+        fclose($sock);
         return $written;
     }
 
