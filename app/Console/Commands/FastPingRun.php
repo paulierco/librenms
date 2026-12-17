@@ -150,10 +150,14 @@ class FastPingRun extends LnmsCommand
             if ($rawTarget === '') {
                 continue;
             }
-            $ip = filter_var($rawTarget, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false
+            $ip = filter_var($rawTarget, FILTER_VALIDATE_IP) !== false
                 ? $rawTarget
                 : (gethostbyname($rawTarget) ?: '');
-            if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
+            if (filter_var($ip, FILTER_VALIDATE_IP) === false) {
+                $aaaa = @dns_get_record($rawTarget, DNS_AAAA);
+                $ip = is_array($aaaa) && isset($aaaa[0]['ipv6']) ? (string) $aaaa[0]['ipv6'] : '';
+            }
+            if (filter_var($ip, FILTER_VALIDATE_IP) === false) {
                 continue;
             }
             $targets[] = [
