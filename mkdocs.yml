@@ -76,7 +76,6 @@ plugins:
         'Extensions/Kafka.md': 'Extensions/metrics/Kafka.md'
         'Extensions/OpenTSDB.md': 'Extensions/metrics/OpenTSDB.md'
         'Extensions/Poller-Service.md': 'Extensions/Dispatcher-Service.md'
-    - Pure-PHP Dispatcher: Extensions/Dispatcher-PHP.md
         'Extensions/Port-Description-Parser.md': 'Extensions/Interface-Description-Parsing.md'
         'Extensions/Prometheus.md': 'Extensions/metrics/Prometheus.md'
         'General/Contributing.md': 'Developing/Getting-Started.md'
@@ -194,7 +193,7 @@ nav:
       - Cleanup Options: Support/Cleanup-options.md
       - Customizing the Web UI: Extensions/Customizing-the-Web-UI.md
       - Dispatcher Service: Extensions/Dispatcher-Service.md
-    - Pure-PHP Dispatcher: Extensions/Dispatcher-PHP.md
+      - Pure-PHP Dispatcher: Extensions/Dispatcher-PHP.md
       - Environment Variables: Support/Environment-Variables.md
       - Fast Ping Checking: Extensions/Fast-Ping-Check.md
       - Galera Database Cluster: Extensions/Galera-Cluster.md
