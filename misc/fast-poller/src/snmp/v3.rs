@@ -202,8 +202,10 @@ fn password_to_key_with_digest<D: Digest>(password: &[u8]) -> Vec<u8> {
 /// Process-wide cache for RFC 3414 / RFC 7860 password-to-key (`Ku`) derivations.
 /// Computing `Ku` hashes 1 MiB per password; fleets sharing SNMPv3 credentials across
 /// hundreds or thousands of devices avoid repeating that work on cold engine discovery.
-fn ku_cache() -> &'static DashMap<(u8, Vec<u8>), Vec<u8>> {
-    static CACHE: OnceLock<DashMap<(u8, Vec<u8>), Vec<u8>>> = OnceLock::new();
+type KuCache = DashMap<(u8, Vec<u8>), Vec<u8>>;
+
+fn ku_cache() -> &'static KuCache {
+    static CACHE: OnceLock<KuCache> = OnceLock::new();
     CACHE.get_or_init(DashMap::new)
 }
 
