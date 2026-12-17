@@ -74,7 +74,7 @@ LUA;
                 /** @phpstan-ignore arguments.count, argument.type */
                 $res = $this->redis->set($key, $this->ownerId(), 'EX', $ttl, 'NX');
 
-                return $res === true || $res === 'OK';
+                return $res === true || ((is_string($res) || $res instanceof \Stringable) && (string) $res === 'OK');
             } catch (\Throwable) {
                 return false;
             }
