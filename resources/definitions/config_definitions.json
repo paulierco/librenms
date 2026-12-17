@@ -5020,7 +5020,7 @@
         },
         "graph.backend": {
             "group": "webui",
-            "section": "graphing",
+            "section": "graph",
             "order": 5,
             "type": "select",
             "options": {
