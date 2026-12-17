@@ -2,6 +2,8 @@
 
 namespace LibreNMS\Util;
 
+use App\Data\Graphing\GraphData;
+use App\Data\Graphing\GraphDataSeries;
 use App\Data\Graphing\GraphImage;
 use App\Data\Graphing\GraphParameters;
 use App\Facades\LibrenmsConfig;
@@ -95,6 +97,144 @@ class VictoriaMetricsGraph
         $svg = self::renderSvg($spec['title'], $spec['unit'], $seriesList, max(200, $params->width), max(100, $params->height), $params->isDark());
 
         return new GraphImage(ImageFormat::Svg, $spec['title'], $svg);
+    }
+
+    /**
+     * Attempt to build interactive Chart/Series GraphData from VictoriaMetrics for GraphDataController.
+     * In `auto` mode, automatically returns null (triggering RRD failback) if VictoriaMetrics is
+     * unreachable, does not support the graph type, or lacks historical coverage for the window.
+     */
+    public static function tryGetGraphData(GraphParameters $params, ?string $backendOverride = null): ?GraphData
+    {
+        $backend = $backendOverride ?? (string) LibrenmsConfig::get('graph.backend', 'rrd');
+        if ($backend !== 'victoriametrics' && $backend !== 'auto') {
+            return null;
+        }
+
+        $type = $params->type . '_' . $params->subtype;
+        $spec = self::buildQuerySpec($type, $params);
+        if ($spec === null) {
+            return null;
+        }
+
+        $baseUrl = rtrim((string) LibrenmsConfig::get('victoriametrics.url', 'http://127.0.0.1:8428'), '/');
+        $token = (string) LibrenmsConfig::get('victoriametrics.token', '');
+        $timeout = max(1, (int) LibrenmsConfig::get('victoriametrics.timeout', 5));
+
+        $now = time();
+        $start = $params->from < 0 ? $now + $params->from : $params->from;
+        $end = $params->to <= 0 ? $now + $params->to : $params->to;
+        if ($end <= $start) {
+            $start = $end - 86400;
+        }
+        $range = $end - $start;
+        $step = max(60, (int) ceil($range / 300));
+
+        $rawSeries = [];
+        $allTimestamps = [];
+        $earliestTs = null;
+
+        foreach ($spec['queries'] as $idx => $q) {
+            $headers = $token !== '' ? ['Authorization' => 'Token ' . $token] : [];
+            try {
+                $resp = Http::timeout($timeout)->withHeaders($headers)->get($baseUrl . '/api/v1/query_range', [
+                    'query' => $q['promql'],
+                    'start' => $start,
+                    'end' => $end,
+                    'step' => $step,
+                ]);
+                if ($resp->failed()) {
+                    continue;
+                }
+                $json = $resp->json();
+                $results = $json['data']['result'] ?? [];
+                foreach ($results as $rIdx => $r) {
+                    $map = [];
+                    foreach ($r['values'] ?? [] as $pair) {
+                        if (isset($pair[0], $pair[1]) && is_numeric($pair[1])) {
+                            $ts = (int) round((float) $pair[0]);
+                            $map[$ts] = (float) $pair[1];
+                            $allTimestamps[$ts] = true;
+                            if ($earliestTs === null || $ts < $earliestTs) {
+                                $earliestTs = $ts;
+                            }
+                        }
+                    }
+                    if ($map !== []) {
+                        $rawSeries[] = [
+                            'key' => 'vm_' . $idx . '_' . $rIdx,
+                            'label' => $q['label'],
+                            'color' => $q['color'],
+                            'invert' => ($type === 'port_bits' || $type === 'port_errors') && $idx === 1,
+                            'map' => $map,
+                        ];
+                    }
+                }
+            } catch (\Throwable) {
+                return null;
+            }
+        }
+
+        if ($rawSeries === [] || $allTimestamps === [] || $earliestTs === null) {
+            return null;
+        }
+
+        // In auto mode, fail back to RRD when VictoriaMetrics doesn't cover the requested history window yet
+        if ($backend === 'auto' && $earliestTs > $start + (int) ($range * 0.25)) {
+            return null;
+        }
+
+        $timestamps = array_keys($allTimestamps);
+        sort($timestamps, SORT_NUMERIC);
+
+        $isPortBits = $type === 'port_bits';
+        $isPercent = $spec['unit'] === '%';
+
+        $seriesDtos = [];
+        foreach ($rawSeries as $s) {
+            $avg = [];
+            foreach ($timestamps as $ts) {
+                $avg[] = $s['map'][$ts] ?? null;
+            }
+            $fillColor = $isPortBits
+                ? ($s['invert'] ? '#8080C0' : '#90B040')
+                : null;
+            $lineColor = $isPortBits
+                ? ($s['invert'] ? '#606090' : '#608720')
+                : $s['color'];
+
+            $seriesDtos[] = new GraphDataSeries(
+                key: $s['key'],
+                label: $s['label'],
+                unit: $spec['unit'],
+                color: $lineColor,
+                fillColor: $fillColor,
+                maxFillColor: null,
+                rangeColor: null,
+                legendOnly: false,
+                stacked: false,
+                invert: $s['invert'],
+                drawScale: 1.0,
+                avg: $avg,
+                min: null,
+                max: null,
+                percentileColor: $isPortBits ? $lineColor : null,
+            );
+        }
+
+        return new GraphData(
+            timestamps: $timestamps,
+            axis: [
+                'label' => $spec['unit'],
+                'min' => $isPercent ? 0.0 : null,
+                'max' => $isPercent ? 100.0 : null,
+                'base' => 1000,
+                'margin' => $isPercent ? 0.0 : 0.05,
+            ],
+            series: $seriesDtos,
+            thresholds: [],
+            percentiles: $isPortBits ? [95] : [],
+        );
     }
 
     /**
