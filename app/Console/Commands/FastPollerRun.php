@@ -89,7 +89,9 @@ class FastPollerRun extends LnmsCommand
         if (function_exists('pcntl_async_signals') && function_exists('pcntl_signal')) {
             pcntl_async_signals(true);
             $forward = static function (int $sig) use ($proc): void {
-                @proc_terminate($proc, $sig);
+                if (is_resource($proc)) {
+                    @proc_terminate($proc, $sig);
+                }
             };
             pcntl_signal(SIGTERM, $forward);
             pcntl_signal(SIGINT, $forward);
