@@ -46,7 +46,7 @@ final class AsyncIcmpPinger
      * Sweep all IPv4 and IPv6 targets concurrently over non-blocking SOCK_DGRAM ICMP/ICMPv6 sockets.
      *
      * @param  list<array{device_id:int, hostname:string, ip:string}>  $targets
-     * @return list<array{device_id:int, hostname:string, ip:string, xmt:int, rcv:int, up:bool, min_ms:float, avg_ms:float, max_ms:float, loss_pct:float}>
+     * @return list<array{device_id:int, hostname:string, ip:string, xmt:int, rcv:int, up:bool, min_ms:float, avg_ms:float, max_ms:float, jitter_ms:float, loss_pct:float}>
      */
     public function sweep(
         array $targets,
@@ -217,10 +217,58 @@ final class AsyncIcmpPinger
                 'min_ms' => $up ? min($samples) : 0.0,
                 'avg_ms' => $up ? array_sum($samples) / count($samples) : 0.0,
                 'max_ms' => $up ? max($samples) : 0.0,
+                'jitter_ms' => $up ? self::computeJitterMs($samples) : 0.0,
                 'loss_pct' => $lossPct,
             ];
         }
 
         return $results;
+    }
+
+    /**
+     * Compute mean absolute consecutive RTT jitter in milliseconds.
+     *
+     * @param  list<float>  $samples
+     */
+    public static function computeJitterMs(array $samples): float
+    {
+        $n = count($samples);
+        if ($n < 2) {
+            return 0.0;
+        }
+
+        $diffSum = 0.0;
+        for ($i = 1; $i < $n; $i++) {
+            $diffSum += abs($samples[$i] - $samples[$i - 1]);
+        }
+
+        return $diffSum / ($n - 1);
+    }
+
+    /**
+     * Format a single sweep result as an Influx/VictoriaMetrics line-protocol `icmp_sla` point.
+     *
+     * @param  array{device_id:int, hostname:string, ip:string, xmt:int, rcv:int, up:bool, min_ms:float, avg_ms:float, max_ms:float, jitter_ms:float, loss_pct:float}  $result
+     */
+    public static function formatVictoriaMetricsLine(array $result, int $timestamp): string
+    {
+        $host = str_replace(['\\', ',', ' ', '='], ['\\\\', '\\,', '\\ ', '\\='], $result['hostname'] !== '' ? $result['hostname'] : '_blank_');
+        $ip = str_replace(['\\', ',', ' ', '='], ['\\\\', '\\,', '\\ ', '\\='], $result['ip'] !== '' ? $result['ip'] : '_blank_');
+
+        return sprintf(
+            'icmp_sla,hostname=%s,device_id=%d,target=%s up=%di,xmt=%di,rcv=%di,loss_pct=%.3f,rtt_min=%.3f,rtt_avg=%.3f,rtt_max=%.3f,jitter_ms=%.3f %d',
+            $host,
+            $result['device_id'],
+            $ip,
+            $result['up'] ? 1 : 0,
+            $result['xmt'],
+            $result['rcv'],
+            $result['loss_pct'],
+            $result['min_ms'],
+            $result['avg_ms'],
+            $result['max_ms'],
+            $result['jitter_ms'],
+            $timestamp
+        );
     }
 }

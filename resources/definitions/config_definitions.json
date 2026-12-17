@@ -8062,6 +8062,21 @@
             "default": 1000,
             "units": "ms",
             "order": 43
+        },
+        "fast_ping.inter_round_delay_ms": {
+            "group": "poller",
+            "section": "ping",
+            "type": "integer",
+            "default": 50,
+            "units": "ms",
+            "order": 44
+        },
+        "fast_ping.write_victoriametrics": {
+            "group": "poller",
+            "section": "ping",
+            "type": "boolean",
+            "default": false,
+            "order": 45
         }
     }
 }
