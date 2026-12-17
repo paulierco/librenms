@@ -7,38 +7,60 @@ namespace App\Console\Commands;
 use App\Console\LnmsCommand;
 use App\Facades\LibrenmsConfig;
 use App\Models\Device;
-use App\Models\PollerCluster;
-use App\Models\PollerClusterStat;
 use Illuminate\Database\Eloquent\Builder;
 use LibreNMS\Dispatcher\MemoryPressureGate;
 use LibreNMS\Dispatcher\RedisLock;
 use LibreNMS\Dispatcher\WorkerPool;
-use LibreNMS\Util\Version;
 use Symfony\Component\Console\Input\InputOption;
 
 class DispatcherRun extends LnmsCommand
 {
     protected $name = 'dispatcher:run';
 
-    protected $description = 'Run the opt-in Pure-PHP async dispatcher service using Laravel Eloquent and Redis locks';
+    protected $description = 'Run the Pure-PHP async dispatcher service (polling, discovery, alerting, services, billing, ping, daily)';
 
     public function __construct()
     {
         parent::__construct();
         $this->addOption('workers', 'w', InputOption::VALUE_REQUIRED, 'Maximum concurrent poller workers');
+        $this->addOption('discovery-workers', null, InputOption::VALUE_REQUIRED, 'Maximum concurrent discovery workers');
+        $this->addOption('services-workers', null, InputOption::VALUE_REQUIRED, 'Maximum concurrent service-check workers');
         $this->addOption('poller-group', 'g', InputOption::VALUE_REQUIRED, 'Comma-separated poller group IDs');
         $this->addOption('interval', 'i', InputOption::VALUE_REQUIRED, 'Polling cycle interval in seconds');
         $this->addOption('timeout', 't', InputOption::VALUE_REQUIRED, 'Per-device poll timeout in seconds');
         $this->addOption('memory-limit-pct', null, InputOption::VALUE_REQUIRED, 'Pause new spawns above this memory %', '85');
-        $this->addOption('once', null, InputOption::VALUE_NONE, 'Run a single dispatch cycle and exit');
-        $this->addOption('dry-run', null, InputOption::VALUE_NONE, 'Log due devices without spawning pollers');
+        $this->addOption('once', null, InputOption::VALUE_NONE, 'Run a single poller dispatch cycle and exit');
+        $this->addOption('dry-run', null, InputOption::VALUE_NONE, 'Log due jobs without spawning child processes');
     }
 
     public function handle(): int
     {
-        $maxWorkers = max(1, (int) ($this->option('workers') ?? LibrenmsConfig::get('service_poller_workers', 16)));
-        $interval = max(10, (int) ($this->option('interval') ?? LibrenmsConfig::get('service_poller_frequency', 300)));
-        $timeout = max(10.0, (float) ($this->option('timeout') ?? max(30, $interval - 10)));
+        $pollerEnabled = (bool) LibrenmsConfig::get('service_poller_enabled', true);
+        $pollerWorkers = max(1, (int) ($this->option('workers') ?? LibrenmsConfig::get('service_poller_workers', 16)));
+        $pollerFreq = max(10, (int) ($this->option('interval') ?? LibrenmsConfig::get('service_poller_frequency', 300)));
+        $pollerTimeout = max(10.0, (float) ($this->option('timeout') ?? max(30, $pollerFreq - 10)));
+
+        $discoveryEnabled = (bool) LibrenmsConfig::get('service_discovery_enabled', true);
+        $discoveryWorkers = max(0, (int) ($this->option('discovery-workers') ?? LibrenmsConfig::get('service_discovery_workers', 4)));
+        $discoveryFreq = max(60, (int) LibrenmsConfig::get('service_discovery_frequency', 21600));
+
+        $servicesEnabled = (bool) LibrenmsConfig::get('service_services_enabled', true);
+        $servicesWorkers = max(0, (int) ($this->option('services-workers') ?? LibrenmsConfig::get('service_services_workers', 4)));
+        $servicesFreq = max(30, (int) LibrenmsConfig::get('service_services_frequency', 300));
+
+        $alertingEnabled = (bool) LibrenmsConfig::get('service_alerting_enabled', true);
+        $alertingFreq = max(15, (int) LibrenmsConfig::get('service_alerting_frequency', 60));
+
+        $billingEnabled = (bool) LibrenmsConfig::get('service_billing_enabled', true);
+        $billingPollFreq = max(60, (int) LibrenmsConfig::get('service_billing_frequency', 300));
+        $billingCalcFreq = max(60, (int) LibrenmsConfig::get('service_billing_calculate_frequency', 60));
+
+        $pingEnabled = (bool) LibrenmsConfig::get('service_ping_enabled', false);
+        $pingFreq = max(15, (int) LibrenmsConfig::get('service_ping_frequency', 60));
+
+        $updateEnabled = (bool) LibrenmsConfig::get('service_update_enabled', false);
+        $updateFreq = max(3600, (int) LibrenmsConfig::get('service_update_frequency', 86400));
+
         $memLimitPct = (float) $this->option('memory-limit-pct');
         $runOnce = (bool) $this->option('once');
         $dryRun = (bool) $this->option('dry-run');
@@ -48,15 +70,21 @@ class DispatcherRun extends LnmsCommand
 
         $lock = RedisLock::fromLaravel();
         $memGate = new MemoryPressureGate($memLimitPct);
-        $pool = new WorkerPool($maxWorkers, $memGate);
+        $pollerPool = new WorkerPool($pollerWorkers, $memGate);
+        $discoveryPool = new WorkerPool(max(1, $discoveryWorkers), $memGate);
+        $servicesPool = new WorkerPool(max(1, $servicesWorkers), $memGate);
+        $schedPool = new WorkerPool(4, $memGate);
 
         $running = true;
         if (function_exists('pcntl_async_signals') && function_exists('pcntl_signal')) {
             pcntl_async_signals(true);
-            $shutdown = function () use (&$running, $pool): void {
+            $shutdown = function () use (&$running, $pollerPool, $discoveryPool, $servicesPool, $schedPool): void {
                 $running = false;
                 $this->warn('Shutdown signal received, draining workers...');
-                $pool->terminateAll();
+                $pollerPool->terminateAll();
+                $discoveryPool->terminateAll();
+                $servicesPool->terminateAll();
+                $schedPool->terminateAll();
             };
             pcntl_signal(SIGTERM, $shutdown);
             pcntl_signal(SIGINT, $shutdown);
@@ -66,98 +94,245 @@ class DispatcherRun extends LnmsCommand
         $lnmsBin = base_path('lnms');
 
         $this->info(sprintf(
-            'Pure-PHP dispatcher started (workers=%d, interval=%ds, redis=%s, mem_gate=%.0f%%)',
-            $maxWorkers,
-            $interval,
+            'Pure-PHP dispatcher started (poller=%d/%ds, discovery=%d/%ds, services=%d/%ds, alerts=%s, billing=%s, ping=%s, redis=%s, mem_gate=%.0f%%)',
+            $pollerEnabled ? $pollerWorkers : 0,
+            $pollerFreq,
+            $discoveryEnabled ? $discoveryWorkers : 0,
+            $discoveryFreq,
+            $servicesEnabled ? $servicesWorkers : 0,
+            $servicesFreq,
+            $alertingEnabled ? "{$alertingFreq}s" : 'off',
+            $billingEnabled ? "{$billingPollFreq}s" : 'off',
+            $pingEnabled ? "{$pingFreq}s" : 'off',
             $lock->isDistributed() ? 'enabled' : 'local',
             $memLimitPct
         ));
 
-        $lastCycleStart = 0.0;
-        $lastHeartbeat = 0.0;
-        $nodeId = (string) config('librenms.node_id', gethostname() ?: 'php-dispatcher');
-        $pollerName = (string) LibrenmsConfig::get('distributed_poller_name', gethostname() ?: $nodeId);
-        /** @var list<int> $queue */
-        $queue = [];
+        $lastPollStart = 0.0;
+        $lastDiscoverStart = 0.0;
+        $lastServicesStart = 0.0;
+        $lastAlertStart = 0.0;
+        $lastBillingPoll = 0.0;
+        $lastBillingCalc = 0.0;
+        $lastPingStart = 0.0;
+        $lastUpdateStart = microtime(true);
+
+        /** @var list<int> $pollQueue */
+        $pollQueue = [];
+        /** @var list<int> $discoverQueue */
+        $discoverQueue = [];
+        /** @var list<int> $servicesQueue */
+        $servicesQueue = [];
 
         while ($running) {
             $now = microtime(true);
 
-            if (($now - $lastHeartbeat) >= 30.0) {
-                $lastHeartbeat = $now;
-                $poolStats = $pool->stats();
-                self::recordHeartbeat(
-                    $nodeId,
-                    $pollerName,
-                    $pollerGroups,
-                    $maxWorkers,
-                    $interval,
-                    $poolStats['completed'],
-                    count($queue),
-                );
+            // 1. Poller queue
+            if ($pollerEnabled && $pollQueue === [] && ($now - $lastPollStart) >= $pollerFreq) {
+                $lastPollStart = $now;
+                $pollQueue = self::fetchDueDeviceIds($pollerGroups);
+                $this->line(sprintf('Queued %d devices for polling', count($pollQueue)));
             }
 
-            if ($queue === [] && ($now - $lastCycleStart) >= $interval) {
-                $lastCycleStart = $now;
-                $queue = self::fetchDueDeviceIds($pollerGroups);
-                $this->line(sprintf('Queued %d devices for polling', count($queue)));
+            $this->drainDeviceQueue(
+                queue: $pollQueue,
+                pool: $pollerPool,
+                lock: $lock,
+                lockPrefix: 'poll:device:',
+                jobPrefix: 'poll:',
+                timeout: $pollerTimeout,
+                dryRun: $dryRun,
+                baseDir: $baseDir,
+                buildCmd: static fn (int $id): array => [PHP_BINARY, $lnmsBin, 'device:poll', (string) $id, '--no-ansi'],
+            );
+
+            if (! $runOnce) {
+                // 2. Discovery queue
+                if ($discoveryEnabled && $discoveryWorkers > 0 && $discoverQueue === [] && ($now - $lastDiscoverStart) >= $discoveryFreq) {
+                    $lastDiscoverStart = $now;
+                    $discoverQueue = self::fetchDueDiscoveryDeviceIds($pollerGroups);
+                    $this->line(sprintf('Queued %d devices for discovery', count($discoverQueue)));
+                }
+                if ($discoveryEnabled && $discoveryWorkers > 0) {
+                    $this->drainDeviceQueue(
+                        queue: $discoverQueue,
+                        pool: $discoveryPool,
+                        lock: $lock,
+                        lockPrefix: 'discover:device:',
+                        jobPrefix: 'discover:',
+                        timeout: 600.0,
+                        dryRun: $dryRun,
+                        baseDir: $baseDir,
+                        buildCmd: static fn (int $id): array => [PHP_BINARY, $lnmsBin, 'device:discover', (string) $id, '--no-ansi'],
+                    );
+                }
+
+                // 3. Services checks queue
+                if ($servicesEnabled && $servicesWorkers > 0 && $servicesQueue === [] && ($now - $lastServicesStart) >= $servicesFreq) {
+                    $lastServicesStart = $now;
+                    $servicesQueue = self::fetchServiceDeviceIds($pollerGroups);
+                }
+                if ($servicesEnabled && $servicesWorkers > 0) {
+                    $this->drainDeviceQueue(
+                        queue: $servicesQueue,
+                        pool: $servicesPool,
+                        lock: $lock,
+                        lockPrefix: 'services:device:',
+                        jobPrefix: 'services:',
+                        timeout: (float) max(60, $servicesFreq - 10),
+                        dryRun: $dryRun,
+                        baseDir: $baseDir,
+                        buildCmd: static fn (int $id): array => [PHP_BINARY, base_path('check-services.php'), '-h', (string) $id],
+                    );
+                }
+
+                // 4. Cluster-singleton periodic tasks (alerting, billing, ping, daily)
+                if ($alertingEnabled && ($now - $lastAlertStart) >= $alertingFreq) {
+                    $lastAlertStart = $now;
+                    $this->dispatchSingleton($schedPool, $lock, 'alerts:run', max(30, $alertingFreq - 5), [PHP_BINARY, base_path('alerts.php')], $dryRun, $baseDir);
+                }
+                if ($billingEnabled && ($now - $lastBillingPoll) >= $billingPollFreq) {
+                    $lastBillingPoll = $now;
+                    $this->dispatchSingleton($schedPool, $lock, 'billing:poll', max(60, $billingPollFreq - 10), [PHP_BINARY, base_path('poll-billing.php')], $dryRun, $baseDir);
+                }
+                if ($billingEnabled && ($now - $lastBillingCalc) >= $billingCalcFreq) {
+                    $lastBillingCalc = $now;
+                    $this->dispatchSingleton($schedPool, $lock, 'billing:calc', max(60, $billingCalcFreq - 10), [PHP_BINARY, base_path('billing-calculate.php')], $dryRun, $baseDir);
+                }
+                if ($pingEnabled && ($now - $lastPingStart) >= $pingFreq) {
+                    $lastPingStart = $now;
+                    $this->dispatchSingleton($schedPool, $lock, 'ping:run', max(20, $pingFreq - 5), [PHP_BINARY, base_path('ping.php')], $dryRun, $baseDir);
+                }
+                if ($updateEnabled && ($now - $lastUpdateStart) >= $updateFreq) {
+                    $lastUpdateStart = $now;
+                    $this->dispatchSingleton($schedPool, $lock, 'daily:run', 1800, ['/bin/bash', base_path('daily.sh')], $dryRun, $baseDir);
+                }
             }
 
-            while ($queue !== [] && $pool->hasCapacity()) {
-                $deviceId = array_shift($queue);
-                $lockName = "poll:device:{$deviceId}";
+            $pollerPool->poll();
+            $discoveryPool->poll();
+            $servicesPool->poll();
+            $schedPool->poll();
 
-                if (! $lock->acquire($lockName, (int) ceil($timeout) + 15)) {
-                    continue;
-                }
-
-                if ($dryRun) {
-                    $this->line("DRY-RUN poll device_id={$deviceId}");
-                    $lock->release($lockName);
-                    continue;
-                }
-
-                $cmd = [PHP_BINARY, $lnmsBin, 'device:poll', (string) $deviceId, '--no-ansi'];
-                $spawned = $pool->spawn(
-                    "poll:{$deviceId}",
-                    $cmd,
-                    $timeout,
-                    static function () use ($lock, $lockName): void {
-                        $lock->release($lockName);
-                    },
-                    $baseDir
-                );
-
-                if (! $spawned) {
-                    $lock->release($lockName);
-                    array_unshift($queue, $deviceId);
-                    break;
-                }
-            }
-
-            $pool->poll();
-
-            if ($runOnce && $queue === [] && $pool->activeCount() === 0) {
+            if ($runOnce && $pollQueue === [] && $pollerPool->activeCount() === 0) {
                 break;
             }
 
             usleep(50_000);
         }
 
-        while ($pool->activeCount() > 0) {
-            $pool->poll();
+        while (
+            $pollerPool->activeCount() > 0
+            || $discoveryPool->activeCount() > 0
+            || $servicesPool->activeCount() > 0
+            || $schedPool->activeCount() > 0
+        ) {
+            $pollerPool->poll();
+            $discoveryPool->poll();
+            $servicesPool->poll();
+            $schedPool->poll();
             usleep(50_000);
         }
 
-        $stats = $pool->stats();
+        $pStats = $pollerPool->stats();
+        $dStats = $discoveryPool->stats();
+        $sStats = $schedPool->stats();
         $this->info(sprintf(
-            'Pure-PHP dispatcher stopped (completed=%d, failed=%d, timed_out=%d)',
-            $stats['completed'],
-            $stats['failed'],
-            $stats['timed_out']
+            'Pure-PHP dispatcher stopped (poll=%d/%d, discover=%d/%d, sched=%d/%d)',
+            $pStats['completed'],
+            $pStats['failed'],
+            $dStats['completed'],
+            $dStats['failed'],
+            $sStats['completed'],
+            $sStats['failed'],
         ));
 
         return self::SUCCESS;
+    }
+
+    /**
+     * @param  list<int>  $queue
+     * @param  callable(int): list<string>  $buildCmd
+     */
+    private function drainDeviceQueue(
+        array &$queue,
+        WorkerPool $pool,
+        RedisLock $lock,
+        string $lockPrefix,
+        string $jobPrefix,
+        float $timeout,
+        bool $dryRun,
+        string $baseDir,
+        callable $buildCmd,
+    ): void {
+        while ($queue !== [] && $pool->hasCapacity()) {
+            $deviceId = array_shift($queue);
+            $lockName = $lockPrefix . $deviceId;
+
+            if (! $lock->acquire($lockName, (int) ceil($timeout) + 15)) {
+                continue;
+            }
+
+            if ($dryRun) {
+                $this->line("DRY-RUN {$jobPrefix}{$deviceId}");
+                $lock->release($lockName);
+                continue;
+            }
+
+            $spawned = $pool->spawn(
+                $jobPrefix . $deviceId,
+                $buildCmd($deviceId),
+                $timeout,
+                static function () use ($lock, $lockName): void {
+                    $lock->release($lockName);
+                },
+                $baseDir
+            );
+
+            if (! $spawned) {
+                $lock->release($lockName);
+                array_unshift($queue, $deviceId);
+                break;
+            }
+        }
+    }
+
+    /**
+     * @param  list<string>  $cmd
+     */
+    private function dispatchSingleton(
+        WorkerPool $pool,
+        RedisLock $lock,
+        string $lockName,
+        int $ttlSeconds,
+        array $cmd,
+        bool $dryRun,
+        string $baseDir,
+    ): void {
+        if (! $pool->hasCapacity() || ! $lock->acquire($lockName, $ttlSeconds)) {
+            return;
+        }
+
+        if ($dryRun) {
+            $this->line("DRY-RUN {$lockName}");
+            $lock->release($lockName);
+
+            return;
+        }
+
+        $spawned = $pool->spawn(
+            $lockName,
+            $cmd,
+            (float) $ttlSeconds,
+            static function () use ($lock, $lockName): void {
+                $lock->release($lockName);
+            },
+            $baseDir
+        );
+
+        if (! $spawned) {
+            $lock->release($lockName);
+        }
     }
 
     /**
@@ -180,6 +355,44 @@ class DispatcherRun extends LnmsCommand
     }
 
     /**
+     * Fetch enabled device IDs ordered by oldest discovery using Eloquent.
+     *
+     * @param  list<int>  $pollerGroups
+     * @return list<int>
+     */
+    public static function fetchDueDiscoveryDeviceIds(array $pollerGroups = []): array
+    {
+        /** @var array<int, int|string> $ids */
+        $ids = Device::query()
+            ->isNotDisabled()
+            ->when($pollerGroups !== [], static fn (Builder $query): Builder => $query->whereIn('poller_group', $pollerGroups))
+            ->orderBy('last_discovered')
+            ->pluck('device_id')
+            ->all();
+
+        return array_values(array_map(static fn (int|string $id): int => (int) $id, $ids));
+    }
+
+    /**
+     * Fetch enabled device IDs that have Nagios/check-services configured using Eloquent.
+     *
+     * @param  list<int>  $pollerGroups
+     * @return list<int>
+     */
+    public static function fetchServiceDeviceIds(array $pollerGroups = []): array
+    {
+        /** @var array<int, int|string> $ids */
+        $ids = Device::query()
+            ->isNotDisabled()
+            ->whereHas('services')
+            ->when($pollerGroups !== [], static fn (Builder $query): Builder => $query->whereIn('poller_group', $pollerGroups))
+            ->pluck('device_id')
+            ->all();
+
+        return array_values(array_map(static fn (int|string $id): int => (int) $id, $ids));
+    }
+
+    /**
      * @return list<int>
      */
     public static function parsePollerGroups(string $raw): array
@@ -193,62 +406,5 @@ class DispatcherRun extends LnmsCommand
         }
 
         return $groups;
-    }
-
-    /**
-     * Register or refresh this dispatcher node in `poller_cluster` so it appears in the Web UI (/poller).
-     *
-     * @param  list<int>  $pollerGroups
-     */
-    private static function recordHeartbeat(
-        string $nodeId,
-        string $pollerName,
-        array $pollerGroups,
-        int $maxWorkers,
-        int $interval,
-        int $completedDevices,
-        int $pendingDevices,
-    ): void {
-        try {
-            $osName = php_uname('s') . ' ' . php_uname('r');
-            if (is_readable('/etc/os-release')) {
-                $osRelease = @parse_ini_file('/etc/os-release');
-                if (is_array($osRelease) && ! empty($osRelease['PRETTY_NAME']) && is_string($osRelease['PRETTY_NAME'])) {
-                    $osName = $osRelease['PRETTY_NAME'];
-                }
-            }
-
-            $node = PollerCluster::query()->firstOrNew(['node_id' => $nodeId]);
-            $node->node_id = $nodeId;
-            $node->poller_name = $pollerName;
-            $node->poller_version = 'php-dispatcher';
-            $node->poller_details = [
-                'librenms_version' => Version::get()->name(),
-                'php_version' => PHP_VERSION,
-                'os_version' => $osName,
-            ];
-            $node->poller_groups = implode(',', $pollerGroups);
-            $node->last_report = now();
-            $node->master = true;
-            $node->poller_enabled = true;
-            $node->poller_workers = $maxWorkers;
-            $node->poller_frequency = $interval;
-            $node->save();
-
-            $stat = PollerClusterStat::query()
-                ->where('parent_poller', $node->id)
-                ->where('poller_type', 'poller')
-                ->first() ?? new PollerClusterStat();
-            $stat->parent_poller = (int) $node->id;
-            $stat->poller_type = 'poller';
-            $stat->workers = $maxWorkers;
-            $stat->devices = $completedDevices;
-            $stat->depth = $pendingDevices;
-            $stat->worker_seconds = 0.0;
-            $stat->frequency = $interval;
-            $stat->save();
-        } catch (\Throwable) {
-            // Non-fatal: polling continues even if heartbeat write fails transiently
-        }
     }
 }

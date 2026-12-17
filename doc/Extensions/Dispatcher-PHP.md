@@ -34,3 +34,13 @@ A ready-to-use systemd unit is included at `misc/librenms-dispatcher-php.service
 - **PHP 8.4 / 8.5+ CLI** with `proc_open` enabled (not in `disable_functions`) and `ext-pcntl` (graceful `SIGTERM`/`SIGINT` worker drain).
 - **Redis (optional, recommended for distributed pollers):** Works with both `php-redis` (`php8.5-redis`, recommended for lowest latency) and LibreNMS's default Predis client; automatically falls back to local in-memory locks on single-node installs without Redis.
 - **No Python or Rust packages required.**
+
+## Full Service Parity with `librenms-service.py`
+`./lnms dispatcher:run` schedules all core LibreNMS dispatcher workloads inside a single event-driven PHP 8.4/8.5 process, reading standard `service_*` LibreNMS settings:
+- **Polling** (`lnms device:poll`, `service_poller_enabled`, `service_poller_workers`, `service_poller_frequency`)
+- **Discovery** (`lnms device:discover`, `service_discovery_enabled`, `service_discovery_workers`, `service_discovery_frequency`)
+- **Services** (`check-services.php`, `service_services_enabled`, `service_services_workers`, `service_services_frequency`)
+- **Alerting** (`alerts.php`, `service_alerting_enabled`, `service_alerting_frequency`, cluster-singleton Redis lock)
+- **Billing** (`poll-billing.php` + `billing-calculate.php`, `service_billing_enabled`, `service_billing_frequency`, `service_billing_calculate_frequency`, cluster-singleton Redis lock)
+- **Ping** (`ping.php`, `service_ping_enabled`, `service_ping_frequency`, cluster-singleton Redis lock)
+- **Daily Maintenance** (`daily.sh`, `service_update_enabled`, `service_update_frequency`, cluster-singleton Redis lock)
