@@ -1,0 +1,253 @@
+<?php
+
+namespace LibreNMS\Util;
+
+use App\Data\Graphing\GraphImage;
+use App\Data\Graphing\GraphParameters;
+use App\Facades\LibrenmsConfig;
+use App\Models\Device;
+use Illuminate\Support\Facades\Http;
+use LibreNMS\Enum\ImageFormat;
+
+/**
+ * Opt-in VictoriaMetrics PromQL graph renderer for core LibreNMS graph families
+ * (ports, processors, mempools, ICMP, sensors). Supports co-existence with RRD
+ * (`graph.backend = auto`) or full RRD replacement (`graph.backend = victoriametrics`).
+ */
+class VictoriaMetricsGraph
+{
+    public static function isEnabled(): bool
+    {
+        $backend = (string) LibrenmsConfig::get('graph.backend', 'rrd');
+
+        return $backend === 'victoriametrics' || $backend === 'auto';
+    }
+
+    /**
+     * Attempt to render the requested graph from VictoriaMetrics.
+     * Returns null when the graph type is not handled (allowing automatic fallback to RRD).
+     */
+    public static function tryRender(GraphParameters $params): ?GraphImage
+    {
+        if (! self::isEnabled()) {
+            return null;
+        }
+
+        $type = $params->type . '_' . $params->subtype;
+        $spec = self::buildQuerySpec($type, $params);
+        if ($spec === null) {
+            return null;
+        }
+
+        $baseUrl = rtrim((string) LibrenmsConfig::get('victoriametrics.url', 'http://127.0.0.1:8428'), '/');
+        $token = (string) LibrenmsConfig::get('victoriametrics.token', '');
+        $timeout = max(1, (int) LibrenmsConfig::get('victoriametrics.timeout', 5));
+
+        $start = $params->from;
+        $end = $params->to;
+        $step = max(15, (int) ceil(($end - $start) / max(60, min(300, $params->width / 2))));
+
+        $seriesList = [];
+        foreach ($spec['queries'] as $q) {
+            $headers = $token !== '' ? ['Authorization' => 'Token ' . $token] : [];
+            try {
+                $resp = Http::timeout($timeout)->withHeaders($headers)->get($baseUrl . '/api/v1/query_range', [
+                    'query' => $q['promql'],
+                    'start' => $start,
+                    'end' => $end,
+                    'step' => $step,
+                ]);
+                if ($resp->failed()) {
+                    continue;
+                }
+                $json = $resp->json();
+                $results = $json['data']['result'] ?? [];
+                foreach ($results as $r) {
+                    $pts = [];
+                    foreach ($r['values'] ?? [] as $pair) {
+                        if (isset($pair[0], $pair[1]) && is_numeric($pair[1])) {
+                            $pts[] = [(float) $pair[0], (float) $pair[1]];
+                        }
+                    }
+                    if ($pts !== []) {
+                        $seriesList[] = [
+                            'label' => $q['label'],
+                            'color' => $q['color'],
+                            'points' => $pts,
+                        ];
+                    }
+                }
+            } catch (\Throwable) {
+                return null;
+            }
+        }
+
+        if ($seriesList === []) {
+            return null;
+        }
+
+        $svg = self::renderSvg($spec['title'], $spec['unit'], $seriesList, max(200, $params->width), max(100, $params->height), $params->isDark());
+
+        return new GraphImage(ImageFormat::Svg, $spec['title'], $svg);
+    }
+
+    /**
+     * Map core LibreNMS graph types to PromQL queries against VictoriaMetrics.
+     *
+     * @return array{title:string, unit:string, queries:array<int, array{label:string, color:string, promql:string}>}|null
+     */
+    public static function buildQuerySpec(string $fullType, GraphParameters $params): ?array
+    {
+        $device = $params->device > 0 ? Device::find($params->device) : null;
+        $host = $device ? self::escapePromLabel((string) $device->hostname) : null;
+
+        if ($fullType === 'port_bits' && $host !== null) {
+            return [
+                'title' => 'Port Traffic (VictoriaMetrics)',
+                'unit' => 'bps',
+                'queries' => [
+                    ['label' => 'Inbound', 'color' => '#22c55e', 'promql' => "rate(ports_ifInOctets{hostname=\"{$host}\"}[5m]) * 8"],
+                    ['label' => 'Outbound', 'color' => '#3b82f6', 'promql' => "rate(ports_ifOutOctets{hostname=\"{$host}\"}[5m]) * 8"],
+                ],
+            ];
+        }
+
+        if ($fullType === 'port_errors' && $host !== null) {
+            return [
+                'title' => 'Port Errors (VictoriaMetrics)',
+                'unit' => 'err/s',
+                'queries' => [
+                    ['label' => 'In Errors', 'color' => '#ef4444', 'promql' => "rate(ports_ifInErrors{hostname=\"{$host}\"}[5m])"],
+                    ['label' => 'Out Errors', 'color' => '#f97316', 'promql' => "rate(ports_ifOutErrors{hostname=\"{$host}\"}[5m])"],
+                ],
+            ];
+        }
+
+        if (($fullType === 'device_processor' || $fullType === 'processor_usage') && $host !== null) {
+            return [
+                'title' => 'CPU Usage (VictoriaMetrics)',
+                'unit' => '%',
+                'queries' => [
+                    ['label' => 'CPU %', 'color' => '#f97316', 'promql' => "avg(processors_usage{hostname=\"{$host}\"})"],
+                ],
+            ];
+        }
+
+        if (($fullType === 'device_mempool' || $fullType === 'mempool_usage') && $host !== null) {
+            return [
+                'title' => 'Memory Usage (VictoriaMetrics)',
+                'unit' => '%',
+                'queries' => [
+                    ['label' => 'Mem %', 'color' => '#a855f7', 'promql' => "avg(mempools_perc{hostname=\"{$host}\"})"],
+                ],
+            ];
+        }
+
+        if (($fullType === 'device_icmp_perf' || $fullType === 'device_ping_perf') && $host !== null) {
+            return [
+                'title' => 'ICMP Latency (VictoriaMetrics)',
+                'unit' => 'ms',
+                'queries' => [
+                    ['label' => 'Avg RTT', 'color' => '#38bdf8', 'promql' => "icmp_perf_avg{hostname=\"{$host}\"}"],
+                    ['label' => 'Max RTT', 'color' => '#f59e0b', 'promql' => "icmp_perf_max{hostname=\"{$host}\"}"],
+                ],
+            ];
+        }
+
+        if (str_starts_with($fullType, 'sensor_') && $host !== null) {
+            return [
+                'title' => 'Sensor Reading (VictoriaMetrics)',
+                'unit' => '',
+                'queries' => [
+                    ['label' => 'Value', 'color' => '#10b981', 'promql' => "sensors_value{hostname=\"{$host}\"}"],
+                ],
+            ];
+        }
+
+        return null;
+    }
+
+    /**
+     * Render a lightweight, crisp standalone SVG chart from PromQL range series.
+     *
+     * @param  array<int, array{label:string, color:string, points:array<int, array{0:float, 1:float}>}>  $seriesList
+     */
+    public static function renderSvg(string $title, string $unit, array $seriesList, int $w, int $h, bool $dark = false): string
+    {
+        $bg = $dark ? '#121933' : '#ffffff';
+        $fg = $dark ? '#e6ecff' : '#1e293b';
+        $grid = $dark ? '#253159' : '#e2e8f0';
+
+        $minT = PHP_FLOAT_MAX;
+        $maxT = -PHP_FLOAT_MAX;
+        $maxV = 0.0001;
+        foreach ($seriesList as $s) {
+            foreach ($s['points'] as [$t, $v]) {
+                if ($t < $minT) {
+                    $minT = $t;
+                }
+                if ($t > $maxT) {
+                    $maxT = $t;
+                }
+                if ($v > $maxV) {
+                    $maxV = $v;
+                }
+            }
+        }
+        $spanT = max(1.0, $maxT - $minT);
+        $padL = 52;
+        $padR = 16;
+        $padT = 26;
+        $padB = 26;
+        $plotW = max(20, $w - $padL - $padR);
+        $plotH = max(20, $h - $padT - $padB);
+
+        $escTitle = htmlspecialchars($title, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+        $svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{$w}\" height=\"{$h}\" viewBox=\"0 0 {$w} {$h}\">"
+             . "<rect width=\"100%\" height=\"100%\" fill=\"{$bg}\" rx=\"4\"/>"
+             . "<text x=\"{$padL}\" y=\"17\" font-family=\"sans-serif\" font-size=\"12\" font-weight=\"bold\" fill=\"{$fg}\">{$escTitle}</text>";
+
+        for ($i = 0; $i <= 3; $i++) {
+            $y = $padT + ($plotH * $i / 3.0);
+            $val = $maxV * (1.0 - $i / 3.0);
+            $lbl = htmlspecialchars(self::formatCompact($val) . ($unit !== '' ? ' ' . $unit : ''), ENT_XML1 | ENT_QUOTES, 'UTF-8');
+            $svg .= sprintf('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="%s" stroke-dasharray="3 3"/>', $padL, $y, $w - $padR, $y, $grid);
+            $svg .= sprintf('<text x="%d" y="%.1f" text-anchor="end" font-family="sans-serif" font-size="9" fill="%s">%s</text>', $padL - 5, $y + 3, $fg, $lbl);
+        }
+
+        foreach ($seriesList as $s) {
+            $coords = [];
+            foreach ($s['points'] as [$t, $v]) {
+                $x = $padL + (($t - $minT) / $spanT) * $plotW;
+                $y = $padT + (1.0 - max(0.0, $v) / $maxV) * $plotH;
+                $coords[] = sprintf('%.1f,%.1f', $x, $y);
+            }
+            $poly = implode(' ', $coords);
+            $svg .= "<polyline fill=\"none\" stroke=\"{$s['color']}\" stroke-width=\"1.8\" points=\"{$poly}\"/>";
+        }
+
+        $svg .= '</svg>';
+
+        return $svg;
+    }
+
+    private static function escapePromLabel(string $v): string
+    {
+        return str_replace(['\\', '"', "\n"], ['\\\\', '\\"', '\\n'], $v);
+    }
+
+    private static function formatCompact(float $v): string
+    {
+        if ($v >= 1_000_000_000) {
+            return sprintf('%.1fG', $v / 1_000_000_000);
+        }
+        if ($v >= 1_000_000) {
+            return sprintf('%.1fM', $v / 1_000_000);
+        }
+        if ($v >= 1_000) {
+            return sprintf('%.1fK', $v / 1_000);
+        }
+
+        return sprintf('%.1f', $v);
+    }
+}

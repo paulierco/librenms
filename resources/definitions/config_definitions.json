@@ -4976,6 +4976,60 @@
             "section": "influxdb",
             "order": 11
         },
+        "victoriametrics.enable": {
+            "group": "external",
+            "section": "victoriametrics",
+            "order": 1,
+            "type": "boolean",
+            "default": false
+        },
+        "victoriametrics.url": {
+            "group": "external",
+            "section": "victoriametrics",
+            "order": 2,
+            "type": "text",
+            "default": "http://127.0.0.1:8428"
+        },
+        "victoriametrics.token": {
+            "group": "external",
+            "section": "victoriametrics",
+            "order": 3,
+            "type": "password",
+            "default": ""
+        },
+        "victoriametrics.batch_size": {
+            "group": "external",
+            "section": "victoriametrics",
+            "order": 4,
+            "type": "integer",
+            "default": 2000
+        },
+        "victoriametrics.gzip": {
+            "group": "external",
+            "section": "victoriametrics",
+            "order": 5,
+            "type": "boolean",
+            "default": true
+        },
+        "victoriametrics.timeout": {
+            "group": "external",
+            "section": "victoriametrics",
+            "order": 6,
+            "type": "integer",
+            "default": 5
+        },
+        "graph.backend": {
+            "group": "webui",
+            "section": "graphing",
+            "order": 5,
+            "type": "select",
+            "options": {
+                "rrd": "RRD (Default)",
+                "auto": "VictoriaMetrics with RRD fallback",
+                "victoriametrics": "VictoriaMetrics only"
+            },
+            "default": "rrd"
+        },
         "influxdbv2.enable": {
             "default": false,
             "type": "boolean",
