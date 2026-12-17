@@ -61,6 +61,45 @@ final class SnmpV3
         return $kul;
     }
 
+    /**
+     * Resolve LibreNMS SNMPv3 privacy algorithm spec:
+     * DES, AES (AES-128), AES-192, AES-256, AES-192-C, AES-256-C, 3DES.
+     *
+     * @return array{mode:string, cipher:string, key_len:int, cisco_ext:bool}
+     */
+    public static function privSpec(string $algo): array
+    {
+        return match (strtoupper(str_replace(["-", "_"], "", $algo))) {
+            "DES" => ["mode" => "des", "cipher" => "des-cbc", "key_len" => 16, "cisco_ext" => false],
+            "3DES", "3DESEDE" => ["mode" => "3des", "cipher" => "des-ede3-cbc", "key_len" => 32, "cisco_ext" => true],
+            "AES192" => ["mode" => "aes", "cipher" => "aes-192-cfb", "key_len" => 24, "cisco_ext" => false],
+            "AES256" => ["mode" => "aes", "cipher" => "aes-256-cfb", "key_len" => 32, "cisco_ext" => false],
+            "AES192C" => ["mode" => "aes", "cipher" => "aes-192-cfb", "key_len" => 24, "cisco_ext" => true],
+            "AES256C" => ["mode" => "aes", "cipher" => "aes-256-cfb", "key_len" => 32, "cisco_ext" => true],
+            default => ["mode" => "aes", "cipher" => "aes-128-cfb", "key_len" => 16, "cisco_ext" => false],
+        };
+    }
+
+    /**
+     * Derive and extend a localized privacy key to the required byte length.
+     * Supports both Blumenthal (AES-192/256) and Cisco/Reeder (AES-192-C/256-C, 3DES) extension.
+     */
+    public static function derivePrivKey(string $password, string $hashAlgo, string $engineId, int $needLen, bool $ciscoExt): string
+    {
+        $kul = self::localizeKey($password, $hashAlgo, $engineId);
+        while (strlen($kul) < $needLen) {
+            if ($ciscoExt) {
+                // Reeder / Cisco extension: Ku_next = passwordToKu(kul_so_far), Kul_next = H(Ku_next || engineId || Ku_next)
+                $kuNext = self::passwordToKu($kul, $hashAlgo);
+                $kul .= hash($hashAlgo, $kuNext . $engineId . $kuNext, true);
+            } else {
+                // Blumenthal extension (draft-blumenthal-aes-usm-04): Kul .= H(Kul)
+                $kul .= hash($hashAlgo, $kul, true);
+            }
+        }
+        return substr($kul, 0, $needLen);
+    }
+
     public static function buildDiscovery(int $msgId, int $reqId): string
     {
         $pdu = Ber::buildGetPdu($reqId, []);
@@ -102,28 +141,37 @@ final class SnmpV3
         $privParams = "";
         $scopedWire = $scopedPlain;
         if ($usePriv) {
-            $privAlgo = strtoupper(str_replace("-", "", $creds["priv_algo"]));
-            $privKul = substr(self::localizeKey($creds["priv_pass"], $spec["hash"], $engId), 0, 16);
-            if ($privAlgo === "DES") {
-                $desKey = substr($privKul, 0, 8);
-                $preIv = substr($privKul, 8, 8);
+            $pSpec = self::privSpec($creds["priv_algo"]);
+            $privKey = self::derivePrivKey($creds["priv_pass"], $spec["hash"], $engId, $pSpec["key_len"], $pSpec["cisco_ext"]);
+            if ($pSpec["mode"] === "des") {
+                $desKey = substr($privKey, 0, 8);
+                $preIv = substr($privKey, 8, 8);
                 $salt = pack("NN", $boots, self::$saltCounter++);
                 $iv = $preIv ^ $salt;
                 $pad = 8 - (strlen($scopedPlain) % 8);
                 $padded = $scopedPlain . str_repeat(chr($pad), $pad);
                 $cipher = self::desCbcEncrypt($padded, $desKey, $iv);
-                $privParams = $salt;
-                $scopedWire = Ber::encTlv(Ber::TAG_OCTET, $cipher);
+            } elseif ($pSpec["mode"] === "3des") {
+                $tDesKey = substr($privKey, 0, 24);
+                $preIv = substr($privKey, 24, 8);
+                $salt = pack("NN", $boots, self::$saltCounter++);
+                $iv = $preIv ^ $salt;
+                $pad = 8 - (strlen($scopedPlain) % 8);
+                $padded = $scopedPlain . str_repeat(chr($pad), $pad);
+                $cipher = openssl_encrypt($padded, $pSpec["cipher"], $tDesKey, OPENSSL_RAW_DATA | OPENSSL_ZERO_PADDING, $iv);
+                if ($cipher === false) {
+                    throw new \RuntimeException("3DES-EDE-CBC encryption failed");
+                }
             } else {
                 $salt = pack("J", self::$saltCounter++);
                 $iv = pack("NN", $boots, $engTime) . $salt;
-                $cipher = openssl_encrypt($scopedPlain, "aes-128-cfb", $privKul, OPENSSL_RAW_DATA, $iv);
+                $cipher = openssl_encrypt($scopedPlain, $pSpec["cipher"], $privKey, OPENSSL_RAW_DATA, $iv);
                 if ($cipher === false) {
-                    throw new \RuntimeException("AES-128-CFB encryption failed");
+                    throw new \RuntimeException("{$pSpec["cipher"]} encryption failed");
                 }
-                $privParams = $salt;
-                $scopedWire = Ber::encTlv(Ber::TAG_OCTET, $cipher);
             }
+            $privParams = $salt;
+            $scopedWire = Ber::encTlv(Ber::TAG_OCTET, $cipher);
         }
 
         $flags = 0x04 | ($useAuth ? 0x01 : 0) | ($usePriv ? 0x02 : 0);
@@ -233,19 +281,25 @@ final class SnmpV3
                 return null;
             }
             $spec = self::authSpec($creds["auth_algo"]);
-            $privAlgo = strtoupper(str_replace("-", "", $creds["priv_algo"]));
-            $privKul = substr(self::localizeKey($creds["priv_pass"], $spec["hash"], $engineId), 0, 16);
+            $pSpec = self::privSpec($creds["priv_algo"]);
+            $privKey = self::derivePrivKey($creds["priv_pass"], $spec["hash"], $engineId, $pSpec["key_len"], $pSpec["cisco_ext"]);
             $cipherBytes = substr($buf, $scopedTlv[1], $scopedTlv[2]);
-            if ($privAlgo === "DES") {
+            if ($pSpec["mode"] === "des") {
                 if ($cipherBytes === "" || (strlen($cipherBytes) % 8) !== 0) {
                     return null;
                 }
-                $desKey = substr($privKul, 0, 8);
-                $iv = substr($privKul, 8, 8) ^ $privParams;
-                $plain = self::desCbcDecrypt($cipherBytes, $desKey, $iv);
+                $plain = self::desCbcDecrypt($cipherBytes, substr($privKey, 0, 8), substr($privKey, 8, 8) ^ $privParams);
+            } elseif ($pSpec["mode"] === "3des") {
+                if ($cipherBytes === "" || (strlen($cipherBytes) % 8) !== 0) {
+                    return null;
+                }
+                $plain = openssl_decrypt($cipherBytes, $pSpec["cipher"], substr($privKey, 0, 24), OPENSSL_RAW_DATA | OPENSSL_ZERO_PADDING, substr($privKey, 24, 8) ^ $privParams);
+                if ($plain === false) {
+                    return null;
+                }
             } else {
                 $iv = pack("NN", $boots, $engTime) . $privParams;
-                $plain = openssl_decrypt($cipherBytes, "aes-128-cfb", $privKul, OPENSSL_RAW_DATA, $iv);
+                $plain = openssl_decrypt($cipherBytes, $pSpec["cipher"], $privKey, OPENSSL_RAW_DATA, $iv);
                 if ($plain === false) {
                     return null;
                 }
