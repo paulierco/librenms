@@ -14,3 +14,7 @@ A zero-dependency, pure-PHP 8.4/8.5+ async high-frequency poller for LibreNMS (`
 php -d memory_limit=2G -d opcache.enable_cli=1 -d opcache.jit=tracing -d opcache.jit_buffer_size=64M \
   /opt/librenms/misc/fast-poller-php/librenms-fast-poller.php run --config /etc/librenms-fast-poller/config.toml
 ```
+
+## Deployment Notes
+- **Redis client:** Uses `ext-redis` (`php8.5-redis`) when installed for maximum pipeline throughput, and automatically falls back to a built-in pure-PHP TCP RESP client when `ext-redis` is not present (e.g. Predis-only LibreNMS installs).
+- **Heartbeat keys:** Publishes `HSET <key_prefix>:device:<device_id>:<module> ts <unix_ts>` (`ports`, `processors`, `mempools`) with TTL `ttl_secs`, matching `LibreNMS\Util\FastPoller`.
