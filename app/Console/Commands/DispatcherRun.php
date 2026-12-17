@@ -476,31 +476,28 @@ class DispatcherRun extends LnmsCommand
                 ? $lock->renew('cluster:master', 120)
                 : $lock->acquire('cluster:master', 120);
 
-            $cluster = PollerCluster::query()->updateOrCreate(
-                ['node_id' => $nodeId],
-                [
-                    'poller_name' => $pollerName,
-                    'poller_version' => 'dispatcher-php',
-                    'poller_groups' => $pollerGroups === [] ? '0' : implode(',', $pollerGroups),
-                    'last_report' => now(),
-                    'master' => $isMaster ? 1 : 0,
-                ]
-            );
+            $cluster = PollerCluster::query()->firstOrNew(['node_id' => $nodeId]);
+            $cluster->node_id = $nodeId;
+            $cluster->poller_name = $pollerName;
+            $cluster->poller_version = 'dispatcher-php';
+            $cluster->poller_groups = $pollerGroups === [] ? '0' : implode(',', $pollerGroups);
+            $cluster->last_report = now();
+            $cluster->master = $isMaster;
+            $cluster->save();
 
             foreach ($stats as $type => $row) {
-                PollerClusterStat::query()->updateOrCreate(
-                    [
-                        'parent_poller' => $cluster->id,
-                        'poller_type' => $type,
-                    ],
-                    [
-                        'depth' => $row['depth'],
-                        'devices' => $row['devices'],
-                        'worker_seconds' => round($row['worker_seconds'], 2),
-                        'workers' => $row['workers'],
-                        'frequency' => $row['frequency'],
-                    ]
-                );
+                $stat = PollerClusterStat::query()->firstOrNew([
+                    'parent_poller' => $cluster->id,
+                    'poller_type' => $type,
+                ]);
+                $stat->parent_poller = $cluster->id;
+                $stat->poller_type = $type;
+                $stat->depth = $row['depth'];
+                $stat->devices = $row['devices'];
+                $stat->worker_seconds = round($row['worker_seconds'], 2);
+                $stat->workers = $row['workers'];
+                $stat->frequency = $row['frequency'];
+                $stat->save();
             }
         } catch (\Throwable) {
             // Best-effort UI heartbeat; never interrupt active polling
