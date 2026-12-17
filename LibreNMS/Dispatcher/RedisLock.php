@@ -71,7 +71,8 @@ LUA;
 
         if ($this->redis instanceof Connection) {
             try {
-                $res = $this->redis->command('SET', [$key, $this->ownerId(), 'EX', $ttl, 'NX']);
+                /** @phpstan-ignore arguments.count, argument.type */
+                $res = $this->redis->set($key, $this->ownerId(), 'EX', $ttl, 'NX');
 
                 return $res === true || $res === 'OK';
             } catch (\Throwable) {
@@ -100,7 +101,8 @@ LUA;
 
         if ($this->redis instanceof Connection) {
             try {
-                $res = $this->redis->command('EVAL', [self::LUA_RENEW, 1, $key, $this->ownerId(), (string) $ttl]);
+                /** @phpstan-ignore arguments.count, argument.type */
+                $res = $this->redis->eval(self::LUA_RENEW, 1, $key, $this->ownerId(), (string) $ttl);
 
                 return (int) $res === 1;
             } catch (\Throwable) {
@@ -125,7 +127,8 @@ LUA;
 
         if ($this->redis instanceof Connection) {
             try {
-                $res = $this->redis->command('EVAL', [self::LUA_UNLOCK, 1, $key, $this->ownerId()]);
+                /** @phpstan-ignore arguments.count, argument.type */
+                $res = $this->redis->eval(self::LUA_UNLOCK, 1, $key, $this->ownerId());
 
                 return (int) $res === 1;
             } catch (\Throwable) {
@@ -149,7 +152,7 @@ LUA;
 
         if ($this->redis instanceof Connection) {
             try {
-                $val = $this->redis->command('GET', [$key]);
+                $val = $this->redis->get($key);
 
                 return is_string($val) && $val === $this->ownerId();
             } catch (\Throwable) {
