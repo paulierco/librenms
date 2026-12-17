@@ -75,6 +75,23 @@ final class FastPollerTest extends TestCase
         $this->assertFalse(FastPoller::shouldSkipPhpPorts(100, $now));
     }
 
+    public function testDbFallbackIgnoresOwnPhpPortsSyncTimestamp(): void
+    {
+        LibrenmsConfig::set('fast_poller.enable', true);
+        LibrenmsConfig::set('fast_poller.skip_php_ports', true);
+        LibrenmsConfig::set('fast_poller.stale_seconds', 180);
+        LibrenmsConfig::set('fast_poller.use_db_fallback', true);
+
+        $now = 1_750_000_000;
+        FastPoller::setTestReaders(
+            fn (string $key, string $field): ?string => str_ends_with($key, ':ports_php_sync') ? (string) ($now - 20) : null,
+            fn (int $deviceId): ?int => $deviceId === 99 ? ($now - 20) : null
+        );
+
+        // Sidecar is stopped: DB poll_time matches PHP's own sync write, so PHP ports must still run
+        $this->assertFalse(FastPoller::shouldSkipPhpPorts(99, $now));
+    }
+
     public function testTimestampFreshnessBounds(): void
     {
         $now = 1_750_000_000;

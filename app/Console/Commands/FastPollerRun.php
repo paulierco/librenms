@@ -169,6 +169,11 @@ class FastPollerRun extends LnmsCommand
             ? '***'
             : (string) LibrenmsConfig::get('victoriametrics.token', '');
 
+        // Do not publish Redis skip markers when no time-series sink (rrdcached or VictoriaMetrics) is active
+        if (! $rrdcachedEnabled && ! $vmEnabled) {
+            $redisEnabled = false;
+        }
+
         $pgToml = '[' . implode(', ', $pollerGroups) . ']';
         $b = static fn (bool $v): string => $v ? 'true' : 'false';
         $q = static fn (string $s): string => '"' . str_replace(['\\', '"'], ['\\\\', '\\"'], $s) . '"';

@@ -89,6 +89,7 @@ final class AsyncSnmpPoller
 
         $ts = time();
         $portUpdates = [];
+        $portCounters = [];
         $procUpdates = [];
         $memUpdates = [];
         $sensorUpdates = [];
@@ -138,7 +139,7 @@ final class AsyncSnmpPoller
 
         $finishDevice = function (array $st, bool $ok) use (
             &$okDevices, &$errDevices, &$portsPolled, &$procsPolled, &$memsPolled, &$sensorsPolled,
-            &$portUpdates, &$procUpdates, &$memUpdates, &$sensorUpdates, &$rrdLines, &$tsdbLines, &$redisStates,
+            &$portUpdates, &$portCounters, &$procUpdates, &$memUpdates, &$sensorUpdates, &$rrdLines, &$tsdbLines, &$redisStates,
             $ts, $rrdEnabled, $rrdDir, $rrdOnlyExisting, $tsdbEnabled, $metaOnly, $pollSensors
         ): void {
             if (!$ok) {
@@ -151,129 +152,220 @@ final class AsyncSnmpPoller
             $host = $dev["hostname"];
             $hostTag = Sinks::escapeTag($host);
 
-            $pOk = false;
-            foreach ($st["port_data"] as $ifIdx => $cols) {
-                if (!isset($dev["ports"][$ifIdx])) {
-                    continue;
-                }
-                $pOk = true;
-                $portsPolled++;
-                $inv = $dev["ports"][$ifIdx];
-                $inOct = (int) ($cols[".1.3.6.1.2.1.31.1.1.1.6"] ?? 0);
-                $outOct = (int) ($cols[".1.3.6.1.2.1.31.1.1.1.10"] ?? 0);
-                $inPkt = (int) ($cols[".1.3.6.1.2.1.31.1.1.1.7"] ?? 0);
-                $outPkt = (int) ($cols[".1.3.6.1.2.1.31.1.1.1.11"] ?? 0);
-                $inErr = (int) ($cols[".1.3.6.1.2.1.2.2.1.14"] ?? 0);
-                $outErr = (int) ($cols[".1.3.6.1.2.1.2.2.1.20"] ?? 0);
-                $inDisc = (int) ($cols[".1.3.6.1.2.1.2.2.1.13"] ?? 0);
-                $outDisc = (int) ($cols[".1.3.6.1.2.1.2.2.1.19"] ?? 0);
-                $hs = isset($cols[".1.3.6.1.2.1.31.1.1.1.15"]) ? ((int) $cols[".1.3.6.1.2.1.31.1.1.1.15"]) * 1000000 : $inv["ifSpeed"];
-                $alias = isset($cols[".1.3.6.1.2.1.31.1.1.1.18"]) ? (string) $cols[".1.3.6.1.2.1.31.1.1.1.18"] : $inv["ifAlias"];
-                $admin = self::STATUS_MAP[(int) ($cols[".1.3.6.1.2.1.2.2.1.7"] ?? 1)] ?? "up";
-                $oper = self::STATUS_MAP[(int) ($cols[".1.3.6.1.2.1.2.2.1.8"] ?? 1)] ?? "up";
-
-                $dirty = !$metaOnly || $oper !== $inv["ifOperStatus"] || $admin !== $inv["ifAdminStatus"] || $hs !== $inv["ifSpeed"] || $alias !== $inv["ifAlias"];
-                if ($dirty) {
-                    $portUpdates[] = [
-                        "port_id" => $inv["port_id"],
-                        "oper" => $oper,
-                        "admin" => $admin,
-                        "speed" => $hs,
-                        "alias" => substr($alias, 0, 255),
-                        "ts" => $ts,
-                    ];
-                }
-                if ($rrdEnabled) {
-                    $rel = "{$host}/port-id{$inv["port_id"]}.rrd";
-                    if (!$rrdOnlyExisting || is_file("{$rrdDir}/{$rel}")) {
-                        $rrdLines[] = "UPDATE {$rel} {$ts}:{$inOct}:{$outOct}:{$inErr}:{$outErr}:{$inPkt}:{$outPkt}:U:U:{$inDisc}:{$outDisc}:U:U:U:U:U";
+            $expectedPorts = count($dev["ports"]);
+            $completePorts = 0;
+            $devPortUpdates = [];
+            $devPortCounters = [];
+            $devPortRrd = [];
+            $devPortTsdb = [];
+            if (empty($st["ports_error"]) && $dev["version"] !== 1 && $expectedPorts > 0) {
+                foreach ($dev["ports"] as $ifIdx => $inv) {
+                    $cols = $st["port_data"][$ifIdx] ?? null;
+                    if (!is_array($cols)) {
+                        continue;
                     }
-                }
-                if ($tsdbEnabled) {
-                    $ifNameTag = Sinks::escapeTag($inv["ifName"] !== "" ? $inv["ifName"] : "if{$ifIdx}");
-                    $tsdbLines[] = "ports,hostname={$hostTag},port_id={$inv["port_id"]},ifName={$ifNameTag} ifInOctets={$inOct},ifOutOctets={$outOct},ifInUcastPkts={$inPkt},ifOutUcastPkts={$outPkt},ifInErrors={$inErr},ifOutErrors={$outErr} {$ts}";
-                }
-            }
+                    // Require mandatory 64-bit counters and admin/oper status so partial responses never invent 0 or "up"
+                    if (
+                        !isset($cols[".1.3.6.1.2.1.31.1.1.1.6"], $cols[".1.3.6.1.2.1.31.1.1.1.10"], $cols[".1.3.6.1.2.1.2.2.1.7"], $cols[".1.3.6.1.2.1.2.2.1.8"])
+                    ) {
+                        continue;
+                    }
+                    $adminCode = (int) $cols[".1.3.6.1.2.1.2.2.1.7"];
+                    $operCode = (int) $cols[".1.3.6.1.2.1.2.2.1.8"];
+                    if (!isset(self::STATUS_MAP[$adminCode], self::STATUS_MAP[$operCode])) {
+                        continue;
+                    }
 
-            $prOk = false;
-            foreach ($dev["processors"] as $pr) {
-                $oid = "." . ltrim($pr["oid"], ".");
-                if (isset($st["scalar_data"][$oid])) {
-                    $prOk = true;
-                    $procsPolled++;
-                    $usage = (int) round(((float) $st["scalar_data"][$oid]) / $pr["precision"]);
-                    $procUpdates[] = ["id" => $pr["processor_id"], "usage" => $usage];
+                    $completePorts++;
+                    $inOct = (int) $cols[".1.3.6.1.2.1.31.1.1.1.6"];
+                    $outOct = (int) $cols[".1.3.6.1.2.1.31.1.1.1.10"];
+                    $inPkt = isset($cols[".1.3.6.1.2.1.31.1.1.1.7"]) ? (int) $cols[".1.3.6.1.2.1.31.1.1.1.7"] : null;
+                    $outPkt = isset($cols[".1.3.6.1.2.1.31.1.1.1.11"]) ? (int) $cols[".1.3.6.1.2.1.31.1.1.1.11"] : null;
+                    $inErr = isset($cols[".1.3.6.1.2.1.2.2.1.14"]) ? (int) $cols[".1.3.6.1.2.1.2.2.1.14"] : null;
+                    $outErr = isset($cols[".1.3.6.1.2.1.2.2.1.20"]) ? (int) $cols[".1.3.6.1.2.1.2.2.1.20"] : null;
+                    $inDisc = isset($cols[".1.3.6.1.2.1.2.2.1.13"]) ? (int) $cols[".1.3.6.1.2.1.2.2.1.13"] : null;
+                    $outDisc = isset($cols[".1.3.6.1.2.1.2.2.1.19"]) ? (int) $cols[".1.3.6.1.2.1.2.2.1.19"] : null;
+                    $hs = isset($cols[".1.3.6.1.2.1.31.1.1.1.15"]) ? ((int) $cols[".1.3.6.1.2.1.31.1.1.1.15"]) * 1000000 : $inv["ifSpeed"];
+                    $alias = isset($cols[".1.3.6.1.2.1.31.1.1.1.18"]) ? (string) $cols[".1.3.6.1.2.1.31.1.1.1.18"] : $inv["ifAlias"];
+                    $admin = self::STATUS_MAP[$adminCode];
+                    $oper = self::STATUS_MAP[$operCode];
+
+                    $dirty = !$metaOnly || $oper !== $inv["ifOperStatus"] || $admin !== $inv["ifAdminStatus"] || $hs !== $inv["ifSpeed"] || $alias !== $inv["ifAlias"];
+                    if ($dirty) {
+                        $devPortUpdates[] = [
+                            "port_id" => $inv["port_id"],
+                            "oper" => $oper,
+                            "admin" => $admin,
+                            "speed" => $hs,
+                            "alias" => substr($alias, 0, 255),
+                        ];
+                    }
+                    $devPortCounters[] = [
+                        "port_id" => $inv["port_id"],
+                        "ts" => $ts,
+                        "in_oct" => $inOct,
+                        "out_oct" => $outOct,
+                        "in_pkt" => $inPkt ?? 0,
+                        "out_pkt" => $outPkt ?? 0,
+                        "in_err" => $inErr ?? 0,
+                        "out_err" => $outErr ?? 0,
+                    ];
                     if ($rrdEnabled) {
-                        $rel = "{$host}/processor-{$pr["type"]}-{$pr["index"]}.rrd";
+                        $rel = "{$host}/port-id{$inv["port_id"]}.rrd";
                         if (!$rrdOnlyExisting || is_file("{$rrdDir}/{$rel}")) {
-                            $rrdLines[] = "UPDATE {$rel} {$ts}:{$usage}";
+                            $inErrStr = $inErr !== null ? (string) $inErr : "U";
+                            $outErrStr = $outErr !== null ? (string) $outErr : "U";
+                            $inPktStr = $inPkt !== null ? (string) $inPkt : "U";
+                            $outPktStr = $outPkt !== null ? (string) $outPkt : "U";
+                            $inDiscStr = $inDisc !== null ? (string) $inDisc : "U";
+                            $outDiscStr = $outDisc !== null ? (string) $outDisc : "U";
+                            $devPortRrd[] = "UPDATE {$rel} {$ts}:{$inOct}:{$outOct}:{$inErrStr}:{$outErrStr}:{$inPktStr}:{$outPktStr}:U:U:{$inDiscStr}:{$outDiscStr}:U:U:U:U:U";
                         }
                     }
                     if ($tsdbEnabled) {
-                        $tsdbLines[] = "processors,hostname={$hostTag},processor_id={$pr["processor_id"]} usage={$usage} {$ts}";
+                        $ifNameTag = Sinks::escapeTag($inv["ifName"] !== "" ? $inv["ifName"] : "if{$ifIdx}");
+                        $fields = ["ifInOctets={$inOct}", "ifOutOctets={$outOct}"];
+                        if ($inPkt !== null) {
+                            $fields[] = "ifInUcastPkts={$inPkt}";
+                        }
+                        if ($outPkt !== null) {
+                            $fields[] = "ifOutUcastPkts={$outPkt}";
+                        }
+                        if ($inErr !== null) {
+                            $fields[] = "ifInErrors={$inErr}";
+                        }
+                        if ($outErr !== null) {
+                            $fields[] = "ifOutErrors={$outErr}";
+                        }
+                        $devPortTsdb[] = "ports,hostname={$hostTag},port_id={$inv["port_id"]},ifName={$ifNameTag} " . implode(",", $fields) . " {$ts}";
                     }
+                }
+            }
+            $pOk = $expectedPorts > 0 && $completePorts === $expectedPorts;
+            if ($pOk) {
+                $portsPolled += $completePorts;
+                array_push($portUpdates, ...$devPortUpdates);
+                array_push($portCounters, ...$devPortCounters);
+                array_push($rrdLines, ...$devPortRrd);
+                array_push($tsdbLines, ...$devPortTsdb);
+            }
+
+            $prOk = false;
+            $expectedProcs = count($dev["processors"]);
+            $devProcsOk = 0;
+            $devProcUpdates = [];
+            $devProcRrd = [];
+            $devProcTsdb = [];
+            if (empty($st["scalar_error"]) && $expectedProcs > 0) {
+                foreach ($dev["processors"] as $pr) {
+                    $oid = "." . ltrim($pr["oid"], ".");
+                    if (isset($st["scalar_data"][$oid]) && is_numeric($st["scalar_data"][$oid])) {
+                        $devProcsOk++;
+                        $usage = (int) round(((float) $st["scalar_data"][$oid]) / $pr["precision"]);
+                        $devProcUpdates[] = ["id" => $pr["processor_id"], "usage" => $usage];
+                        if ($rrdEnabled) {
+                            $rel = "{$host}/processor-{$pr["type"]}-{$pr["index"]}.rrd";
+                            if (!$rrdOnlyExisting || is_file("{$rrdDir}/{$rel}")) {
+                                $devProcRrd[] = "UPDATE {$rel} {$ts}:{$usage}";
+                            }
+                        }
+                        if ($tsdbEnabled) {
+                            $devProcTsdb[] = "processors,hostname={$hostTag},processor_id={$pr["processor_id"]} usage={$usage} {$ts}";
+                        }
+                    }
+                }
+                $prOk = $devProcsOk === $expectedProcs;
+                if ($prOk) {
+                    $procsPolled += $devProcsOk;
+                    array_push($procUpdates, ...$devProcUpdates);
+                    array_push($rrdLines, ...$devProcRrd);
+                    array_push($tsdbLines, ...$devProcTsdb);
                 }
             }
 
             $mOk = false;
-            foreach ($dev["mempools"] as $mp) {
-                $uOid = $mp["used_oid"] !== "" ? "." . ltrim($mp["used_oid"], ".") : ".1.3.6.1.2.1.25.2.3.1.6.{$mp["index"]}";
-                $tOid = $mp["total_oid"] !== "" ? "." . ltrim($mp["total_oid"], ".") : ".1.3.6.1.2.1.25.2.3.1.5.{$mp["index"]}";
-                if (isset($st["scalar_data"][$uOid])) {
-                    $mOk = true;
-                    $memsPolled++;
-                    $used = ((int) $st["scalar_data"][$uOid]) * $mp["precision"];
-                    $total = isset($st["scalar_data"][$tOid]) ? ((int) $st["scalar_data"][$tOid]) * $mp["precision"] : max($used, 1);
-                    $free = max(0, $total - $used);
-                    $perc = $total > 0 ? (int) round(($used / $total) * 100.0) : 0;
-                    $memUpdates[] = ["id" => $mp["mempool_id"], "perc" => $perc, "used" => $used, "total" => $total, "free" => $free];
-                    if ($rrdEnabled) {
-                        $mpClass = $mp["class"] ?? "";
-                        $rel = $mpClass !== ""
-                            ? "{$host}/mempool-{$mp["type"]}-{$mpClass}-{$mp["index"]}.rrd"
-                            : "{$host}/mempool-{$mp["type"]}-{$mp["index"]}.rrd";
-                        if ($rrdOnlyExisting && !is_file("{$rrdDir}/{$rel}") && $mpClass !== "") {
-                            $rel = "{$host}/mempool-{$mp["type"]}-{$mp["index"]}.rrd";
+            $expectedMems = count($dev["mempools"]);
+            $devMemsOk = 0;
+            $devMemUpdates = [];
+            $devMemRrd = [];
+            $devMemTsdb = [];
+            if (empty($st["scalar_error"]) && $expectedMems > 0) {
+                foreach ($dev["mempools"] as $mp) {
+                    $uOid = $mp["used_oid"] !== "" ? "." . ltrim($mp["used_oid"], ".") : ".1.3.6.1.2.1.25.2.3.1.6.{$mp["index"]}";
+                    $tOid = $mp["total_oid"] !== "" ? "." . ltrim($mp["total_oid"], ".") : ".1.3.6.1.2.1.25.2.3.1.5.{$mp["index"]}";
+                    if (isset($st["scalar_data"][$uOid], $st["scalar_data"][$tOid]) && is_numeric($st["scalar_data"][$uOid]) && is_numeric($st["scalar_data"][$tOid])) {
+                        $used = ((int) $st["scalar_data"][$uOid]) * $mp["precision"];
+                        $total = ((int) $st["scalar_data"][$tOid]) * $mp["precision"];
+                        if ($total <= 0) {
+                            continue;
                         }
-                        if (!$rrdOnlyExisting || is_file("{$rrdDir}/{$rel}")) {
-                            $rrdLines[] = "UPDATE {$rel} {$ts}:{$used}:{$free}";
+                        $devMemsOk++;
+                        $free = max(0, $total - $used);
+                        $perc = (int) round(($used / $total) * 100.0);
+                        $devMemUpdates[] = ["id" => $mp["mempool_id"], "perc" => $perc, "used" => $used, "total" => $total, "free" => $free];
+                        if ($rrdEnabled) {
+                            $mpClass = $mp["class"] ?? "";
+                            $rel = $mpClass !== ""
+                                ? "{$host}/mempool-{$mp["type"]}-{$mpClass}-{$mp["index"]}.rrd"
+                                : "{$host}/mempool-{$mp["type"]}-{$mp["index"]}.rrd";
+                            if ($rrdOnlyExisting && !is_file("{$rrdDir}/{$rel}") && $mpClass !== "") {
+                                $rel = "{$host}/mempool-{$mp["type"]}-{$mp["index"]}.rrd";
+                            }
+                            if (!$rrdOnlyExisting || is_file("{$rrdDir}/{$rel}")) {
+                                $devMemRrd[] = "UPDATE {$rel} {$ts}:{$used}:{$free}";
+                            }
+                        }
+                        if ($tsdbEnabled) {
+                            $devMemTsdb[] = "mempools,hostname={$hostTag},mempool_id={$mp["mempool_id"]} used={$used},free={$free},perc={$perc} {$ts}";
                         }
                     }
-                    if ($tsdbEnabled) {
-                        $tsdbLines[] = "mempools,hostname={$hostTag},mempool_id={$mp["mempool_id"]} used={$used},free={$free},perc={$perc} {$ts}";
-                    }
+                }
+                $mOk = $devMemsOk === $expectedMems;
+                if ($mOk) {
+                    $memsPolled += $devMemsOk;
+                    array_push($memUpdates, ...$devMemUpdates);
+                    array_push($rrdLines, ...$devMemRrd);
+                    array_push($tsdbLines, ...$devMemTsdb);
                 }
             }
 
             $sOk = false;
             $devSensors = $dev["sensors"] ?? [];
-            if ($pollSensors && ($dev["sensors_complete"] ?? false) && $devSensors !== []) {
+            if (empty($st["scalar_error"]) && $pollSensors && ($dev["sensors_complete"] ?? false) && $devSensors !== []) {
                 $devSensorsOk = 0;
+                $devSensorUpdates = [];
+                $devSensorRrd = [];
+                $devSensorTsdb = [];
                 foreach ($devSensors as $sn) {
                     $sOid = $sn["oid"];
                     if (isset($st["scalar_data"][$sOid]) && is_numeric($st["scalar_data"][$sOid])) {
                         $devSensorsOk++;
-                        $sensorsPolled++;
                         $val = round((((float) $st["scalar_data"][$sOid]) * $sn["multiplier"]) / $sn["divisor"], 4);
-                        $sensorUpdates[] = ["id" => $sn["sensor_id"], "val" => $val];
+                        $devSensorUpdates[] = ["id" => $sn["sensor_id"], "val" => $val];
                         if ($rrdEnabled) {
                             $safeClass = preg_replace("/[^a-zA-Z0-9,._\\-]/", "_", $sn["class"]) ?: $sn["class"];
                             $safeType = preg_replace("/[^a-zA-Z0-9,._\\-]/", "_", $sn["type"]) ?: $sn["type"];
                             $safeIdx = preg_replace("/[^a-zA-Z0-9,._\\-]/", "_", $sn["index"]) ?: $sn["index"];
                             $rel = "{$host}/sensor-{$safeClass}-{$safeType}-{$safeIdx}.rrd";
                             if (!$rrdOnlyExisting || is_file("{$rrdDir}/{$rel}")) {
-                                $rrdLines[] = "UPDATE {$rel} {$ts}:{$val}";
+                                $devSensorRrd[] = "UPDATE {$rel} {$ts}:{$val}";
                             }
                         }
                         if ($tsdbEnabled) {
                             $cTag = Sinks::escapeTag($sn["class"]);
                             $tTag = Sinks::escapeTag($sn["type"]);
                             $iTag = Sinks::escapeTag($sn["index"]);
-                            $tsdbLines[] = "sensor,hostname={$hostTag},sensor_class={$cTag},sensor_type={$tTag},sensor_index={$iTag} sensor={$val} {$ts}";
+                            $devSensorTsdb[] = "sensor,hostname={$hostTag},sensor_class={$cTag},sensor_type={$tTag},sensor_index={$iTag} sensor={$val} {$ts}";
                         }
                     }
                 }
                 $sOk = $devSensorsOk === count($devSensors);
+                if ($sOk) {
+                    $sensorsPolled += $devSensorsOk;
+                    array_push($sensorUpdates, ...$devSensorUpdates);
+                    array_push($rrdLines, ...$devSensorRrd);
+                    array_push($tsdbLines, ...$devSensorTsdb);
+                }
             }
 
             $redisStates[] = [
@@ -334,6 +426,8 @@ final class AsyncSnmpPoller
                 "retries" => 0,
                 "port_data" => [],
                 "scalar_data" => [],
+                "ports_error" => false,
+                "scalar_error" => false,
                 "get_oids" => [],
                 "get_rem" => [],
                 "req_id" => 0,
@@ -348,7 +442,8 @@ final class AsyncSnmpPoller
                 $sendStep($st);
                 return;
             }
-            if ($pollPorts && $dev["ports"] !== []) {
+            // SNMPv1 does not support GETBULK (RFC 1157); defer v1 port walks to standard PHP
+            if ($pollPorts && $dev["version"] !== 1 && $dev["ports"] !== []) {
                 $sendStep($st);
             } else {
                 $advanceScalarOrFinish($st);
@@ -447,7 +542,13 @@ final class AsyncSnmpPoller
                     }
 
                     // Handle PDU
+                    $errStatus = (int) ($pdu["error_status"] ?? 0);
                     if ($st["phase"] === "ports") {
+                        if ($errStatus !== 0) {
+                            $st["ports_error"] = true;
+                            $advanceScalarOrFinish($st);
+                            continue;
+                        }
                         $bases = $st["bases"];
                         $nCols = count($bases);
                         $newCursors = [];
@@ -495,6 +596,12 @@ final class AsyncSnmpPoller
                         }
                     } else {
                         // phase === "scalar_get"
+                        if ($errStatus !== 0) {
+                            $st["scalar_error"] = true;
+                            $activeCount--;
+                            $finishDevice($st, true);
+                            continue;
+                        }
                         foreach ($pdu["varbinds"] as [$oid, $vTag, $val]) {
                             if ($val !== null && $vTag !== Ber::TAG_NO_SUCH_OBJ && $vTag !== Ber::TAG_NO_SUCH_INST && $vTag !== Ber::TAG_END_OF_MIB) {
                                 $st["scalar_data"][$oid] = $val;
@@ -547,12 +654,14 @@ final class AsyncSnmpPoller
             "snmp_packets" => $packetsSent,
             "snmp_retries" => $retriesTotal,
             "port_updates" => $portUpdates,
+            "port_counters" => $portCounters,
             "proc_updates" => $procUpdates,
             "mem_updates" => $memUpdates,
             "sensor_updates" => $sensorUpdates,
             "rrd_lines" => $rrdLines,
             "tsdb_lines" => $tsdbLines,
             "redis_states" => $redisStates,
+            "ts" => $ts,
         ];
     }
 }

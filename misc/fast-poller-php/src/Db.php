@@ -339,12 +339,12 @@ final class Db
                 $params = [];
                 foreach ($chunk as $i => $u) {
                     $union[] = $i === 0
-                        ? "SELECT CAST(? AS UNSIGNED) AS port_id, CAST(? AS CHAR(16)) AS ifOperStatus, CAST(? AS CHAR(16)) AS ifAdminStatus, CAST(? AS SIGNED) AS ifSpeed, CAST(? AS CHAR(255)) AS ifAlias, CAST(? AS UNSIGNED) AS poll_time"
-                        : "SELECT ?, ?, ?, ?, ?, ?";
-                    array_push($params, $u["port_id"], $u["oper"], $u["admin"], $u["speed"], $u["alias"], $u["ts"]);
+                        ? "SELECT CAST(? AS UNSIGNED) AS port_id, CAST(? AS CHAR(16)) AS ifOperStatus, CAST(? AS CHAR(16)) AS ifAdminStatus, CAST(? AS SIGNED) AS ifSpeed, CAST(? AS CHAR(255)) AS ifAlias"
+                        : "SELECT ?, ?, ?, ?, ?";
+                    array_push($params, $u["port_id"], $u["oper"], $u["admin"], $u["speed"], $u["alias"]);
                 }
                 $sql = "UPDATE ports p INNER JOIN (" . implode(" UNION ALL ", $union) . ") v ON p.port_id = v.port_id "
-                     . "SET p.ifOperStatus = v.ifOperStatus, p.ifAdminStatus = v.ifAdminStatus, p.ifSpeed = v.ifSpeed, p.ifAlias = v.ifAlias, p.poll_time = v.poll_time "
+                     . "SET p.ifOperStatus = v.ifOperStatus, p.ifAdminStatus = v.ifAdminStatus, p.ifSpeed = v.ifSpeed, p.ifAlias = v.ifAlias "
                      . "WHERE p.deleted = 0";
                 $stmt = $this->pdo->prepare($sql);
                 $stmt->execute($params);
@@ -430,6 +430,59 @@ final class Db
                 $stmt->execute(array_merge($params, $ids));
                 $written += count($chunk);
             }
+        }
+
+        return $written;
+    }
+
+    /**
+     * Atomically persist matching port counters, deltas, per-second rates, and poll_time.
+     *
+     * @param array<int, array{port_id:int, ts:int, in_oct:int, out_oct:int, in_oct_prev:int, out_oct_prev:int, in_oct_delta:int, out_oct_delta:int, in_oct_rate:int, out_oct_rate:int, in_pkt_rate:int, out_pkt_rate:int, in_err_rate:int, out_err_rate:int}> $rateUpdates
+     */
+    public function flushPortRateUpdates(array $rateUpdates, int $batchSize = 500): int
+    {
+        if ($rateUpdates === []) {
+            return 0;
+        }
+        usort($rateUpdates, fn ($a, $b) => $a["port_id"] <=> $b["port_id"]);
+        $written = 0;
+        foreach (array_chunk($rateUpdates, max(50, $batchSize)) as $chunk) {
+            $union = [];
+            $params = [];
+            foreach ($chunk as $i => $u) {
+                $union[] = $i === 0
+                    ? "SELECT CAST(? AS UNSIGNED) AS port_id, CAST(? AS UNSIGNED) AS poll_time, CAST(? AS UNSIGNED) AS ifInOctets, CAST(? AS UNSIGNED) AS ifOutOctets, CAST(? AS UNSIGNED) AS ifInOctets_prev, CAST(? AS UNSIGNED) AS ifOutOctets_prev, CAST(? AS UNSIGNED) AS ifInOctets_delta, CAST(? AS UNSIGNED) AS ifOutOctets_delta, CAST(? AS UNSIGNED) AS ifInOctets_rate, CAST(? AS UNSIGNED) AS ifOutOctets_rate, CAST(? AS UNSIGNED) AS ifInUcastPkts_rate, CAST(? AS UNSIGNED) AS ifOutUcastPkts_rate, CAST(? AS UNSIGNED) AS ifInErrors_rate, CAST(? AS UNSIGNED) AS ifOutErrors_rate"
+                    : "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?";
+                array_push(
+                    $params,
+                    $u["port_id"],
+                    $u["ts"],
+                    $u["in_oct"],
+                    $u["out_oct"],
+                    $u["in_oct_prev"],
+                    $u["out_oct_prev"],
+                    $u["in_oct_delta"],
+                    $u["out_oct_delta"],
+                    $u["in_oct_rate"],
+                    $u["out_oct_rate"],
+                    $u["in_pkt_rate"],
+                    $u["out_pkt_rate"],
+                    $u["in_err_rate"],
+                    $u["out_err_rate"]
+                );
+            }
+            $sql = "UPDATE ports p INNER JOIN (" . implode(" UNION ALL ", $union) . ") v ON p.port_id = v.port_id "
+                 . "SET p.poll_time = v.poll_time, p.ifInOctets = v.ifInOctets, p.ifOutOctets = v.ifOutOctets, "
+                 . "p.ifInOctets_prev = v.ifInOctets_prev, p.ifOutOctets_prev = v.ifOutOctets_prev, "
+                 . "p.ifInOctets_delta = v.ifInOctets_delta, p.ifOutOctets_delta = v.ifOutOctets_delta, "
+                 . "p.ifInOctets_rate = v.ifInOctets_rate, p.ifOutOctets_rate = v.ifOutOctets_rate, "
+                 . "p.ifInUcastPkts_rate = v.ifInUcastPkts_rate, p.ifOutUcastPkts_rate = v.ifOutUcastPkts_rate, "
+                 . "p.ifInErrors_rate = v.ifInErrors_rate, p.ifOutErrors_rate = v.ifOutErrors_rate "
+                 . "WHERE p.deleted = 0";
+            $stmt = $this->pdo->prepare($sql);
+            $stmt->execute($params);
+            $written += count($chunk);
         }
 
         return $written;

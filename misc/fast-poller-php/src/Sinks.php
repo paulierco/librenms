@@ -71,6 +71,89 @@ final class Sinks
     }
 
     /**
+     * Invalidate Redis skip markers for affected devices when a required sink write fails,
+     * ensuring standard PHP polling runs on the next cycle instead of hiding gaps.
+     *
+     * @param array<int, array{device_id:int, ts:int, ports_ok:bool, procs_ok:bool, mems_ok:bool, sensors_ok?:bool}> $deviceStates
+     */
+    public static function invalidateRedis(Config $cfg, array $deviceStates): int
+    {
+        if (!$cfg->get("redis", "enabled", false) || $deviceStates === []) {
+            return 0;
+        }
+        $u = parse_url((string) $cfg->get("redis", "url", "redis://127.0.0.1:6379/0"));
+        $host = $u["host"] ?? "127.0.0.1";
+        $port = (int) ($u["port"] ?? 6379);
+        $pass = !empty($u["pass"]) ? urldecode((string) $u["pass"]) : null;
+        $db = isset($u["path"]) ? (int) ltrim($u["path"], "/") : 0;
+        $prefix = rtrim((string) $cfg->get("redis", "key_prefix", "librenms:fastpoller"), ":");
+
+        $keys = [];
+        foreach ($deviceStates as $st) {
+            $did = $st["device_id"];
+            foreach (["ports_ok" => "ports", "procs_ok" => "processors", "mems_ok" => "mempools", "sensors_ok" => "sensors"] as $flag => $mod) {
+                if (!empty($st[$flag])) {
+                    $keys[] = "{$prefix}:device:{$did}:{$mod}";
+                }
+            }
+        }
+        if ($keys === []) {
+            return 0;
+        }
+
+        try {
+            if (class_exists(\Redis::class)) {
+                $redis = new \Redis();
+                $redis->connect($host, $port, 2.0);
+                if ($pass !== null && $pass !== "") {
+                    $redis->auth($pass);
+                }
+                if ($db > 0) {
+                    $redis->select($db);
+                }
+                $deleted = 0;
+                foreach (array_chunk($keys, 500) as $chunk) {
+                    $deleted += (int) $redis->del($chunk);
+                }
+                $redis->close();
+
+                return $deleted;
+            }
+
+            $sock = @stream_socket_client("tcp://{$host}:{$port}", $errno, $errstr, 2.0);
+            if (!is_resource($sock)) {
+                return 0;
+            }
+            stream_set_timeout($sock, 2);
+            $encode = static function (array $parts): string {
+                $out = "*" . count($parts) . "\r\n";
+                foreach ($parts as $p) {
+                    $s = (string) $p;
+                    $out .= "$" . strlen($s) . "\r\n" . $s . "\r\n";
+                }
+                return $out;
+            };
+            if ($pass !== null && $pass !== "") {
+                fwrite($sock, $encode(["AUTH", $pass]));
+                fgets($sock);
+            }
+            if ($db > 0) {
+                fwrite($sock, $encode(["SELECT", (string) $db]));
+                fgets($sock);
+            }
+            foreach (array_chunk($keys, 500) as $chunk) {
+                fwrite($sock, $encode(array_merge(["DEL"], $chunk)));
+                fgets($sock);
+            }
+            fclose($sock);
+
+            return count($keys);
+        } catch (\Throwable) {
+            return 0;
+        }
+    }
+
+    /**
      * Zero-dependency pure-PHP TCP RESP pipelined fallback when ext-redis (php-redis) is not installed.
      *
      * @param array<int, array{device_id:int, ts:int, ports_ok:bool, procs_ok:bool, mems_ok:bool}> $deviceStates
