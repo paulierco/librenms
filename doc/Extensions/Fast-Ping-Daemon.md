@@ -32,3 +32,11 @@ Enable LibreNMS integration once Redis keys are confirmed:
 ```bash
 ./lnms config:set fast_ping.enable true
 ```
+
+### Burst Pacing for WAN Poller Groups (`[general]`)
+
+| Setting | Default | Description |
+| :--- | :--- | :--- |
+| `general.concurrency` | `512` | ICMP probes sent per burst before yielding to drain replies (clamped to `64..=512` to prevent Linux `ENOBUFS`). |
+| `general.burst_pace_ms` | `0` | Optional sleep (in milliseconds) after each send burst. Leave at `0` for LAN sweeps; set `1`–`2` ms on high-scale WAN poller groups (10,000+ devices) to avoid router/qdisc tail-drops. |
+| `general.poller_groups` | `[]` | Optional list of LibreNMS `poller_group` IDs to restrict which devices this daemon sweeps (empty = all enabled devices). |

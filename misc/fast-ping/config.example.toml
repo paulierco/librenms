@@ -18,6 +18,8 @@ timeout_ms = 1000
 inter_round_delay_ms = 50
 # Send burst size before yielding to the async runtime to drain ICMP replies
 concurrency = 512
+# Optional inter-burst pacing delay (milliseconds, default 0; set 1-2ms for WAN poller groups)
+burst_pace_ms = 0
 # OS ICMP socket buffer size in bytes (default: 8 MiB)
 socket_buffer_bytes = 8388608
 # Dry-run mode: sweep and log summary without writing to Redis/rrdcached/TSDB
