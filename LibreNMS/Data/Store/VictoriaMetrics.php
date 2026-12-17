@@ -35,6 +35,9 @@ class VictoriaMetrics extends BaseDatastore
     public function write(string $measurement, array $fields, array $tags = [], array $meta = []): void
     {
         $stat = Measurement::start('write');
+        if (! isset($tags['hostname']) && isset($meta['device']['hostname']) && is_string($meta['device']['hostname'])) {
+            $tags['hostname'] = $meta['device']['hostname'];
+        }
         $line = self::formatLineProtocol($measurement, $fields, $tags, time());
         if ($line === null) {
             return;

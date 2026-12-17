@@ -4977,42 +4977,42 @@
             "order": 11
         },
         "victoriametrics.enable": {
-            "group": "external",
+            "group": "poller",
             "section": "victoriametrics",
             "order": 1,
             "type": "boolean",
             "default": false
         },
         "victoriametrics.url": {
-            "group": "external",
+            "group": "poller",
             "section": "victoriametrics",
             "order": 2,
             "type": "text",
             "default": "http://127.0.0.1:8428"
         },
         "victoriametrics.token": {
-            "group": "external",
+            "group": "poller",
             "section": "victoriametrics",
             "order": 3,
             "type": "password",
             "default": ""
         },
         "victoriametrics.batch_size": {
-            "group": "external",
+            "group": "poller",
             "section": "victoriametrics",
             "order": 4,
             "type": "integer",
             "default": 2000
         },
         "victoriametrics.gzip": {
-            "group": "external",
+            "group": "poller",
             "section": "victoriametrics",
             "order": 5,
             "type": "boolean",
             "default": true
         },
         "victoriametrics.timeout": {
-            "group": "external",
+            "group": "poller",
             "section": "victoriametrics",
             "order": 6,
             "type": "integer",
