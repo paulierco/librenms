@@ -41,3 +41,12 @@ Relative negative timestamps (e.g. `from=-3600`, `from=-86400`) are automaticall
 - **Small VMs (4–8 GB RAM):** Pass `-memory.allowedPercent=25` to `victoria-metrics-prod` so VictoriaMetrics shares memory cleanly with MariaDB and PHP-FPM on co-located hosts.
 - **Distributed Pollers:** Bind `-httpListenAddr=:8428` (restricted to your private poller subnet via firewall) and set `victoriametrics.url` to the private IP of the VictoriaMetrics host so all remote pollers write to the same TSDB.
 - **Warm-up Behavior (`graph.backend = auto`):** Rate-based queries (`rate(ports_INOCTETS[5m])`) require at least two poll samples before returning data. With `graph.backend = auto` and `rrd.enable = true`, graphs automatically fall back to RRD during the initial 2–5 minute warm-up window and seamlessly switch to VictoriaMetrics SVGs once samples accumulate.
+
+## Prerequisites & Required Packages
+- **PHP extensions (included in standard LibreNMS):** `curl`, `zlib` (`gzencode` for gzip-compressed writes), `json`.
+- **VictoriaMetrics binary (`amd64` or `arm64`):** Single static Go binary with zero OS library dependencies:
+  ```bash
+  ARCH=$(dpkg --print-architecture) # amd64 or arm64
+  VM_TAG=$(curl -fsSL https://api.github.com/repos/VictoriaMetrics/VictoriaMetrics/releases/latest | grep -oP '"tag_name":\s*"\K[^"]+')
+  curl -fsSL "https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/${VM_TAG}/victoria-metrics-linux-${ARCH}-${VM_TAG}.tar.gz" | tar -xz -C /usr/local/bin victoria-metrics-prod
+  ```
