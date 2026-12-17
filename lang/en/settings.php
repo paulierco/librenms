@@ -86,6 +86,7 @@ return [
             'ping' => ['name' => 'Ping'],
             'prometheus' => ['name' => 'Datastore: Prometheus'],
             'rrdtool' => ['name' => 'Datastore: RRDTool'],
+            'victoriametrics' => ['name' => 'Datastore: VictoriaMetrics'],
             'snmp' => ['name' => 'SNMP'],
             'dispatcherservice' => ['name' => 'Dispatcher Service'],
             'poller_modules' => ['name' => 'Poller Modules'],
@@ -1988,6 +1989,38 @@ return [
             'password' => [
                 'description' => 'Password',
                 'help' => 'Password for basic authentication to the Prometheus Push Gateway. Used only when a username is also set.',
+            ],
+        ],
+        'victoriametrics' => [
+            'enable' => [
+                'description' => 'Enable',
+                'help' => 'Export polled metrics to VictoriaMetrics using batched InfluxDB Line Protocol.',
+            ],
+            'url' => [
+                'description' => 'URL',
+                'help' => 'Base URL of the VictoriaMetrics server (for example, http://127.0.0.1:8428).',
+            ],
+            'token' => [
+                'description' => 'Token',
+                'help' => 'Optional authentication token sent in the Authorization header.',
+            ],
+            'batch_size' => [
+                'description' => 'Batch size',
+                'help' => 'Maximum number of Line Protocol records buffered before flushing to VictoriaMetrics.',
+            ],
+            'gzip' => [
+                'description' => 'Gzip compression',
+                'help' => 'Compress Line Protocol batches with gzip before sending to VictoriaMetrics.',
+            ],
+            'timeout' => [
+                'description' => 'Timeout',
+                'help' => 'HTTP request timeout in seconds for VictoriaMetrics writes and PromQL queries.',
+            ],
+        ],
+        'graph' => [
+            'backend' => [
+                'description' => 'Graph Backend',
+                'help' => 'Select RRD (default), VictoriaMetrics with automatic RRD fallback (auto), or VictoriaMetrics only.',
             ],
         ],
         'public_status' => [

@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Graphs\AbstractSeriesGraph;
+use App\Graphs\VictoriaMetricsSeriesReader;
 use App\Http\Requests\GraphRequest;
 use Illuminate\Http\JsonResponse;
 use LibreNMS\Exceptions\GraphException;
@@ -21,7 +22,9 @@ class GraphDataController extends Controller
         }
 
         try {
-            return response()->json($graph->getData());
+            $data = $graph->getData();
+
+            return response()->json($data)->header('X-Graph-Backend', VictoriaMetricsSeriesReader::$lastBackend);
         } catch (GraphException $graphException) {
             return response()->json(['message' => $graphException->getMessage()], $graphException->httpStatus());
         }
