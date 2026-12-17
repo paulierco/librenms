@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace LibreNMS\DispatcherPhp;
+namespace LibreNMS\Dispatcher;
 
 /**
  * Detects host or container (cgroup v2 / /proc/meminfo) memory pressure

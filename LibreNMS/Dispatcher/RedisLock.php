@@ -2,10 +2,13 @@
 
 declare(strict_types=1);
 
-namespace LibreNMS\DispatcherPhp;
+namespace LibreNMS\Dispatcher;
+
+use Illuminate\Redis\Connections\Connection;
+use Illuminate\Support\Facades\Redis;
 
 /**
- * Atomic distributed lock manager backed by Redis Lua scripts,
+ * Atomic distributed lock manager backed by Laravel's Redis connection and Lua scripts,
  * with a safe local in-memory fallback when Redis is not configured.
  */
 final class RedisLock
@@ -27,41 +30,25 @@ LUA;
     /** @var array<string, array{owner: string, expires_at: float}> */
     private array $localLocks = [];
 
-    private ?object $redis = null;
-
     public function __construct(
         private readonly string $prefix = 'librenms:dispatcher:',
         private readonly string $ownerId = '',
-        ?object $redis = null,
+        private readonly ?Connection $redis = null,
     ) {
-        $this->redis = $redis;
     }
 
-    public static function connect(
-        string $host,
-        int $port = 6379,
-        ?string $password = null,
-        int $database = 0,
-        string $prefix = 'librenms:dispatcher:',
-        string $ownerId = '',
-    ): self {
+    /**
+     * Create a lock manager using Laravel's configured Redis connection when available.
+     */
+    public static function fromLaravel(?string $connection = null, string $prefix = 'librenms:dispatcher:', string $ownerId = ''): self
+    {
         $owner = $ownerId !== '' ? $ownerId : (gethostname() ?: 'node') . ':' . getmypid();
 
-        if (! class_exists(\Redis::class) || $host === '') {
-            return new self($prefix, $owner, null);
-        }
-
         try {
-            $client = new \Redis();
-            $client->connect($host, $port, 2.0);
-            if ($password !== null && $password !== '') {
-                $client->auth($password);
-            }
-            if ($database > 0) {
-                $client->select($database);
-            }
+            $conn = Redis::connection($connection);
+            $conn->command('PING');
 
-            return new self($prefix, $owner, $client);
+            return new self($prefix, $owner, $conn);
         } catch (\Throwable) {
             return new self($prefix, $owner, null);
         }
@@ -84,10 +71,9 @@ LUA;
 
         if ($this->redis !== null) {
             try {
-                /** @var bool $ok */
-                $ok = $this->redis->set($key, $this->ownerId(), ['nx', 'ex' => $ttl]);
+                $res = $this->redis->command('SET', [$key, $this->ownerId(), 'EX', $ttl, 'NX']);
 
-                return $ok === true;
+                return $res === true || $res === 'OK';
             } catch (\Throwable) {
                 return false;
             }
@@ -114,7 +100,7 @@ LUA;
 
         if ($this->redis !== null) {
             try {
-                $res = $this->redis->eval(self::LUA_RENEW, [$key, $this->ownerId(), (string) $ttl], 1);
+                $res = $this->redis->eval(self::LUA_RENEW, 1, $key, $this->ownerId(), (string) $ttl);
 
                 return (int) $res === 1;
             } catch (\Throwable) {
@@ -139,7 +125,7 @@ LUA;
 
         if ($this->redis !== null) {
             try {
-                $res = $this->redis->eval(self::LUA_UNLOCK, [$key, $this->ownerId()], 1);
+                $res = $this->redis->eval(self::LUA_UNLOCK, 1, $key, $this->ownerId());
 
                 return (int) $res === 1;
             } catch (\Throwable) {
@@ -163,7 +149,7 @@ LUA;
 
         if ($this->redis !== null) {
             try {
-                $val = $this->redis->get($key);
+                $val = $this->redis->command('GET', [$key]);
 
                 return is_string($val) && $val === $this->ownerId();
             } catch (\Throwable) {

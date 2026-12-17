@@ -8,7 +8,7 @@ Type=simple
 User=librenms
 Group=librenms
 WorkingDirectory=/opt/librenms
-ExecStart=/usr/bin/php -d opcache.enable_cli=1 -d opcache.jit=tracing -d opcache.jit_buffer_size=64M /opt/librenms/misc/librenms-dispatcher-php/librenms-dispatcher.php --base-dir=/opt/librenms --workers=16 --interval=300
+ExecStart=/usr/bin/php -d opcache.enable_cli=1 -d opcache.jit=tracing -d opcache.jit_buffer_size=64M /opt/librenms/lnms dispatcher:run
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGTERM

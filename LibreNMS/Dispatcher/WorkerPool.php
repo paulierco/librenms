@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace LibreNMS\DispatcherPhp;
+namespace LibreNMS\Dispatcher;
 
 /**
  * Non-blocking concurrent process worker pool built on proc_open().
@@ -47,7 +47,7 @@ final class WorkerPool
             return false;
         }
 
-        if ($this->memoryGate !== null && $this->memoryGate->isUnderPressure()) {
+        if ($this->memoryGate instanceof MemoryPressureGate && $this->memoryGate->isUnderPressure()) {
             return false;
         }
 
@@ -114,10 +114,10 @@ final class WorkerPool
             if ($status['running']) {
                 if ($elapsed >= $job['timeout']) {
                     if ($job['killed_at'] === null) {
-                        @proc_terminate($job['proc'], 15); // SIGTERM
+                        @proc_terminate($job['proc'], 15);
                         $job['killed_at'] = $now;
                     } elseif (($now - $job['killed_at']) >= 5.0) {
-                        @proc_terminate($job['proc'], 9); // SIGKILL
+                        @proc_terminate($job['proc'], 9);
                     }
                 }
                 continue;
