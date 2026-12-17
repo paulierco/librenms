@@ -1,0 +1,16 @@
+# librenms-fast-poller-php (Pure-PHP 8.4/8.5+ Async + JIT Sidecar)
+
+A zero-dependency, pure-PHP 8.4/8.5+ async high-frequency poller for LibreNMS (`ports`, `processors`, `mempools`) using only standard PHP extensions LibreNMS already requires (`ext-sockets`, `ext-openssl`, `ext-pdo_mysql`, `ext-redis`, `ext-curl`, `ext-zlib`) with CLI OPcache JIT.
+
+## Features
+- Single-socket multiplexed non-blocking UDP event loop (`socket_select()` — no `FD_SETSIZE` or `ulimit -n` limit even at 1,000+ concurrent devices)
+- Pure numeric-OID ASN.1 BER SNMPv2c and SNMPv3 `authPriv` (MD5/SHA-1/SHA-256/SHA-512 + AES-128-CFB via native OpenSSL)
+- Compatible with both LibreNMS 26.11 (`device_polling_methods` + `secrets` `APP_KEY` decryption) and legacy `devices` schemas
+- Ghost-safe sorted batched SQL (`UPDATE ... INNER JOIN`) with `metadata_changes_only`
+- Redis pipelined freshness keys (for `FastPoller` PHP offload), `rrdcached` `BATCH` Unix/TCP sink, and gzipped VictoriaMetrics/InfluxDBv2 TSDB sink
+
+## Running
+```bash
+php -d memory_limit=2G -d opcache.enable_cli=1 -d opcache.jit=tracing -d opcache.jit_buffer_size=64M \
+  /opt/librenms/misc/fast-poller-php/librenms-fast-poller.php run --config /etc/librenms-fast-poller/config.toml
+```

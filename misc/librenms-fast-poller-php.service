@@ -1,0 +1,20 @@
+[Unit]
+Description=LibreNMS Pure-PHP 8.5 Async Fast Poller
+After=network-online.target mariadb.service redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=librenms
+Group=librenms
+ExecStart=/usr/bin/php -d memory_limit=2G -d opcache.enable_cli=1 -d opcache.jit=tracing -d opcache.jit_buffer_size=64M /opt/librenms/misc/fast-poller-php/librenms-fast-poller.php run --config /etc/librenms-fast-poller/config.toml
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=-/run/rrdcached -/var/run/rrdcached
+
+[Install]
+WantedBy=multi-user.target
