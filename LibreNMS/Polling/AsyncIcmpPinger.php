@@ -1,0 +1,169 @@
+<?php
+
+declare(strict_types=1);
+
+namespace LibreNMS\Polling;
+
+/**
+ * Pure-PHP high-frequency non-blocking SOCK_DGRAM ICMP Echo sweep engine.
+ */
+final class AsyncIcmpPinger
+{
+    public static function checksum(string $data): int
+    {
+        if ((strlen($data) & 1) === 1) {
+            $data .= "\x00";
+        }
+        $sum = 0;
+        foreach (unpack('n*', $data) ?: [] as $word) {
+            $sum += (int) $word;
+        }
+        while ($sum > 0xFFFF) {
+            $sum = ($sum & 0xFFFF) + ($sum >> 16);
+        }
+
+        return (~$sum) & 0xFFFF;
+    }
+
+    public static function buildEchoRequest(int $seq, int $deviceId, int $round, int $sweepNonce): string
+    {
+        $payload = pack('NNC', $sweepNonce, $deviceId, $round);
+        $hdr = pack('CCnnn', 8, 0, 0, 0, $seq & 0xFFFF);
+        $csum = self::checksum($hdr . $payload);
+
+        return pack('CCnnn', 8, 0, $csum, 0, $seq & 0xFFFF) . $payload;
+    }
+
+    /**
+     * Sweep all IPv4 targets concurrently over a single non-blocking SOCK_DGRAM ICMP socket.
+     *
+     * @param  list<array{device_id:int, hostname:string, ip:string}>  $targets
+     * @return list<array{device_id:int, hostname:string, ip:string, xmt:int, rcv:int, up:bool, min_ms:float, avg_ms:float, max_ms:float, loss_pct:float}>
+     */
+    public function sweep(
+        array $targets,
+        int $count = 3,
+        int $timeoutMs = 1000,
+        int $interRoundDelayMs = 50,
+        int $concurrency = 512,
+        int $socketBufferBytes = 16_777_216,
+    ): array {
+        $count = max(1, $count);
+        $timeoutSec = max(0.1, $timeoutMs / 1000.0);
+        $interRoundUs = max(0, $interRoundDelayMs * 1000);
+        $burst = min(512, max(64, $concurrency));
+
+        $proto = getprotobyname('icmp');
+        $sock = socket_create(AF_INET, SOCK_DGRAM, $proto !== false ? $proto : 1);
+        if ($sock === false) {
+            throw new \RuntimeException('Unable to open SOCK_DGRAM ICMP socket (check net.ipv4.ping_group_range)');
+        }
+        @socket_set_option($sock, SOL_SOCKET, SO_RCVBUF, $socketBufferBytes);
+        @socket_set_option($sock, SOL_SOCKET, SO_SNDBUF, $socketBufferBytes);
+        socket_set_nonblock($sock);
+
+        $sweepNonce = random_int(1, 0x7FFFFFFF);
+        /** @var array<string, float> $sentAt */
+        $sentAt = [];
+        /** @var array<int, list<float>> $rtts */
+        $rtts = [];
+
+        $drain = static function () use ($sock, $sweepNonce, &$sentAt, &$rtts): int {
+            $drained = 0;
+            while (true) {
+                $buf = '';
+                $fromIp = '';
+                $fromPort = 0;
+                $n = @socket_recvfrom($sock, $buf, 2048, MSG_DONTWAIT, $fromIp, $fromPort);
+                if ($n === false || $n < 17) {
+                    break;
+                }
+                $drained++;
+                if (ord($buf[0]) !== 0) {
+                    continue;
+                }
+                $unp = unpack('Nnonce/Ndid/Cround', substr($buf, 8, 9));
+                if ($unp === false || $unp['nonce'] !== $sweepNonce) {
+                    continue;
+                }
+                $did = (int) $unp['did'];
+                $key = $did . ':' . $unp['round'];
+                if (isset($sentAt[$key])) {
+                    $rttMs = (microtime(true) - $sentAt[$key]) * 1000.0;
+                    unset($sentAt[$key]);
+                    $rtts[$did][] = max(0.01, $rttMs);
+                }
+            }
+
+            return $drained;
+        };
+
+        $seq = 1;
+        for ($round = 0; $round < $count; $round++) {
+            $sentInBurst = 0;
+            foreach ($targets as $t) {
+                $did = $t['device_id'];
+                $pkt = self::buildEchoRequest($seq++, $did, $round, $sweepNonce);
+                $now = microtime(true);
+                $ok = @socket_sendto($sock, $pkt, strlen($pkt), 0, $t['ip'], 0);
+                if ($ok !== false) {
+                    $sentAt["{$did}:{$round}"] = $now;
+                }
+                $sentInBurst++;
+                if ($sentInBurst >= $burst) {
+                    $drain();
+                    $sentInBurst = 0;
+                }
+            }
+            $drain();
+            if ($round + 1 < $count && $interRoundUs > 0) {
+                $waitUntil = microtime(true) + ($interRoundUs / 1_000_000.0);
+                while (microtime(true) < $waitUntil && $sentAt !== []) {
+                    $r = [$sock];
+                    $w = null;
+                    $e = null;
+                    $remUs = (int) max(0, ($waitUntil - microtime(true)) * 1_000_000);
+                    if (@socket_select($r, $w, $e, 0, min(5000, $remUs)) > 0) {
+                        $drain();
+                    }
+                }
+            }
+        }
+
+        $deadline = microtime(true) + $timeoutSec;
+        while ($sentAt !== [] && microtime(true) < $deadline) {
+            $r = [$sock];
+            $w = null;
+            $e = null;
+            $remUs = (int) max(0, ($deadline - microtime(true)) * 1_000_000);
+            if (@socket_select($r, $w, $e, 0, min(5000, $remUs)) > 0) {
+                $drain();
+            }
+        }
+
+        socket_close($sock);
+
+        $results = [];
+        foreach ($targets as $t) {
+            $did = $t['device_id'];
+            $samples = $rtts[$did] ?? [];
+            $rcv = count($samples);
+            $up = $rcv > 0;
+            $lossPct = (($count - $rcv) / $count) * 100.0;
+            $results[] = [
+                'device_id' => $did,
+                'hostname' => $t['hostname'],
+                'ip' => $t['ip'],
+                'xmt' => $count,
+                'rcv' => $rcv,
+                'up' => $up,
+                'min_ms' => $up ? min($samples) : 0.0,
+                'avg_ms' => $up ? array_sum($samples) / $rcv : 0.0,
+                'max_ms' => $up ? max($samples) : 0.0,
+                'loss_pct' => $lossPct,
+            ];
+        }
+
+        return $results;
+    }
+}
