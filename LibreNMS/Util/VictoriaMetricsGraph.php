@@ -263,8 +263,8 @@ class VictoriaMetricsGraph
         }
 
         if ($fullType === 'port_bits' && $portSel !== null) {
-            $inParts = array_map(static fn (string $s): string => "rate(ports_INOCTETS{{$s}}[5m]) or rate(ports_ifInOctets{{$s}}[5m])", $portSel);
-            $outParts = array_map(static fn (string $s): string => "rate(ports_OUTOCTETS{{$s}}[5m]) or rate(ports_ifOutOctets{{$s}}[5m])", $portSel);
+            $inParts = array_map(static fn (string $s): string => "rate(ports_INOCTETS{{$s}}[5m]) or rate(ports_ifInOctets{{$s}}[5m]) or ports_ifInOctets_rate{{$s}}", $portSel);
+            $outParts = array_map(static fn (string $s): string => "rate(ports_OUTOCTETS{{$s}}[5m]) or rate(ports_ifOutOctets{{$s}}[5m]) or ports_ifOutOctets_rate{{$s}}", $portSel);
 
             return [
                 'title' => 'Port Traffic (VictoriaMetrics)',
@@ -277,8 +277,8 @@ class VictoriaMetricsGraph
         }
 
         if ($fullType === 'port_errors' && $portSel !== null) {
-            $inParts = array_map(static fn (string $s): string => "rate(ports_INERRORS{{$s}}[5m]) or rate(ports_ifInErrors{{$s}}[5m])", $portSel);
-            $outParts = array_map(static fn (string $s): string => "rate(ports_OUTERRORS{{$s}}[5m]) or rate(ports_ifOutErrors{{$s}}[5m])", $portSel);
+            $inParts = array_map(static fn (string $s): string => "rate(ports_INERRORS{{$s}}[5m]) or rate(ports_ifInErrors{{$s}}[5m]) or ports_ifInErrors_rate{{$s}}", $portSel);
+            $outParts = array_map(static fn (string $s): string => "rate(ports_OUTERRORS{{$s}}[5m]) or rate(ports_ifOutErrors{{$s}}[5m]) or ports_ifOutErrors_rate{{$s}}", $portSel);
 
             return [
                 'title' => 'Port Errors (VictoriaMetrics)',
