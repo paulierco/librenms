@@ -1028,6 +1028,36 @@ return [
                 ],
             ],
         ],
+        'fast_ping' => [
+            'enable' => [
+                'description' => 'Enable Fast Ping daemon integration',
+                'help' => 'Read high-frequency ICMP reachability and RTT from Redis published by misc/fast-ping-py instead of spawning fping. Automatically falls back to fping if stale.',
+            ],
+            'skip_snmp_when_down' => [
+                'description' => 'Skip SNMP probe when fast-ping marks device down',
+                'help' => 'Immediately short-circuit SNMP polling on ICMP-monitored devices freshly marked down in Redis, avoiding SNMP timeout stalls.',
+            ],
+            'stale_seconds' => [
+                'description' => 'Fast Ping Redis freshness threshold',
+                'help' => 'Maximum age (in seconds) of a fast-ping Redis record before LibreNMS falls back to standard fping/SNMP probing.',
+            ],
+            'redis_prefix' => [
+                'description' => 'Fast Ping Redis key prefix',
+                'help' => 'Must match [redis].key_prefix in librenms-fast-ping config.toml (default: librenms:fastping).',
+            ],
+            'interval_secs' => [
+                'description' => 'Fast Ping sweep interval',
+                'help' => 'Interval in seconds between async ICMP sweeps when running ./lnms fast-ping:run (default: 15s).',
+            ],
+            'count' => [
+                'description' => 'Fast Ping ICMP probes per device',
+                'help' => 'Number of ICMP echo requests sent per device on each sweep (default: 3).',
+            ],
+            'timeout_ms' => [
+                'description' => 'Fast Ping reply timeout',
+                'help' => 'Wait window in milliseconds after the final probe for ICMP replies (default: 1000 ms).',
+            ],
+        ],
         'fping_options' => [
             'count' => [
                 'description' => 'fping count',
