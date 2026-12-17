@@ -6,6 +6,7 @@ use App\Data\Graphing\GraphImage;
 use App\Data\Graphing\GraphParameters;
 use App\Facades\LibrenmsConfig;
 use App\Models\Device;
+use App\Models\Sensor;
 use Illuminate\Support\Facades\Http;
 use LibreNMS\Enum\ImageFormat;
 
@@ -163,14 +164,50 @@ class VictoriaMetricsGraph
             ];
         }
 
-        if (str_starts_with($fullType, 'sensor_') && $host !== null) {
-            return [
-                'title' => 'Sensor Reading (VictoriaMetrics)',
-                'unit' => '',
-                'queries' => [
-                    ['label' => 'Value', 'color' => '#10b981', 'promql' => "sensors_value{hostname=\"{$host}\"}"],
-                ],
-            ];
+        if (str_starts_with($fullType, 'sensor_')) {
+            $sensorId = ($params->id ?? 0) > 0 ? $params->id : null;
+            $sensor = $sensorId !== null ? Sensor::find($sensorId) : null;
+            if ($sensor !== null) {
+                $unitMap = [
+                    'temperature' => '°C',
+                    'fanspeed' => 'RPM',
+                    'voltage' => 'V',
+                    'dbm' => 'dBm',
+                    'power' => 'W',
+                    'current' => 'A',
+                    'humidity' => '%',
+                    'load' => '%',
+                ];
+                $cls = (string) $sensor->sensor_class;
+                $unit = $unitMap[$cls] ?? '';
+                $title = trim((string) $sensor->sensor_descr) !== ''
+                    ? $sensor->sensor_descr . ' (VictoriaMetrics)'
+                    : 'Sensor Reading (VictoriaMetrics)';
+                $sType = self::escapePromLabel((string) $sensor->sensor_type);
+                $sIdx = self::escapePromLabel((string) $sensor->sensor_index);
+                $sHost = $sensor->device ? self::escapePromLabel((string) $sensor->device->hostname) : ($host ?? '');
+                $selCore = $sHost !== ''
+                    ? "hostname=\"{$sHost}\",sensor_class=\"{$cls}\",sensor_type=\"{$sType}\",sensor_index=\"{$sIdx}\""
+                    : "sensor_class=\"{$cls}\",sensor_type=\"{$sType}\",sensor_index=\"{$sIdx}\"";
+
+                return [
+                    'title' => $title,
+                    'unit' => $unit,
+                    'queries' => [
+                        ['label' => ucfirst($cls), 'color' => '#10b981', 'promql' => "sensor_sensor{{$selCore}} or sensors_value{sensor_id=\"{$sensorId}\"}"],
+                    ],
+                ];
+            }
+
+            if ($host !== null) {
+                return [
+                    'title' => 'Sensor Reading (VictoriaMetrics)',
+                    'unit' => '',
+                    'queries' => [
+                        ['label' => 'Value', 'color' => '#10b981', 'promql' => "sensor_sensor{hostname=\"{$host}\"} or sensors_value{hostname=\"{$host}\"}"],
+                    ],
+                ];
+            }
         }
 
         return null;
