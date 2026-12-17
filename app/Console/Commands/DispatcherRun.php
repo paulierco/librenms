@@ -11,6 +11,7 @@ use App\Models\PollerCluster;
 use App\Models\PollerClusterStat;
 use Illuminate\Database\Eloquent\Builder;
 use LibreNMS\Dispatcher\MemoryPressureGate;
+use LibreNMS\Dispatcher\PersistentWorkerPool;
 use LibreNMS\Dispatcher\RedisLock;
 use LibreNMS\Dispatcher\WorkerPool;
 use Symfony\Component\Console\Input\InputOption;
@@ -33,6 +34,7 @@ class DispatcherRun extends LnmsCommand
         $this->addOption('memory-limit-pct', null, InputOption::VALUE_REQUIRED, 'Pause new spawns above this memory %', '85');
         $this->addOption('once', null, InputOption::VALUE_NONE, 'Run a single poller dispatch cycle and exit');
         $this->addOption('dry-run', null, InputOption::VALUE_NONE, 'Log due jobs without spawning child processes');
+        $this->addOption('no-persistent-workers', null, InputOption::VALUE_NONE, 'Spawn a fresh PHP process per device instead of keeping warm OPcache+JIT workers');
     }
 
     public function handle(): int
@@ -80,9 +82,15 @@ class DispatcherRun extends LnmsCommand
         $pollerGroupRaw = (string) ($this->option('poller-group') ?? $nodeConfig->poller_groups ?? LibrenmsConfig::get('distributed_poller_group', ''));
         $pollerGroups = self::parsePollerGroups($pollerGroupRaw);
 
+        $baseDir = base_path();
+        $lnmsBin = base_path('lnms');
+        $usePersistent = ! $runOnce && ! (bool) $this->option('no-persistent-workers');
+
         $lock = RedisLock::fromLaravel();
         $memGate = new MemoryPressureGate($memLimitPct);
-        $pollerPool = new WorkerPool($pollerWorkers, $memGate);
+        $pollerPool = $usePersistent
+            ? new PersistentWorkerPool($pollerWorkers, $memGate, $lnmsBin, $baseDir)
+            : new WorkerPool($pollerWorkers, $memGate);
         $discoveryPool = new WorkerPool(max(1, $discoveryWorkers), $memGate);
         $servicesPool = new WorkerPool(max(1, $servicesWorkers), $memGate);
         $schedPool = new WorkerPool(4, $memGate);
@@ -102,13 +110,11 @@ class DispatcherRun extends LnmsCommand
             pcntl_signal(SIGINT, $shutdown);
         }
 
-        $baseDir = base_path();
-        $lnmsBin = base_path('lnms');
-
         $this->info(sprintf(
-            'Pure-PHP dispatcher started (poller=%d/%ds, discovery=%d/%ds, services=%d/%ds, alerts=%s, billing=%s, ping=%s, redis=%s, mem_gate=%.0f%%)',
+            'Pure-PHP dispatcher started (poller=%d/%ds [%s], discovery=%d/%ds, services=%d/%ds, alerts=%s, billing=%s, ping=%s, redis=%s, mem_gate=%.0f%%)',
             $pollerEnabled ? $pollerWorkers : 0,
             $pollerFreq,
+            $usePersistent ? 'persistent-jit' : 'oneshot',
             $discoveryEnabled ? $discoveryWorkers : 0,
             $discoveryFreq,
             $servicesEnabled ? $servicesWorkers : 0,
@@ -359,7 +365,7 @@ class DispatcherRun extends LnmsCommand
      */
     private function drainDeviceQueue(
         array &$queue,
-        WorkerPool $pool,
+        WorkerPool|PersistentWorkerPool $pool,
         RedisLock $lock,
         string $lockPrefix,
         string $jobPrefix,
@@ -391,13 +397,15 @@ class DispatcherRun extends LnmsCommand
                 }
                 : null;
 
-            $spawned = $pool->spawn(
-                $jobPrefix . $deviceId,
-                $buildCmd($deviceId),
-                $timeout,
-                $onComplete,
-                $baseDir
-            );
+            $spawned = $pool instanceof PersistentWorkerPool
+                ? $pool->dispatch($jobPrefix . $deviceId, $deviceId, $timeout, $onComplete)
+                : $pool->spawn(
+                    $jobPrefix . $deviceId,
+                    $buildCmd($deviceId),
+                    $timeout,
+                    $onComplete,
+                    $baseDir
+                );
 
             if (! $spawned) {
                 $lock->release($lockName);

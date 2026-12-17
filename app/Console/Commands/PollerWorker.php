@@ -1,0 +1,128 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Console\Commands;
+
+use App\Console\LnmsCommand;
+use App\Facades\LibrenmsConfig;
+use App\Jobs\PollDevice;
+use Illuminate\Contracts\Bus\Dispatcher;
+use Illuminate\Support\Facades\Facade;
+use LibreNMS\Util\ModuleList;
+use Symfony\Component\Console\Input\InputOption;
+
+/**
+ * Long-lived persistent poller worker that boots Laravel once (with OPcache + JIT)
+ * and polls device IDs read line-by-line from STDIN.
+ */
+class PollerWorker extends LnmsCommand
+{
+    public const READY_MARKER = '__LNMS_WORKER_READY__';
+
+    public const DONE_PREFIX = '__LNMS_WORKER_DONE__ ';
+
+    protected $name = 'poller:worker';
+
+    protected $description = 'Run a persistent warm PHP poller worker reading device IDs from STDIN';
+
+    public function __construct()
+    {
+        parent::__construct();
+        $this->addOption('max-jobs', null, InputOption::VALUE_REQUIRED, 'Recycle worker cleanly after this many polled devices', '200');
+        $this->addOption('max-memory', null, InputOption::VALUE_REQUIRED, 'Recycle worker cleanly above this memory limit (MB)', '256');
+    }
+
+    public function handle(Dispatcher $dispatcher): int
+    {
+        $maxJobs = max(1, (int) $this->option('max-jobs'));
+        $maxMemoryMb = max(64, (int) $this->option('max-memory'));
+        $moduleList = new ModuleList();
+
+        $running = true;
+        if (function_exists('pcntl_async_signals') && function_exists('pcntl_signal')) {
+            pcntl_async_signals(true);
+            $stop = static function () use (&$running): void {
+                $running = false;
+            };
+            pcntl_signal(SIGTERM, $stop);
+            pcntl_signal(SIGINT, $stop);
+        }
+
+        // Signal parent dispatcher that Laravel bootstrap is complete
+        fwrite(STDOUT, self::READY_MARKER . "\n");
+        fflush(STDOUT);
+
+        $jobs = 0;
+        $lastConfigReload = time();
+
+        while ($running) {
+            $line = fgets(STDIN);
+            if ($line === false) {
+                break;
+            }
+
+            $trimmed = trim($line);
+            if ($trimmed === '' || $trimmed === 'quit') {
+                if ($trimmed === 'quit') {
+                    break;
+                }
+                continue;
+            }
+
+            $deviceId = (int) $trimmed;
+            if ($deviceId <= 0) {
+                continue;
+            }
+
+            $started = microtime(true);
+            $ok = true;
+            $error = null;
+
+            try {
+                // Reset per-device scoped bindings & facade caches just like PerDeviceProcess
+                app()->forgetScopedInstances();
+                Facade::clearResolvedInstances();
+
+                $now = time();
+                if (($now - $lastConfigReload) >= 60) {
+                    LibrenmsConfig::reload();
+                    $lastConfigReload = $now;
+                }
+
+                $dispatcher->dispatchNow(new PollDevice($deviceId, $moduleList));
+            } catch (\Throwable $throwable) {
+                $ok = false;
+                $error = $throwable->getMessage();
+            }
+
+            $jobs++;
+            if (function_exists('gc_collect_cycles')) {
+                gc_collect_cycles();
+            }
+
+            $memMb = round(memory_get_usage(true) / 1048576, 1);
+            $duration = round(microtime(true) - $started, 3);
+
+            $payload = [
+                'ok' => $ok,
+                'device_id' => $deviceId,
+                'duration' => $duration,
+                'jobs' => $jobs,
+                'mem_mb' => $memMb,
+            ];
+            if ($error !== null) {
+                $payload['error'] = mb_substr($error, 0, 200);
+            }
+
+            fwrite(STDOUT, self::DONE_PREFIX . json_encode($payload) . "\n");
+            fflush(STDOUT);
+
+            if ($jobs >= $maxJobs || $memMb >= $maxMemoryMb) {
+                break;
+            }
+        }
+
+        return self::SUCCESS;
+    }
+}
