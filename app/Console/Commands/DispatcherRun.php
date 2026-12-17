@@ -7,6 +7,8 @@ namespace App\Console\Commands;
 use App\Console\LnmsCommand;
 use App\Facades\LibrenmsConfig;
 use App\Models\Device;
+use App\Models\PollerCluster;
+use App\Models\PollerClusterStat;
 use Illuminate\Database\Eloquent\Builder;
 use LibreNMS\Dispatcher\MemoryPressureGate;
 use LibreNMS\Dispatcher\RedisLock;
@@ -116,6 +118,11 @@ class DispatcherRun extends LnmsCommand
         $lastBillingCalc = 0.0;
         $lastPingStart = 0.0;
         $lastUpdateStart = microtime(true);
+        $lastClusterCheckin = 0.0;
+        $nodeId = (string) (config('librenms.node_id') ?: (gethostname() ?: 'node'));
+        $pollerName = (string) (LibrenmsConfig::get('distributed_poller_name') ?: (gethostname() ?: 'librenms'));
+        $intervalDevices = ['poller' => 0, 'discovery' => 0, 'services' => 0, 'alerting' => 0, 'billing' => 0, 'ping' => 0];
+        $intervalSeconds = ['poller' => 0.0, 'discovery' => 0.0, 'services' => 0.0, 'alerting' => 0.0, 'billing' => 0.0, 'ping' => 0.0];
 
         /** @var list<int> $pollQueue */
         $pollQueue = [];
@@ -216,10 +223,52 @@ class DispatcherRun extends LnmsCommand
                 }
             }
 
-            $pollerPool->poll();
-            $discoveryPool->poll();
-            $servicesPool->poll();
-            $schedPool->poll();
+            foreach ($pollerPool->poll() as $res) {
+                $intervalDevices['poller']++;
+                $intervalSeconds['poller'] += $res['duration'];
+            }
+            foreach ($discoveryPool->poll() as $res) {
+                $intervalDevices['discovery']++;
+                $intervalSeconds['discovery'] += $res['duration'];
+            }
+            foreach ($servicesPool->poll() as $res) {
+                $intervalDevices['services']++;
+                $intervalSeconds['services'] += $res['duration'];
+            }
+            foreach ($schedPool->poll() as $res) {
+                $jobType = match (true) {
+                    str_starts_with($res['id'], 'alerts:') => 'alerting',
+                    str_starts_with($res['id'], 'billing:') => 'billing',
+                    str_starts_with($res['id'], 'ping:') => 'ping',
+                    default => null,
+                };
+                if ($jobType !== null) {
+                    $intervalDevices[$jobType]++;
+                    $intervalSeconds[$jobType] += $res['duration'];
+                }
+            }
+
+            if (! $runOnce && ($now - $lastClusterCheckin) >= 60.0) {
+                $lastClusterCheckin = $now;
+                self::reportClusterHealth(
+                    nodeId: $nodeId,
+                    pollerName: $pollerName,
+                    pollerGroups: $pollerGroups,
+                    lock: $lock,
+                    stats: [
+                        'poller' => ['depth' => count($pollQueue), 'devices' => $intervalDevices['poller'], 'worker_seconds' => $intervalSeconds['poller'], 'workers' => $pollerEnabled ? $pollerWorkers : 0, 'frequency' => $pollerFreq],
+                        'discovery' => ['depth' => count($discoverQueue), 'devices' => $intervalDevices['discovery'], 'worker_seconds' => $intervalSeconds['discovery'], 'workers' => $discoveryEnabled ? $discoveryWorkers : 0, 'frequency' => $discoveryFreq],
+                        'services' => ['depth' => count($servicesQueue), 'devices' => $intervalDevices['services'], 'worker_seconds' => $intervalSeconds['services'], 'workers' => $servicesEnabled ? $servicesWorkers : 0, 'frequency' => $servicesFreq],
+                        'alerting' => ['depth' => 0, 'devices' => $intervalDevices['alerting'], 'worker_seconds' => $intervalSeconds['alerting'], 'workers' => $alertingEnabled ? 1 : 0, 'frequency' => $alertingFreq],
+                        'billing' => ['depth' => 0, 'devices' => $intervalDevices['billing'], 'worker_seconds' => $intervalSeconds['billing'], 'workers' => $billingEnabled ? 2 : 0, 'frequency' => $billingPollFreq],
+                        'ping' => ['depth' => 0, 'devices' => $intervalDevices['ping'], 'worker_seconds' => $intervalSeconds['ping'], 'workers' => $pingEnabled ? 1 : 0, 'frequency' => $pingFreq],
+                    ],
+                );
+                foreach (array_keys($intervalDevices) as $k) {
+                    $intervalDevices[$k] = 0;
+                    $intervalSeconds[$k] = 0.0;
+                }
+            }
 
             if ($runOnce && $pollQueue === [] && $pollerPool->activeCount() === 0) {
                 break;
@@ -407,6 +456,55 @@ class DispatcherRun extends LnmsCommand
             ->all();
 
         return array_values(array_map(static fn (int|string $id): int => (int) $id, $ids));
+    }
+
+    /**
+     * Report dispatcher health & worker stats to LibreNMS Poller Cluster Health UI via Eloquent.
+     *
+     * @param  list<int>  $pollerGroups
+     * @param  array<string, array{depth:int, devices:int, worker_seconds:float, workers:int, frequency:int}>  $stats
+     */
+    private static function reportClusterHealth(
+        string $nodeId,
+        string $pollerName,
+        array $pollerGroups,
+        RedisLock $lock,
+        array $stats,
+    ): void {
+        try {
+            $isMaster = $lock->isHeldByUs('cluster:master')
+                ? $lock->renew('cluster:master', 120)
+                : $lock->acquire('cluster:master', 120);
+
+            $cluster = PollerCluster::query()->updateOrCreate(
+                ['node_id' => $nodeId],
+                [
+                    'poller_name' => $pollerName,
+                    'poller_version' => 'dispatcher-php',
+                    'poller_groups' => $pollerGroups === [] ? '0' : implode(',', $pollerGroups),
+                    'last_report' => now(),
+                    'master' => $isMaster ? 1 : 0,
+                ]
+            );
+
+            foreach ($stats as $type => $row) {
+                PollerClusterStat::query()->updateOrCreate(
+                    [
+                        'parent_poller' => $cluster->id,
+                        'poller_type' => $type,
+                    ],
+                    [
+                        'depth' => $row['depth'],
+                        'devices' => $row['devices'],
+                        'worker_seconds' => round($row['worker_seconds'], 2),
+                        'workers' => $row['workers'],
+                        'frequency' => $row['frequency'],
+                    ]
+                );
+            }
+        } catch (\Throwable) {
+            // Best-effort UI heartbeat; never interrupt active polling
+        }
     }
 
     /**
