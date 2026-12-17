@@ -6,7 +6,27 @@ namespace FastPollerPhp;
 
 final class Sinks
 {
-    /** @param array<int, array{device_id:int, ts:int, ports_ok:bool, procs_ok:bool, mems_ok:bool}> $deviceStates */
+    private const LUA_SET_IF_NEWER = <<<'LUA'
+local cur = tonumber(redis.call("HGET", KEYS[1], "ts") or "0") or 0
+local nextTs = tonumber(ARGV[1]) or 0
+if nextTs >= cur then
+    redis.call("HSET", KEYS[1], "ts", ARGV[1])
+    redis.call("EXPIRE", KEYS[1], tonumber(ARGV[2]))
+    return 1
+end
+return 0
+LUA;
+
+    private const LUA_DEL_IF_NOT_NEWER = <<<'LUA'
+local cur = tonumber(redis.call("HGET", KEYS[1], "ts") or "0") or 0
+local failTs = tonumber(ARGV[1]) or 0
+if cur <= failTs then
+    return redis.call("DEL", KEYS[1])
+end
+return 0
+LUA;
+
+    /** @param array<int, array{device_id:int, ts:int, ports_ok:bool, procs_ok:bool, mems_ok:bool, sensors_ok?:bool}> $deviceStates */
     public static function writeRedis(Config $cfg, array $deviceStates): int
     {
         if (!$cfg->get("redis", "enabled", false) || $deviceStates === []) {
@@ -34,34 +54,20 @@ final class Sinks
         }
 
         $written = 0;
-        foreach (array_chunk($deviceStates, 1000) as $chunk) {
+        foreach (array_chunk($deviceStates, 500) as $chunk) {
             $pipe = $redis->multi(\Redis::PIPELINE);
             foreach ($chunk as $st) {
                 $did = $st["device_id"];
                 $ts = (string) $st["ts"];
-                if ($st["ports_ok"]) {
-                    $k = "{$prefix}:device:{$did}:ports";
-                    $pipe->hSet($k, "ts", $ts);
-                    $pipe->expire($k, $ttl);
-                    $written++;
-                }
-                if ($st["procs_ok"]) {
-                    $k = "{$prefix}:device:{$did}:processors";
-                    $pipe->hSet($k, "ts", $ts);
-                    $pipe->expire($k, $ttl);
-                    $written++;
-                }
-                if ($st["mems_ok"]) {
-                    $k = "{$prefix}:device:{$did}:mempools";
-                    $pipe->hSet($k, "ts", $ts);
-                    $pipe->expire($k, $ttl);
-                    $written++;
-                }
-                if (!empty($st["sensors_ok"])) {
-                    $k = "{$prefix}:device:{$did}:sensors";
-                    $pipe->hSet($k, "ts", $ts);
-                    $pipe->expire($k, $ttl);
-                    $written++;
+                foreach (["ports_ok" => "ports", "procs_ok" => "processors", "mems_ok" => "mempools", "sensors_ok" => "sensors"] as $flag => $mod) {
+                    $k = "{$prefix}:device:{$did}:{$mod}";
+                    if (!empty($st[$flag])) {
+                        $pipe->eval(self::LUA_SET_IF_NEWER, [$k, $ts, (string) $ttl], 1);
+                        $written++;
+                    } else {
+                        // Clear any prior success marker on timeout or partial cycle so PHP falls back immediately
+                        $pipe->eval(self::LUA_DEL_IF_NOT_NEWER, [$k, $ts], 1);
+                    }
                 }
             }
             $pipe->exec();
@@ -71,8 +77,8 @@ final class Sinks
     }
 
     /**
-     * Invalidate Redis skip markers for affected devices when a required sink write fails,
-     * ensuring standard PHP polling runs on the next cycle instead of hiding gaps.
+     * Invalidate Redis skip markers for ALL attempted devices/modules when a required sink write fails,
+     * comparing timestamps atomically so an older attempt can never erase a newer success.
      *
      * @param array<int, array{device_id:int, ts:int, ports_ok:bool, procs_ok:bool, mems_ok:bool, sensors_ok?:bool}> $deviceStates
      */
@@ -88,16 +94,15 @@ final class Sinks
         $db = isset($u["path"]) ? (int) ltrim($u["path"], "/") : 0;
         $prefix = rtrim((string) $cfg->get("redis", "key_prefix", "librenms:fastpoller"), ":");
 
-        $keys = [];
+        $entries = [];
         foreach ($deviceStates as $st) {
             $did = $st["device_id"];
-            foreach (["ports_ok" => "ports", "procs_ok" => "processors", "mems_ok" => "mempools", "sensors_ok" => "sensors"] as $flag => $mod) {
-                if (!empty($st[$flag])) {
-                    $keys[] = "{$prefix}:device:{$did}:{$mod}";
-                }
+            $ts = (string) $st["ts"];
+            foreach (["ports", "processors", "mempools", "sensors"] as $mod) {
+                $entries[] = ["{$prefix}:device:{$did}:{$mod}", $ts];
             }
         }
-        if ($keys === []) {
+        if ($entries === []) {
             return 0;
         }
 
@@ -112,8 +117,17 @@ final class Sinks
                     $redis->select($db);
                 }
                 $deleted = 0;
-                foreach (array_chunk($keys, 500) as $chunk) {
-                    $deleted += (int) $redis->del($chunk);
+                foreach (array_chunk($entries, 500) as $chunk) {
+                    $pipe = $redis->multi(\Redis::PIPELINE);
+                    foreach ($chunk as [$k, $ts]) {
+                        $pipe->eval(self::LUA_DEL_IF_NOT_NEWER, [$k, $ts], 1);
+                    }
+                    $res = $pipe->exec();
+                    if (is_array($res)) {
+                        foreach ($res as $r) {
+                            $deleted += (int) $r;
+                        }
+                    }
                 }
                 $redis->close();
 
@@ -141,13 +155,21 @@ final class Sinks
                 fwrite($sock, $encode(["SELECT", (string) $db]));
                 fgets($sock);
             }
-            foreach (array_chunk($keys, 500) as $chunk) {
-                fwrite($sock, $encode(array_merge(["DEL"], $chunk)));
-                fgets($sock);
+            foreach (array_chunk($entries, 250) as $chunk) {
+                $buf = "";
+                foreach ($chunk as [$k, $ts]) {
+                    $buf .= $encode(["EVAL", self::LUA_DEL_IF_NOT_NEWER, "1", $k, $ts]);
+                }
+                fwrite($sock, $buf);
+                for ($i = 0; $i < count($chunk); $i++) {
+                    if (fgets($sock) === false) {
+                        break;
+                    }
+                }
             }
             fclose($sock);
 
-            return count($keys);
+            return count($entries);
         } catch (\Throwable) {
             return 0;
         }
@@ -202,19 +224,21 @@ final class Sinks
 
         $written = 0;
         $ttlStr = (string) $ttl;
-        foreach (array_chunk($deviceStates, 500) as $chunk) {
+        foreach (array_chunk($deviceStates, 250) as $chunk) {
             $buf = "";
             $cmds = 0;
             foreach ($chunk as $st) {
                 $did = $st["device_id"];
                 $ts = (string) $st["ts"];
                 foreach (["ports_ok" => "ports", "procs_ok" => "processors", "mems_ok" => "mempools", "sensors_ok" => "sensors"] as $flag => $mod) {
+                    $k = "{$prefix}:device:{$did}:{$mod}";
                     if (!empty($st[$flag])) {
-                        $k = "{$prefix}:device:{$did}:{$mod}";
-                        $buf .= $encode(["HSET", $k, "ts", $ts]);
-                        $buf .= $encode(["EXPIRE", $k, $ttlStr]);
-                        $cmds += 2;
+                        $buf .= $encode(["EVAL", self::LUA_SET_IF_NEWER, "1", $k, $ts, $ttlStr]);
+                        $cmds++;
                         $written++;
+                    } else {
+                        $buf .= $encode(["EVAL", self::LUA_DEL_IF_NOT_NEWER, "1", $k, $ts]);
+                        $cmds++;
                     }
                 }
             }
@@ -231,8 +255,22 @@ final class Sinks
     /** @param string[] $updateLines */
     public static function writeRrdcached(Config $cfg, array $updateLines): int
     {
-        if (!$cfg->get("rrdcached", "enabled", false) || $updateLines === []) {
-            return 0;
+        $items = array_map(static fn (string $line): array => ["line" => $line, "device_id" => 0, "module" => ""], $updateLines);
+
+        return self::writeRrdcachedTracked($cfg, $items)["written"];
+    }
+
+    /**
+     * Write RRD updates in BATCH mode and attribute every rejected line back to its exact device & module
+     * so missing/errored RRD files fall back to PHP without poisoning healthy devices.
+     *
+     * @param array<int, array{line:string, device_id:int, module:string}> $items
+     * @return array{written:int, failed_modules:array<string, true>, unattributed_errors:int}
+     */
+    public static function writeRrdcachedTracked(Config $cfg, array $items): array
+    {
+        if (!$cfg->get("rrdcached", "enabled", false) || $items === []) {
+            return ["written" => 0, "failed_modules" => [], "unattributed_errors" => 0];
         }
         $addr = (string) $cfg->get("rrdcached", "address", "unix:/run/rrdcached/rrdcached.sock");
         $target = str_starts_with($addr, "unix:") ? "unix://" . substr($addr, 5) : "tcp://" . ltrim(str_replace("tcp:", "", $addr), "/");
@@ -255,25 +293,40 @@ final class Sinks
 
         $batchSize = max(1, (int) $cfg->get("rrdcached", "batch_size", 500));
         $written = 0;
-        foreach (array_chunk($updateLines, $batchSize) as $chunk) {
+        $failedModules = [];
+        $unattributedErrors = 0;
+
+        foreach (array_chunk($items, $batchSize) as $chunk) {
             $writeAll($sock, "BATCH\n");
             $goAhead = fgets($sock);
             if ($goAhead === false || !str_starts_with($goAhead, "0")) {
                 throw new \RuntimeException("rrdcached BATCH rejected: " . trim((string) $goAhead));
             }
-            $writeAll($sock, implode("\n", $chunk) . "\n.\n");
+            $lines = array_column($chunk, "line");
+            $writeAll($sock, implode("\n", $lines) . "\n.\n");
             $header = fgets($sock);
-            if ($header !== false && preg_match("/^(\d+)/", $header, $m)) {
-                $errs = (int) $m[1];
-                for ($i = 0; $i < $errs; $i++) {
-                    fgets($sock);
-                }
-                $written += max(0, count($chunk) - $errs);
+            if ($header === false || !preg_match("/^(\d+)/", $header, $m)) {
+                throw new \RuntimeException("rrdcached unexpected BATCH response: " . trim((string) $header));
             }
+            $errs = (int) $m[1];
+            for ($i = 0; $i < $errs; $i++) {
+                $errLine = (string) fgets($sock);
+                if (preg_match("/^(\d+)\s+/", $errLine, $em)) {
+                    $idx = (int) $em[1] - 1;
+                    $item = $chunk[$idx] ?? null;
+                    if ($item !== null && $item["device_id"] > 0 && $item["module"] !== "") {
+                        $failedModules[$item["device_id"] . ":" . $item["module"]] = true;
+                        continue;
+                    }
+                }
+                $unattributedErrors++;
+            }
+            $written += max(0, count($chunk) - $errs);
         }
         $writeAll($sock, "QUIT\n");
         fclose($sock);
-        return $written;
+
+        return ["written" => $written, "failed_modules" => $failedModules, "unattributed_errors" => $unattributedErrors];
     }
 
     /** @param string[] $lines */

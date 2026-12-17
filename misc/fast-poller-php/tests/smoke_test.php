@@ -29,8 +29,14 @@ assert($outer !== null && $outer[0] === Ber::TAG_SEQ);
 $ver = Ber::decTlv($pkt, $outer[1], $outer[1] + $outer[2]);
 $comm = Ber::decTlv($pkt, $ver[3], $outer[1] + $outer[2]);
 $parsed = Ber::parsePdu($pkt, $comm[3], $outer[1] + $outer[2]);
-assert($parsed !== null && $parsed['req_id'] === 4242 && $parsed['err_index'] === 10);
+assert($parsed !== null && $parsed['req_id'] === 4242 && $parsed['err_status'] === 0 && $parsed['err_index'] === 10);
 assert($parsed['varbinds'][0][0] === '.1.3.6.1.2.1.31.1.1.1.6');
+
+// 2b. BER nonzero err_status response decoding (Finding C regression)
+$errBody = Ber::encInt(9001) . Ber::encInt(2) . Ber::encInt(1) . chr(Ber::TAG_SEQ) . "\x00";
+$errPdu = "\xa2" . Ber::encLen(strlen($errBody)) . $errBody;
+$parsedErr = Ber::parsePdu($errPdu, 0, strlen($errPdu));
+assert($parsedErr !== null && array_key_exists('err_status', $parsedErr) && $parsedErr['err_status'] === 2);
 
 // 3. SNMPv3 key localization + AES-128-CFB round-trip
 $ku = SnmpV3::passwordToKu('AuthPass123456', 'sha256');

@@ -436,9 +436,10 @@ final class Db
     }
 
     /**
-     * Atomically persist matching port counters, deltas, per-second rates, and poll_time.
+     * Atomically persist matching raw counters, previous baselines, deltas, per-second rates,
+     * and poll_time across all 6 core `ports` counter columns so PHP handoff never computes spikes.
      *
-     * @param array<int, array{port_id:int, ts:int, in_oct:int, out_oct:int, in_oct_prev:int, out_oct_prev:int, in_oct_delta:int, out_oct_delta:int, in_oct_rate:int, out_oct_rate:int, in_pkt_rate:int, out_pkt_rate:int, in_err_rate:int, out_err_rate:int}> $rateUpdates
+     * @param array<int, array{port_id:int, ts:int, in_oct:int, out_oct:int, in_oct_prev:int, out_oct_prev:int, in_oct_delta:int, out_oct_delta:int, in_oct_rate:int, out_oct_rate:int, in_pkt:int, out_pkt:int, in_pkt_prev:int, out_pkt_prev:int, in_pkt_delta:int, out_pkt_delta:int, in_pkt_rate:int, out_pkt_rate:int, in_err:int, out_err:int, in_err_prev:int, out_err_prev:int, in_err_delta:int, out_err_delta:int, in_err_rate:int, out_err_rate:int}> $rateUpdates
      */
     public function flushPortRateUpdates(array $rateUpdates, int $batchSize = 500): int
     {
@@ -452,8 +453,20 @@ final class Db
             $params = [];
             foreach ($chunk as $i => $u) {
                 $union[] = $i === 0
-                    ? "SELECT CAST(? AS UNSIGNED) AS port_id, CAST(? AS UNSIGNED) AS poll_time, CAST(? AS UNSIGNED) AS ifInOctets, CAST(? AS UNSIGNED) AS ifOutOctets, CAST(? AS UNSIGNED) AS ifInOctets_prev, CAST(? AS UNSIGNED) AS ifOutOctets_prev, CAST(? AS UNSIGNED) AS ifInOctets_delta, CAST(? AS UNSIGNED) AS ifOutOctets_delta, CAST(? AS UNSIGNED) AS ifInOctets_rate, CAST(? AS UNSIGNED) AS ifOutOctets_rate, CAST(? AS UNSIGNED) AS ifInUcastPkts_rate, CAST(? AS UNSIGNED) AS ifOutUcastPkts_rate, CAST(? AS UNSIGNED) AS ifInErrors_rate, CAST(? AS UNSIGNED) AS ifOutErrors_rate"
-                    : "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?";
+                    ? "SELECT CAST(? AS UNSIGNED) AS port_id, CAST(? AS UNSIGNED) AS poll_time, "
+                    . "CAST(? AS UNSIGNED) AS ifInOctets, CAST(? AS UNSIGNED) AS ifOutOctets, "
+                    . "CAST(? AS UNSIGNED) AS ifInOctets_prev, CAST(? AS UNSIGNED) AS ifOutOctets_prev, "
+                    . "CAST(? AS UNSIGNED) AS ifInOctets_delta, CAST(? AS UNSIGNED) AS ifOutOctets_delta, "
+                    . "CAST(? AS UNSIGNED) AS ifInOctets_rate, CAST(? AS UNSIGNED) AS ifOutOctets_rate, "
+                    . "CAST(? AS UNSIGNED) AS ifInUcastPkts, CAST(? AS UNSIGNED) AS ifOutUcastPkts, "
+                    . "CAST(? AS UNSIGNED) AS ifInUcastPkts_prev, CAST(? AS UNSIGNED) AS ifOutUcastPkts_prev, "
+                    . "CAST(? AS UNSIGNED) AS ifInUcastPkts_delta, CAST(? AS UNSIGNED) AS ifOutUcastPkts_delta, "
+                    . "CAST(? AS UNSIGNED) AS ifInUcastPkts_rate, CAST(? AS UNSIGNED) AS ifOutUcastPkts_rate, "
+                    . "CAST(? AS UNSIGNED) AS ifInErrors, CAST(? AS UNSIGNED) AS ifOutErrors, "
+                    . "CAST(? AS UNSIGNED) AS ifInErrors_prev, CAST(? AS UNSIGNED) AS ifOutErrors_prev, "
+                    . "CAST(? AS UNSIGNED) AS ifInErrors_delta, CAST(? AS UNSIGNED) AS ifOutErrors_delta, "
+                    . "CAST(? AS UNSIGNED) AS ifInErrors_rate, CAST(? AS UNSIGNED) AS ifOutErrors_rate"
+                    : "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?";
                 array_push(
                     $params,
                     $u["port_id"],
@@ -466,18 +479,37 @@ final class Db
                     $u["out_oct_delta"],
                     $u["in_oct_rate"],
                     $u["out_oct_rate"],
+                    $u["in_pkt"],
+                    $u["out_pkt"],
+                    $u["in_pkt_prev"],
+                    $u["out_pkt_prev"],
+                    $u["in_pkt_delta"],
+                    $u["out_pkt_delta"],
                     $u["in_pkt_rate"],
                     $u["out_pkt_rate"],
+                    $u["in_err"],
+                    $u["out_err"],
+                    $u["in_err_prev"],
+                    $u["out_err_prev"],
+                    $u["in_err_delta"],
+                    $u["out_err_delta"],
                     $u["in_err_rate"],
                     $u["out_err_rate"]
                 );
             }
             $sql = "UPDATE ports p INNER JOIN (" . implode(" UNION ALL ", $union) . ") v ON p.port_id = v.port_id "
-                 . "SET p.poll_time = v.poll_time, p.ifInOctets = v.ifInOctets, p.ifOutOctets = v.ifOutOctets, "
+                 . "SET p.poll_time = v.poll_time, "
+                 . "p.ifInOctets = v.ifInOctets, p.ifOutOctets = v.ifOutOctets, "
                  . "p.ifInOctets_prev = v.ifInOctets_prev, p.ifOutOctets_prev = v.ifOutOctets_prev, "
                  . "p.ifInOctets_delta = v.ifInOctets_delta, p.ifOutOctets_delta = v.ifOutOctets_delta, "
                  . "p.ifInOctets_rate = v.ifInOctets_rate, p.ifOutOctets_rate = v.ifOutOctets_rate, "
+                 . "p.ifInUcastPkts = v.ifInUcastPkts, p.ifOutUcastPkts = v.ifOutUcastPkts, "
+                 . "p.ifInUcastPkts_prev = v.ifInUcastPkts_prev, p.ifOutUcastPkts_prev = v.ifOutUcastPkts_prev, "
+                 . "p.ifInUcastPkts_delta = v.ifInUcastPkts_delta, p.ifOutUcastPkts_delta = v.ifOutUcastPkts_delta, "
                  . "p.ifInUcastPkts_rate = v.ifInUcastPkts_rate, p.ifOutUcastPkts_rate = v.ifOutUcastPkts_rate, "
+                 . "p.ifInErrors = v.ifInErrors, p.ifOutErrors = v.ifOutErrors, "
+                 . "p.ifInErrors_prev = v.ifInErrors_prev, p.ifOutErrors_prev = v.ifOutErrors_prev, "
+                 . "p.ifInErrors_delta = v.ifInErrors_delta, p.ifOutErrors_delta = v.ifOutErrors_delta, "
                  . "p.ifInErrors_rate = v.ifInErrors_rate, p.ifOutErrors_rate = v.ifOutErrors_rate "
                  . "WHERE p.deleted = 0";
             $stmt = $this->pdo->prepare($sql);

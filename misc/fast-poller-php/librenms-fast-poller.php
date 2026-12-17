@@ -66,14 +66,17 @@ $runCycle = function () use ($db, $poller, $hotPath, &$prevPortCounters, $cfg, $
         $hasTimeSeriesSink = $rrdEnabled || $tsdbEnabled;
 
         $rrdOk = true;
+        $rrdFailedModules = [];
         $tsdbOk = true;
         $dbOk = true;
 
         // 1. Write time-series sinks FIRST so Redis skip markers never hide failed storage writes
         if ($rrdEnabled) {
             try {
-                $rrdWritten = Sinks::writeRrdcached($cfg, $res["rrd_lines"]);
-                $rrdOk = $rrdWritten === count($res["rrd_lines"]);
+                $rrdRes = Sinks::writeRrdcachedTracked($cfg, $res["rrd_items"] ?? []);
+                $rrdWritten = $rrdRes["written"];
+                $rrdFailedModules = $rrdRes["failed_modules"];
+                $rrdOk = $rrdRes["unattributed_errors"] === 0;
             } catch (\Throwable $e) {
                 $rrdOk = false;
                 fwrite(STDERR, "WARN rrdcached write failed: " . $e->getMessage() . "\n");
@@ -89,8 +92,27 @@ $runCycle = function () use ($db, $poller, $hotPath, &$prevPortCounters, $cfg, $
             }
         }
 
-        // 2. Write SQL updates (metadata + periodic counter/rate refresh)
-        if ($writeBack) {
+        // Strip skip eligibility ONLY for specific device:module pairs that had RRD line rejections (e.g. missing .rrd file)
+        $redisStates = $res["redis_states"];
+        $failedPortDevices = [];
+        if ($rrdFailedModules !== []) {
+            $flagMap = ["ports" => "ports_ok", "processors" => "procs_ok", "mempools" => "mems_ok", "sensors" => "sensors_ok"];
+            foreach ($redisStates as &$st) {
+                $did = $st["device_id"];
+                foreach ($flagMap as $mod => $flag) {
+                    if (isset($rrdFailedModules["{$did}:{$mod}"])) {
+                        $st[$flag] = false;
+                        if ($mod === "ports") {
+                            $failedPortDevices[$did] = true;
+                        }
+                    }
+                }
+            }
+            unset($st);
+        }
+
+        // 2. Write SQL updates ONLY if required time-series sinks succeeded (and exclude ports whose RRD write failed)
+        if ($writeBack && $hasTimeSeriesSink && $rrdOk && $tsdbOk) {
             try {
                 $dbWritten = $db->flushBatchedUpdates($res["port_updates"], $res["proc_updates"], $res["mem_updates"], $batchSize, $res["sensor_updates"] ?? []);
 
@@ -99,17 +121,34 @@ $runCycle = function () use ($db, $poller, $hotPath, &$prevPortCounters, $cfg, $
                 $rateUpdates = [];
                 foreach ($res["port_counters"] ?? [] as $cur) {
                     $pid = $cur["port_id"];
+                    if (isset($cur["device_id"]) && isset($failedPortDevices[$cur["device_id"]])) {
+                        continue;
+                    }
                     $prev = $prevPortCounters[$pid] ?? null;
-                    if ($doRateFlush && $prev !== null && $cur["ts"] > $prev["ts"]) {
+                    $allPresent = $prev !== null
+                        && $cur["ts"] > $prev["ts"]
+                        && $cur["in_pkt"] !== null && $prev["in_pkt"] !== null
+                        && $cur["out_pkt"] !== null && $prev["out_pkt"] !== null
+                        && $cur["in_err"] !== null && $prev["in_err"] !== null
+                        && $cur["out_err"] !== null && $prev["out_err"] !== null;
+
+                    if ($doRateFlush && $allPresent) {
                         $dt = $cur["ts"] - $prev["ts"];
-                        // Guard counter resets / reboots (curr < prev) by re-baselining without inventing spikes
-                        if ($cur["in_oct"] >= $prev["in_oct"] && $cur["out_oct"] >= $prev["out_oct"]) {
+                        // Guard counter resets / reboots across all 6 core counter columns
+                        $monotonic = $cur["in_oct"] >= $prev["in_oct"]
+                            && $cur["out_oct"] >= $prev["out_oct"]
+                            && $cur["in_pkt"] >= $prev["in_pkt"]
+                            && $cur["out_pkt"] >= $prev["out_pkt"]
+                            && $cur["in_err"] >= $prev["in_err"]
+                            && $cur["out_err"] >= $prev["out_err"];
+
+                        if ($monotonic) {
                             $dIn = $cur["in_oct"] - $prev["in_oct"];
                             $dOut = $cur["out_oct"] - $prev["out_oct"];
-                            $dInPkt = max(0, $cur["in_pkt"] - $prev["in_pkt"]);
-                            $dOutPkt = max(0, $cur["out_pkt"] - $prev["out_pkt"]);
-                            $dInErr = max(0, $cur["in_err"] - $prev["in_err"]);
-                            $dOutErr = max(0, $cur["out_err"] - $prev["out_err"]);
+                            $dInPkt = $cur["in_pkt"] - $prev["in_pkt"];
+                            $dOutPkt = $cur["out_pkt"] - $prev["out_pkt"];
+                            $dInErr = $cur["in_err"] - $prev["in_err"];
+                            $dOutErr = $cur["out_err"] - $prev["out_err"];
                             $rateUpdates[] = [
                                 "port_id" => $pid,
                                 "ts" => $cur["ts"],
@@ -121,8 +160,20 @@ $runCycle = function () use ($db, $poller, $hotPath, &$prevPortCounters, $cfg, $
                                 "out_oct_delta" => $dOut,
                                 "in_oct_rate" => (int) round($dIn / $dt),
                                 "out_oct_rate" => (int) round($dOut / $dt),
+                                "in_pkt" => $cur["in_pkt"],
+                                "out_pkt" => $cur["out_pkt"],
+                                "in_pkt_prev" => $prev["in_pkt"],
+                                "out_pkt_prev" => $prev["out_pkt"],
+                                "in_pkt_delta" => $dInPkt,
+                                "out_pkt_delta" => $dOutPkt,
                                 "in_pkt_rate" => (int) round($dInPkt / $dt),
                                 "out_pkt_rate" => (int) round($dOutPkt / $dt),
+                                "in_err" => $cur["in_err"],
+                                "out_err" => $cur["out_err"],
+                                "in_err_prev" => $prev["in_err"],
+                                "out_err_prev" => $prev["out_err"],
+                                "in_err_delta" => $dInErr,
+                                "out_err_delta" => $dOutErr,
                                 "in_err_rate" => (int) round($dInErr / $dt),
                                 "out_err_rate" => (int) round($dOutErr / $dt),
                             ];
@@ -139,11 +190,11 @@ $runCycle = function () use ($db, $poller, $hotPath, &$prevPortCounters, $cfg, $
             }
         }
 
-        // 3. Publish Redis skip markers ONLY after all configured sinks succeed; invalidate on failure
+        // 3. Publish Redis skip markers ONLY after all configured sinks succeed (failed device:module pairs are explicitly cleared)
         if ($hasTimeSeriesSink && $rrdOk && $tsdbOk && $dbOk) {
-            $redisWritten = Sinks::writeRedis($cfg, $res["redis_states"]);
+            $redisWritten = Sinks::writeRedis($cfg, $redisStates);
         } else {
-            Sinks::invalidateRedis($cfg, $res["redis_states"]);
+            Sinks::invalidateRedis($cfg, $redisStates);
         }
     }
 

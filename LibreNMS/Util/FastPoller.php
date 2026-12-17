@@ -98,14 +98,13 @@ final class FastPoller
         }
 
         $fullSyncInterval = max(0, (int) LibrenmsConfig::get('fast_poller.full_php_ports_interval', 3600));
-        if ($fullSyncInterval <= 0) {
-            return;
-        }
+        $staleSeconds = max(30, (int) LibrenmsConfig::get('fast_poller.stale_seconds', 180));
+        $ttl = max($fullSyncInterval, $staleSeconds * 2);
 
         $prefix = self::redisPrefix();
         $redisKey = "{$prefix}:device:{$deviceId}:ports_php_sync";
         $nowTs = $now ?? time();
-        self::writeRawRedisHashField($redisKey, 'ts', (string) $nowTs, $fullSyncInterval);
+        self::writeRawRedisHashField($redisKey, 'ts', (string) $nowTs, $ttl);
     }
 
     /**

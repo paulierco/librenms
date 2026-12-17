@@ -90,6 +90,19 @@ final class FastPollerTest extends TestCase
 
         // Sidecar is stopped: DB poll_time matches PHP's own sync write, so PHP ports must still run
         $this->assertFalse(FastPoller::shouldSkipPhpPorts(99, $now));
+
+        // Even with full_php_ports_interval=0, markPhpPortsSynced still writes a guard marker
+        LibrenmsConfig::set('fast_poller.full_php_ports_interval', 0);
+        $writtenKey = null;
+        FastPoller::setTestReaders(
+            null,
+            null,
+            function (string $key, string $field, string $value, int $ttl) use (&$writtenKey): void {
+                $writtenKey = "$key:$field:$ttl";
+            }
+        );
+        FastPoller::markPhpPortsSynced(99, $now);
+        $this->assertSame('librenms:fastpoller:device:99:ports_php_sync:ts:360', $writtenKey);
     }
 
     public function testTimestampFreshnessBounds(): void

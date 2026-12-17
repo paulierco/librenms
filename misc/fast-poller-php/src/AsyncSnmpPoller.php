@@ -94,6 +94,7 @@ final class AsyncSnmpPoller
         $memUpdates = [];
         $sensorUpdates = [];
         $rrdLines = [];
+        $rrdItems = [];
         $tsdbLines = [];
         $redisStates = [];
 
@@ -139,11 +140,19 @@ final class AsyncSnmpPoller
 
         $finishDevice = function (array $st, bool $ok) use (
             &$okDevices, &$errDevices, &$portsPolled, &$procsPolled, &$memsPolled, &$sensorsPolled,
-            &$portUpdates, &$portCounters, &$procUpdates, &$memUpdates, &$sensorUpdates, &$rrdLines, &$tsdbLines, &$redisStates,
+            &$portUpdates, &$portCounters, &$procUpdates, &$memUpdates, &$sensorUpdates, &$rrdLines, &$rrdItems, &$tsdbLines, &$redisStates,
             $ts, $rrdEnabled, $rrdDir, $rrdOnlyExisting, $tsdbEnabled, $metaOnly, $pollSensors
         ): void {
             if (!$ok) {
                 $errDevices++;
+                $redisStates[] = [
+                    "device_id" => $st["dev"]["device_id"],
+                    "ts" => $ts,
+                    "ports_ok" => false,
+                    "procs_ok" => false,
+                    "mems_ok" => false,
+                    "sensors_ok" => false,
+                ];
                 return;
             }
             $okDevices++;
@@ -154,6 +163,7 @@ final class AsyncSnmpPoller
 
             $expectedPorts = count($dev["ports"]);
             $completePorts = 0;
+            $missingPortRrds = 0;
             $devPortUpdates = [];
             $devPortCounters = [];
             $devPortRrd = [];
@@ -200,19 +210,23 @@ final class AsyncSnmpPoller
                             "alias" => substr($alias, 0, 255),
                         ];
                     }
+                    // Preserve unknown optional counters as null so missing columns never become zero baselines
                     $devPortCounters[] = [
+                        "device_id" => $did,
                         "port_id" => $inv["port_id"],
                         "ts" => $ts,
                         "in_oct" => $inOct,
                         "out_oct" => $outOct,
-                        "in_pkt" => $inPkt ?? 0,
-                        "out_pkt" => $outPkt ?? 0,
-                        "in_err" => $inErr ?? 0,
-                        "out_err" => $outErr ?? 0,
+                        "in_pkt" => $inPkt,
+                        "out_pkt" => $outPkt,
+                        "in_err" => $inErr,
+                        "out_err" => $outErr,
                     ];
                     if ($rrdEnabled) {
                         $rel = "{$host}/port-id{$inv["port_id"]}.rrd";
-                        if (!$rrdOnlyExisting || is_file("{$rrdDir}/{$rel}")) {
+                        if ($rrdOnlyExisting && !is_file("{$rrdDir}/{$rel}")) {
+                            $missingPortRrds++;
+                        } else {
                             $inErrStr = $inErr !== null ? (string) $inErr : "U";
                             $outErrStr = $outErr !== null ? (string) $outErr : "U";
                             $inPktStr = $inPkt !== null ? (string) $inPkt : "U";
@@ -241,18 +255,22 @@ final class AsyncSnmpPoller
                     }
                 }
             }
-            $pOk = $expectedPorts > 0 && $completePorts === $expectedPorts;
+            $pOk = $expectedPorts > 0 && $completePorts === $expectedPorts && $missingPortRrds === 0;
             if ($pOk) {
                 $portsPolled += $completePorts;
                 array_push($portUpdates, ...$devPortUpdates);
                 array_push($portCounters, ...$devPortCounters);
-                array_push($rrdLines, ...$devPortRrd);
+                foreach ($devPortRrd as $line) {
+                    $rrdLines[] = $line;
+                    $rrdItems[] = ["line" => $line, "device_id" => $did, "module" => "ports"];
+                }
                 array_push($tsdbLines, ...$devPortTsdb);
             }
 
             $prOk = false;
             $expectedProcs = count($dev["processors"]);
             $devProcsOk = 0;
+            $missingProcRrds = 0;
             $devProcUpdates = [];
             $devProcRrd = [];
             $devProcTsdb = [];
@@ -265,7 +283,9 @@ final class AsyncSnmpPoller
                         $devProcUpdates[] = ["id" => $pr["processor_id"], "usage" => $usage];
                         if ($rrdEnabled) {
                             $rel = "{$host}/processor-{$pr["type"]}-{$pr["index"]}.rrd";
-                            if (!$rrdOnlyExisting || is_file("{$rrdDir}/{$rel}")) {
+                            if ($rrdOnlyExisting && !is_file("{$rrdDir}/{$rel}")) {
+                                $missingProcRrds++;
+                            } else {
                                 $devProcRrd[] = "UPDATE {$rel} {$ts}:{$usage}";
                             }
                         }
@@ -274,11 +294,14 @@ final class AsyncSnmpPoller
                         }
                     }
                 }
-                $prOk = $devProcsOk === $expectedProcs;
+                $prOk = $devProcsOk === $expectedProcs && $missingProcRrds === 0;
                 if ($prOk) {
                     $procsPolled += $devProcsOk;
                     array_push($procUpdates, ...$devProcUpdates);
-                    array_push($rrdLines, ...$devProcRrd);
+                    foreach ($devProcRrd as $line) {
+                        $rrdLines[] = $line;
+                        $rrdItems[] = ["line" => $line, "device_id" => $did, "module" => "processors"];
+                    }
                     array_push($tsdbLines, ...$devProcTsdb);
                 }
             }
@@ -286,6 +309,7 @@ final class AsyncSnmpPoller
             $mOk = false;
             $expectedMems = count($dev["mempools"]);
             $devMemsOk = 0;
+            $missingMemRrds = 0;
             $devMemUpdates = [];
             $devMemRrd = [];
             $devMemTsdb = [];
@@ -311,7 +335,9 @@ final class AsyncSnmpPoller
                             if ($rrdOnlyExisting && !is_file("{$rrdDir}/{$rel}") && $mpClass !== "") {
                                 $rel = "{$host}/mempool-{$mp["type"]}-{$mp["index"]}.rrd";
                             }
-                            if (!$rrdOnlyExisting || is_file("{$rrdDir}/{$rel}")) {
+                            if ($rrdOnlyExisting && !is_file("{$rrdDir}/{$rel}")) {
+                                $missingMemRrds++;
+                            } else {
                                 $devMemRrd[] = "UPDATE {$rel} {$ts}:{$used}:{$free}";
                             }
                         }
@@ -320,11 +346,14 @@ final class AsyncSnmpPoller
                         }
                     }
                 }
-                $mOk = $devMemsOk === $expectedMems;
+                $mOk = $devMemsOk === $expectedMems && $missingMemRrds === 0;
                 if ($mOk) {
                     $memsPolled += $devMemsOk;
                     array_push($memUpdates, ...$devMemUpdates);
-                    array_push($rrdLines, ...$devMemRrd);
+                    foreach ($devMemRrd as $line) {
+                        $rrdLines[] = $line;
+                        $rrdItems[] = ["line" => $line, "device_id" => $did, "module" => "mempools"];
+                    }
                     array_push($tsdbLines, ...$devMemTsdb);
                 }
             }
@@ -333,6 +362,7 @@ final class AsyncSnmpPoller
             $devSensors = $dev["sensors"] ?? [];
             if (empty($st["scalar_error"]) && $pollSensors && ($dev["sensors_complete"] ?? false) && $devSensors !== []) {
                 $devSensorsOk = 0;
+                $missingSensorRrds = 0;
                 $devSensorUpdates = [];
                 $devSensorRrd = [];
                 $devSensorTsdb = [];
@@ -347,7 +377,9 @@ final class AsyncSnmpPoller
                             $safeType = preg_replace("/[^a-zA-Z0-9,._\\-]/", "_", $sn["type"]) ?: $sn["type"];
                             $safeIdx = preg_replace("/[^a-zA-Z0-9,._\\-]/", "_", $sn["index"]) ?: $sn["index"];
                             $rel = "{$host}/sensor-{$safeClass}-{$safeType}-{$safeIdx}.rrd";
-                            if (!$rrdOnlyExisting || is_file("{$rrdDir}/{$rel}")) {
+                            if ($rrdOnlyExisting && !is_file("{$rrdDir}/{$rel}")) {
+                                $missingSensorRrds++;
+                            } else {
                                 $devSensorRrd[] = "UPDATE {$rel} {$ts}:{$val}";
                             }
                         }
@@ -359,11 +391,14 @@ final class AsyncSnmpPoller
                         }
                     }
                 }
-                $sOk = $devSensorsOk === count($devSensors);
+                $sOk = $devSensorsOk === count($devSensors) && $missingSensorRrds === 0;
                 if ($sOk) {
                     $sensorsPolled += $devSensorsOk;
                     array_push($sensorUpdates, ...$devSensorUpdates);
-                    array_push($rrdLines, ...$devSensorRrd);
+                    foreach ($devSensorRrd as $line) {
+                        $rrdLines[] = $line;
+                        $rrdItems[] = ["line" => $line, "device_id" => $did, "module" => "sensors"];
+                    }
                     array_push($tsdbLines, ...$devSensorTsdb);
                 }
             }
@@ -414,7 +449,7 @@ final class AsyncSnmpPoller
             }
         };
 
-        $startDevice = function (array $dev) use (&$activeCount, $maxRepInit, $pollPorts, $sendStep, $advanceScalarOrFinish): void {
+        $startDevice = function (array $dev) use (&$activeCount, $maxRepInit, $pollPorts, $sendStep, $advanceScalarOrFinish, $finishDevice): void {
             $activeCount++;
             $st = [
                 "dev" => $dev,
@@ -436,6 +471,7 @@ final class AsyncSnmpPoller
             if ($dev["version"] === 3 && !isset($this->v3EngineCache[$dev["ip"]])) {
                 if ($dev["v3"] === null) {
                     $activeCount--;
+                    $finishDevice($st, false);
                     return;
                 }
                 $st["phase"] = "v3_disc";
@@ -541,10 +577,16 @@ final class AsyncSnmpPoller
                         unset($inflightByReq[$reqId]);
                     }
 
-                    // Handle PDU
-                    $errStatus = (int) ($pdu["error_status"] ?? 0);
+                    // Handle PDU: Ber::parsePdu returns `err_status`; reject missing or nonzero status
+                    $errStatus = array_key_exists("err_status", $pdu) ? (int) $pdu["err_status"] : -1;
                     if ($st["phase"] === "ports") {
                         if ($errStatus !== 0) {
+                            if ($errStatus === 1 && $st["max_rep"] > 5) {
+                                // tooBig (1): halve repeaters and retry the same step
+                                $st["max_rep"] = max(5, intdiv($st["max_rep"], 2));
+                                $sendStep($st);
+                                continue;
+                            }
                             $st["ports_error"] = true;
                             $advanceScalarOrFinish($st);
                             continue;
@@ -659,6 +701,7 @@ final class AsyncSnmpPoller
             "mem_updates" => $memUpdates,
             "sensor_updates" => $sensorUpdates,
             "rrd_lines" => $rrdLines,
+            "rrd_items" => $rrdItems,
             "tsdb_lines" => $tsdbLines,
             "redis_states" => $redisStates,
             "ts" => $ts,

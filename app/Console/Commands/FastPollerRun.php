@@ -221,7 +221,7 @@ class FastPollerRun extends LnmsCommand
             'enabled = ' . $b($rrdcachedEnabled),
             'address = ' . $q($rrdcachedAddr),
             'batch_size = 500',
-            'only_existing_files = true',
+            'only_existing_files = ' . $b(str_starts_with($rrdcachedAddr, 'unix:')),
             'rrd_dir = ' . $q($rrdDir),
             '',
             '[tsdb]',
