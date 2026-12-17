@@ -1066,6 +1066,26 @@ return [
                 'description' => 'Periodic full PHP ports sync interval',
                 'help' => 'Maximum seconds between full PHP ports.inc.php runs (for port discovery, RRD limit tuning, VLAN/PAgP, and ports_statistics) when skip_php_ports is enabled. Set to 0 to disable periodic full sync.',
             ],
+            'snmp_interval_secs' => [
+                'description' => 'Fast Poller SNMP cycle interval',
+                'help' => 'Interval in seconds between async SNMP polling cycles when running ./lnms fast-poller:run (default: 60s).',
+            ],
+            'snmp_concurrency' => [
+                'description' => 'Fast Poller SNMP concurrency',
+                'help' => 'Maximum number of concurrent in-flight SNMP device polls (default: 256).',
+            ],
+            'write_back_enabled' => [
+                'description' => 'Write batched updates back to MariaDB',
+                'help' => 'Enable ghost-safe sorted batched SQL UPDATEs for dirty ports, processors, and mempools.',
+            ],
+            'metadata_changes_only' => [
+                'description' => 'Only write port metadata changes to SQL',
+                'help' => 'Avoid writing raw byte/packet counters to MariaDB every cycle; only flush when status/speed/alias changes or at rate_flush_interval_secs.',
+            ],
+            'rate_flush_interval_secs' => [
+                'description' => 'Periodic SQL rate flush interval',
+                'help' => 'Seconds between periodic SQL port traffic rate refreshes when metadata_changes_only is enabled (0 = TSDB/RRD only, 300 = refresh every 5 minutes).',
+            ],
         ],
         'fping_options' => [
             'count' => [

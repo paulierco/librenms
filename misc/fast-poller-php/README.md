@@ -27,3 +27,17 @@ php -d memory_limit=2G -d opcache.enable_cli=1 -d opcache.jit=tracing -d opcache
   ```bash
   sudo apt-get install -y php8.5-cli php8.5-mysql php8.5-curl php8.5-redis
   ```
+
+## Recommended: Native Laravel Artisan Command (`./lnms fast-poller:run`)
+No manual TOML file is needed. `./lnms fast-poller:run` reads database, `APP_KEY`, Redis, `rrdcached`, VictoriaMetrics, and `fast_poller.*` tuning directly from LibreNMS **Settings → Poller → Fast Poller** and `.env`:
+
+```bash
+# Inspect auto-generated config (secrets redacted)
+./lnms fast-poller:run --show-config
+
+# Run a single poll cycle
+./lnms fast-poller:run --once
+
+# Run continuously (used by misc/librenms-fast-poller-php.service)
+./lnms fast-poller:run
+```
