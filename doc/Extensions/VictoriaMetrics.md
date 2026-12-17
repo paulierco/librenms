@@ -34,3 +34,10 @@ lnms config:set graph.backend auto
 - **Sensors (`sensor_*`)** — queries `sensors_value{hostname="..."}`.
 
 Relative negative timestamps (e.g. `from=-3600`, `from=-86400`) are automatically normalized to Unix epoch seconds before querying VictoriaMetrics.
+
+## Deployment & Tuning Notes
+
+- **Architecture (`amd64` & `arm64`):** Official single-binary VictoriaMetrics releases are available for both `linux-amd64` and `linux-arm64` (e.g. Oracle Ampere / AWS Graviton).
+- **Small VMs (4–8 GB RAM):** Pass `-memory.allowedPercent=25` to `victoria-metrics-prod` so VictoriaMetrics shares memory cleanly with MariaDB and PHP-FPM on co-located hosts.
+- **Distributed Pollers:** Bind `-httpListenAddr=:8428` (restricted to your private poller subnet via firewall) and set `victoriametrics.url` to the private IP of the VictoriaMetrics host so all remote pollers write to the same TSDB.
+- **Warm-up Behavior (`graph.backend = auto`):** Rate-based queries (`rate(ports_INOCTETS[5m])`) require at least two poll samples before returning data. With `graph.backend = auto` and `rrd.enable = true`, graphs automatically fall back to RRD during the initial 2–5 minute warm-up window and seamlessly switch to VictoriaMetrics SVGs once samples accumulate.
