@@ -151,11 +151,28 @@ final class Sinks
         if ($sock === false) {
             throw new \RuntimeException("rrdcached connect failed ({$target}): {$errstr}");
         }
+        stream_set_timeout($sock, 10);
+        $writeAll = static function ($stream, string $data): void {
+            $len = strlen($data);
+            $off = 0;
+            while ($off < $len) {
+                $n = @fwrite($stream, $off === 0 ? $data : substr($data, $off));
+                if ($n === false || $n === 0) {
+                    throw new \RuntimeException("rrdcached short write at {$off}/{$len}");
+                }
+                $off += $n;
+            }
+        };
+
         $batchSize = max(1, (int) $cfg->get("rrdcached", "batch_size", 500));
         $written = 0;
         foreach (array_chunk($updateLines, $batchSize) as $chunk) {
-            $payload = "BATCH\n" . implode("\n", $chunk) . "\n.\n";
-            fwrite($sock, $payload);
+            $writeAll($sock, "BATCH\n");
+            $goAhead = fgets($sock);
+            if ($goAhead === false || !str_starts_with($goAhead, "0")) {
+                throw new \RuntimeException("rrdcached BATCH rejected: " . trim((string) $goAhead));
+            }
+            $writeAll($sock, implode("\n", $chunk) . "\n.\n");
             $header = fgets($sock);
             if ($header !== false && preg_match("/^(\d+)/", $header, $m)) {
                 $errs = (int) $m[1];
@@ -165,7 +182,7 @@ final class Sinks
                 $written += max(0, count($chunk) - $errs);
             }
         }
-        fwrite($sock, "QUIT\n");
+        $writeAll($sock, "QUIT\n");
         fclose($sock);
         return $written;
     }
