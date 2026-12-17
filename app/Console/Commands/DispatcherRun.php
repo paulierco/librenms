@@ -8,10 +8,12 @@ use App\Console\LnmsCommand;
 use App\Facades\LibrenmsConfig;
 use App\Models\Device;
 use App\Models\PollerCluster;
+use App\Models\PollerClusterStat;
 use Illuminate\Database\Eloquent\Builder;
 use LibreNMS\Dispatcher\MemoryPressureGate;
 use LibreNMS\Dispatcher\RedisLock;
 use LibreNMS\Dispatcher\WorkerPool;
+use LibreNMS\Util\Version;
 use Symfony\Component\Console\Input\InputOption;
 
 class DispatcherRun extends LnmsCommand
@@ -83,7 +85,16 @@ class DispatcherRun extends LnmsCommand
 
             if (($now - $lastHeartbeat) >= 30.0) {
                 $lastHeartbeat = $now;
-                self::recordHeartbeat($nodeId, $pollerName, $pollerGroups, $maxWorkers, $interval);
+                $poolStats = $pool->stats();
+                self::recordHeartbeat(
+                    $nodeId,
+                    $pollerName,
+                    $pollerGroups,
+                    $maxWorkers,
+                    $interval,
+                    $poolStats['completed'],
+                    count($queue),
+                );
             }
 
             if ($queue === [] && ($now - $lastCycleStart) >= $interval) {
@@ -195,12 +206,27 @@ class DispatcherRun extends LnmsCommand
         array $pollerGroups,
         int $maxWorkers,
         int $interval,
+        int $completedDevices,
+        int $pendingDevices,
     ): void {
         try {
+            $osName = php_uname('s') . ' ' . php_uname('r');
+            if (is_readable('/etc/os-release')) {
+                $osRelease = @parse_ini_file('/etc/os-release');
+                if (is_array($osRelease) && ! empty($osRelease['PRETTY_NAME']) && is_string($osRelease['PRETTY_NAME'])) {
+                    $osName = $osRelease['PRETTY_NAME'];
+                }
+            }
+
             $node = PollerCluster::query()->firstOrNew(['node_id' => $nodeId]);
             $node->node_id = $nodeId;
             $node->poller_name = $pollerName;
             $node->poller_version = 'php-dispatcher';
+            $node->poller_details = [
+                'librenms_version' => Version::get()->name(),
+                'php_version' => PHP_VERSION,
+                'os_version' => $osName,
+            ];
             $node->poller_groups = implode(',', $pollerGroups);
             $node->last_report = now();
             $node->master = true;
@@ -208,6 +234,19 @@ class DispatcherRun extends LnmsCommand
             $node->poller_workers = $maxWorkers;
             $node->poller_frequency = $interval;
             $node->save();
+
+            $stat = PollerClusterStat::query()->firstOrNew([
+                'parent_poller' => $node->id,
+                'poller_type' => 'poller',
+            ]);
+            $stat->parent_poller = (int) $node->id;
+            $stat->poller_type = 'poller';
+            $stat->workers = $maxWorkers;
+            $stat->devices = $completedDevices;
+            $stat->depth = $pendingDevices;
+            $stat->worker_seconds = 0.0;
+            $stat->frequency = $interval;
+            $stat->save();
         } catch (\Throwable) {
             // Non-fatal: polling continues even if heartbeat write fails transiently
         }
