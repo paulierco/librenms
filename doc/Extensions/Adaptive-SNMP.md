@@ -25,4 +25,8 @@ Disabled by default. Enable via CLI or **Settings → Poller → SNMP**:
 ./lnms config:set snmp.adaptive.enable true
 # Optional: store profiles in devices_attribs instead of Redis/Cache
 ./lnms config:set snmp.adaptive.storage attribs
+# Important on existing installs with cached Laravel events:
+php artisan event:clear && php artisan config:clear
 ```
+
+> **Note:** On existing LibreNMS installations that have a cached `bootstrap/cache/events.php` file, you must run `php artisan event:clear` (or `php artisan event:cache`) after upgrading so Laravel registers the `RecordAdaptiveSnmpMetrics` and `PersistAdaptiveSnmpProfile` listeners.
