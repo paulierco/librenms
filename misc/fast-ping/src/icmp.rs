@@ -133,6 +133,7 @@ pub struct DualStackPinger {
     count: u16,
     timeout: Duration,
     inter_round_delay: Duration,
+    burst_pace: Duration,
     sweep_counter: AtomicU16,
 }
 
@@ -150,8 +151,14 @@ impl DualStackPinger {
             count: count.max(1),
             timeout: Duration::from_millis(timeout_ms.max(100)),
             inter_round_delay: Duration::from_millis(inter_round_delay_ms),
+            burst_pace: Duration::ZERO,
             sweep_counter: AtomicU16::new(0),
         }
+    }
+
+    pub fn with_burst_pace_ms(mut self, burst_pace_ms: u64) -> Self {
+        self.burst_pace = Duration::from_millis(burst_pace_ms);
+        self
     }
 
     fn next_ident(&self, salt: u16) -> u16 {
@@ -349,7 +356,11 @@ impl DualStackPinger {
                 sent_in_batch += 1;
                 if sent_in_batch >= batch_yield {
                     sent_in_batch = 0;
-                    tokio::task::yield_now().await;
+                    if !self.burst_pace.is_zero() {
+                        tokio::time::sleep(self.burst_pace).await;
+                    } else {
+                        tokio::task::yield_now().await;
+                    }
                 }
             }
             if round + 1 < self.count && !self.inter_round_delay.is_zero() {
@@ -461,7 +472,11 @@ impl DualStackPinger {
                 sent_in_batch += 1;
                 if sent_in_batch >= batch_yield {
                     sent_in_batch = 0;
-                    tokio::task::yield_now().await;
+                    if !self.burst_pace.is_zero() {
+                        tokio::time::sleep(self.burst_pace).await;
+                    } else {
+                        tokio::task::yield_now().await;
+                    }
                 }
             }
             if round + 1 < self.count && !self.inter_round_delay.is_zero() {

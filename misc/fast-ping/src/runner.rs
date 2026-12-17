@@ -29,7 +29,8 @@ impl FastPingDaemon {
             cfg.general.count,
             cfg.general.timeout_ms,
             cfg.general.inter_round_delay_ms,
-        );
+        )
+        .with_burst_pace_ms(cfg.general.burst_pace_ms);
 
         let redis = if cfg.redis.enabled && !cfg.general.dry_run {
             Some(RedisPingSink::connect(cfg.redis.clone()).await?)
