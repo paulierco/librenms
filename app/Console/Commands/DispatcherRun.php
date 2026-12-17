@@ -130,7 +130,7 @@ class DispatcherRun extends LnmsCommand
             // 1. Poller queue
             if ($pollerEnabled && $pollQueue === [] && ($now - $lastPollStart) >= $pollerFreq) {
                 $lastPollStart = $now;
-                $pollQueue = self::fetchDueDeviceIds($pollerGroups);
+                $pollQueue = self::fetchDueDeviceIds($pollerGroups, $runOnce ? 0 : $pollerFreq);
                 $this->line(sprintf('Queued %d devices for polling', count($pollQueue)));
             }
 
@@ -150,7 +150,7 @@ class DispatcherRun extends LnmsCommand
                 // 2. Discovery queue
                 if ($discoveryEnabled && $discoveryWorkers > 0 && $discoverQueue === [] && ($now - $lastDiscoverStart) >= $discoveryFreq) {
                     $lastDiscoverStart = $now;
-                    $discoverQueue = self::fetchDueDiscoveryDeviceIds($pollerGroups);
+                    $discoverQueue = self::fetchDueDiscoveryDeviceIds($pollerGroups, $discoveryFreq);
                     $this->line(sprintf('Queued %d devices for discovery', count($discoverQueue)));
                 }
                 if ($discoveryEnabled && $discoveryWorkers > 0) {
@@ -341,12 +341,17 @@ class DispatcherRun extends LnmsCommand
      * @param  list<int>  $pollerGroups
      * @return list<int>
      */
-    public static function fetchDueDeviceIds(array $pollerGroups = []): array
+    public static function fetchDueDeviceIds(array $pollerGroups = [], int $minAgeSeconds = 0): array
     {
+        $cutoff = $minAgeSeconds > 0 ? now()->subSeconds(max(1, $minAgeSeconds - 5)) : null;
+
         /** @var array<int, int|string> $ids */
         $ids = Device::query()
             ->isNotDisabled()
             ->when($pollerGroups !== [], static fn (Builder $query): Builder => $query->whereIn('poller_group', $pollerGroups))
+            ->when($cutoff !== null, static fn (Builder $query): Builder => $query->where(static function (Builder $q) use ($cutoff): void {
+                $q->whereNull('last_polled')->orWhere('last_polled', '<=', $cutoff);
+            }))
             ->orderBy('last_polled')
             ->pluck('device_id')
             ->all();
@@ -360,12 +365,17 @@ class DispatcherRun extends LnmsCommand
      * @param  list<int>  $pollerGroups
      * @return list<int>
      */
-    public static function fetchDueDiscoveryDeviceIds(array $pollerGroups = []): array
+    public static function fetchDueDiscoveryDeviceIds(array $pollerGroups = [], int $minAgeSeconds = 0): array
     {
+        $cutoff = $minAgeSeconds > 0 ? now()->subSeconds(max(1, $minAgeSeconds - 30)) : null;
+
         /** @var array<int, int|string> $ids */
         $ids = Device::query()
             ->isNotDisabled()
             ->when($pollerGroups !== [], static fn (Builder $query): Builder => $query->whereIn('poller_group', $pollerGroups))
+            ->when($cutoff !== null, static fn (Builder $query): Builder => $query->where(static function (Builder $q) use ($cutoff): void {
+                $q->whereNull('last_discovered')->orWhere('last_discovered', '<=', $cutoff);
+            }))
             ->orderBy('last_discovered')
             ->pluck('device_id')
             ->all();
