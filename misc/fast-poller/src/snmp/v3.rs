@@ -20,6 +20,7 @@ use md5::{Digest, Md5};
 use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::Instant;
 use subtle::ConstantTimeEq;
 
@@ -198,16 +199,37 @@ fn password_to_key_with_digest<D: Digest>(password: &[u8]) -> Vec<u8> {
     hasher.finalize().to_vec()
 }
 
-/// RFC 3414 §A.2 / RFC 7860 §A.2 password-to-key (`Ku`).
+/// Process-wide cache for RFC 3414 / RFC 7860 password-to-key (`Ku`) derivations.
+/// Computing `Ku` hashes 1 MiB per password; fleets sharing SNMPv3 credentials across
+/// hundreds or thousands of devices avoid repeating that work on cold engine discovery.
+fn ku_cache() -> &'static DashMap<(u8, Vec<u8>), Vec<u8>> {
+    static CACHE: OnceLock<DashMap<(u8, Vec<u8>), Vec<u8>>> = OnceLock::new();
+    CACHE.get_or_init(DashMap::new)
+}
+
+const KU_CACHE_MAX_ENTRIES: usize = 1024;
+
+/// RFC 3414 §A.2 / RFC 7860 §A.2 password-to-key (`Ku`), cached across devices sharing passwords.
 pub fn password_to_key(algo: SnmpV3AuthAlgo, password: &[u8]) -> Vec<u8> {
-    match algo {
+    let key = (algo as u8, password.to_vec());
+    let cache = ku_cache();
+    if let Some(cached) = cache.get(&key) {
+        return cached.clone();
+    }
+
+    let ku = match algo {
         SnmpV3AuthAlgo::Md5 => password_to_key_with_digest::<Md5>(password),
         SnmpV3AuthAlgo::Sha1 => password_to_key_with_digest::<Sha1>(password),
         SnmpV3AuthAlgo::Sha224 => password_to_key_with_digest::<Sha224>(password),
         SnmpV3AuthAlgo::Sha256 => password_to_key_with_digest::<Sha256>(password),
         SnmpV3AuthAlgo::Sha384 => password_to_key_with_digest::<Sha384>(password),
         SnmpV3AuthAlgo::Sha512 => password_to_key_with_digest::<Sha512>(password),
+    };
+
+    if cache.len() < KU_CACHE_MAX_ENTRIES {
+        cache.insert(key, ku.clone());
     }
+    ku
 }
 
 fn localize_ku(algo: SnmpV3AuthAlgo, ku: &[u8], engine_id: &[u8]) -> Vec<u8> {
