@@ -8,6 +8,7 @@ use App\Console\LnmsCommand;
 use App\Facades\LibrenmsConfig;
 use App\Models\Device;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Redis;
 use LibreNMS\Polling\AsyncIcmpPinger;
 use Symfony\Component\Console\Input\InputOption;
@@ -24,6 +25,7 @@ class FastPingRun extends LnmsCommand
         $this->addOption('interval', 'i', InputOption::VALUE_REQUIRED, 'Sweep interval in seconds (defaults to fast_ping.interval_secs)');
         $this->addOption('count', 'c', InputOption::VALUE_REQUIRED, 'ICMP echo probes per device (defaults to fast_ping.count)');
         $this->addOption('timeout-ms', 't', InputOption::VALUE_REQUIRED, 'ICMP reply timeout in milliseconds (defaults to fast_ping.timeout_ms)');
+        $this->addOption('inter-round-ms', null, InputOption::VALUE_REQUIRED, 'Delay between burst probes in milliseconds (defaults to fast_ping.inter_round_delay_ms)');
         $this->addOption('poller-group', 'g', InputOption::VALUE_REQUIRED, 'Comma-separated poller group IDs');
         $this->addOption('once', null, InputOption::VALUE_NONE, 'Run a single ICMP sweep and exit');
     }
@@ -33,6 +35,9 @@ class FastPingRun extends LnmsCommand
         $interval = max(1, (int) ($this->option('interval') ?? LibrenmsConfig::get('fast_ping.interval_secs', 15)));
         $count = max(1, (int) ($this->option('count') ?? LibrenmsConfig::get('fast_ping.count', 3)));
         $timeoutMs = max(100, (int) ($this->option('timeout-ms') ?? LibrenmsConfig::get('fast_ping.timeout_ms', 1000)));
+        $interRoundMs = max(0, (int) ($this->option('inter-round-ms') ?? LibrenmsConfig::get('fast_ping.inter_round_delay_ms', 50)));
+        $writeVm = (bool) LibrenmsConfig::get('fast_ping.write_victoriametrics', false) && (bool) LibrenmsConfig::get('victoriametrics.enable', false);
+        $vmWriteUrl = self::resolveVictoriaMetricsWriteUrl();
         $runOnce = (bool) $this->option('once');
         $pollerGroups = self::parsePollerGroups((string) ($this->option('poller-group') ?? LibrenmsConfig::get('distributed_poller_group', '')));
 
@@ -59,9 +64,10 @@ class FastPingRun extends LnmsCommand
             $targets = self::loadPingTargets($pollerGroups);
 
             if ($targets !== []) {
-                $results = $pinger->sweep($targets, $count, $timeoutMs);
+                $results = $pinger->sweep($targets, $count, $timeoutMs, $interRoundMs);
                 $upCount = 0;
                 $nowTs = time();
+                $vmLines = [];
 
                 try {
                     $redis = Redis::connection();
@@ -81,8 +87,12 @@ class FastPingRun extends LnmsCommand
                             'min_ms' => sprintf('%.3f', $r['min_ms']),
                             'avg_ms' => sprintf('%.3f', $r['avg_ms']),
                             'max_ms' => sprintf('%.3f', $r['max_ms']),
+                            'jitter_ms' => sprintf('%.3f', $r['jitter_ms']),
                             'target' => $r['ip'],
                         ];
+                        if ($writeVm) {
+                            $vmLines[] = AsyncIcmpPinger::formatVictoriaMetricsLine($r, $nowTs);
+                        }
                         if (is_object($rawClient) && method_exists($rawClient, 'executeRaw')) {
                             $hsetArgs = ['HSET', $key];
                             foreach ($fields as $f => $v) {
@@ -103,6 +113,7 @@ class FastPingRun extends LnmsCommand
                                 'min_ms', $fields['min_ms'],
                                 'avg_ms', $fields['avg_ms'],
                                 'max_ms', $fields['max_ms'],
+                                'jitter_ms', $fields['jitter_ms'],
                                 'target', $fields['target'],
                             );
                             $rawClient->rawcommand('EXPIRE', $key, (string) $redisTtl);
@@ -113,6 +124,14 @@ class FastPingRun extends LnmsCommand
                     }
                 } catch (\Throwable $throwable) {
                     $this->warn('Redis publish failed: ' . $throwable->getMessage());
+                }
+
+                if ($writeVm && $vmLines !== [] && $vmWriteUrl !== '') {
+                    try {
+                        Http::timeout(5)->withBody(implode("\n", $vmLines) . "\n", 'text/plain')->post($vmWriteUrl);
+                    } catch (\Throwable $throwable) {
+                        $this->warn('VictoriaMetrics SLA publish failed: ' . $throwable->getMessage());
+                    }
                 }
 
                 $elapsed = microtime(true) - $t0;
@@ -168,6 +187,22 @@ class FastPingRun extends LnmsCommand
         }
 
         return $targets;
+    }
+
+    public static function resolveVictoriaMetricsWriteUrl(): string
+    {
+        $host = trim((string) LibrenmsConfig::get('victoriametrics.host', '127.0.0.1'));
+        if ($host === '') {
+            return '';
+        }
+        $port = (int) LibrenmsConfig::get('victoriametrics.port', 8428);
+        $scheme = str_starts_with($host, 'http://') || str_starts_with($host, 'https://') ? '' : 'http://';
+        $base = rtrim($scheme . $host, '/');
+        if ($scheme !== '' && ! str_contains($host, ':')) {
+            $base .= ':' . $port;
+        }
+
+        return $base . '/write?precision=s';
     }
 
     /**
