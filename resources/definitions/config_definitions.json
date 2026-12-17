@@ -6290,6 +6290,35 @@
             "type": "boolean",
             "default": false
         },
+        "poller_module_throttle.enable": {
+            "default": false,
+            "group": "poller",
+            "section": "poller_modules",
+            "order": 100,
+            "type": "boolean"
+        },
+        "poller_module_throttle.redis_prefix": {
+            "default": "librenms:module_throttle",
+            "group": "poller",
+            "section": "poller_modules",
+            "order": 101,
+            "type": "text"
+        },
+        "poller_module_throttle.intervals": {
+            "default": {
+                "vlans": 1800,
+                "stp": 1800,
+                "arp-table": 900,
+                "fdb-table": 900,
+                "entity-physical": 3600,
+                "entity-state": 1800,
+                "os": 3600,
+                "ports-poe": 900,
+                "packages": 3600,
+                "hr-mib": 900
+            },
+            "type": "array"
+        },
         "poller_modules.unix-agent": {
             "order": 420,
             "group": "poller",

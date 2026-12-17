@@ -1838,6 +1838,15 @@ return [
         'ping' => [
             'description' => 'Path to ping',
         ],
+        'poller_module_throttle' => [
+            'enable' => [
+                'description' => 'Enable tiered per-module poller intervals',
+                'help' => 'Allow slow-changing modules (vlans, stp, arp-table, entity-physical, os, etc.) to run on longer intervals while immediately re-polling on device reboot or manual poll.',
+            ],
+            'redis_prefix' => [
+                'description' => 'Module throttle Redis key prefix',
+            ],
+        ],
         'poller_modules' => [
             'unix-agent' => [
                 'description' => 'Unix Agent',
