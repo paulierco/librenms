@@ -160,20 +160,42 @@ impl LibreNmsDb {
             return Ok(Vec::new());
         }
 
-        // 2. Ports inventory
-        let port_sql = if only_active_ports {
-            "SELECT port_id, device_id, ifIndex, ifName, ifDescr, ifAlias, \
-             ifOperStatus, ifAdminStatus, ifSpeed \
-             FROM ports \
-             WHERE deleted = 0 AND disabled = 0 AND `ignore` = 0"
+        // Build optional SQL poller_group filter so sharded deployments only scan/load
+        // ports, processors, and mempools belonging to their assigned poller_groups.
+        let pg_join = if poller_groups.is_empty() {
+            String::new()
         } else {
-            "SELECT port_id, device_id, ifIndex, ifName, ifDescr, ifAlias, \
-             ifOperStatus, ifAdminStatus, ifSpeed \
-             FROM ports \
-             WHERE deleted = 0"
+            let pg_list = poller_groups
+                .iter()
+                .map(|g| g.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                " INNER JOIN devices d ON d.device_id = t.device_id AND d.disabled = 0 AND d.poller_group IN ({})",
+                pg_list
+            )
         };
 
-        let port_rows = sqlx::query(port_sql)
+        // 2. Ports inventory
+        let port_sql = if only_active_ports {
+            format!(
+                "SELECT t.port_id, t.device_id, t.ifIndex, t.ifName, t.ifDescr, t.ifAlias, \
+                 t.ifOperStatus, t.ifAdminStatus, t.ifSpeed \
+                 FROM ports t{} \
+                 WHERE t.deleted = 0 AND t.disabled = 0 AND t.`ignore` = 0",
+                pg_join
+            )
+        } else {
+            format!(
+                "SELECT t.port_id, t.device_id, t.ifIndex, t.ifName, t.ifDescr, t.ifAlias, \
+                 t.ifOperStatus, t.ifAdminStatus, t.ifSpeed \
+                 FROM ports t{} \
+                 WHERE t.deleted = 0",
+                pg_join
+            )
+        };
+
+        let port_rows = sqlx::query(&port_sql)
             .fetch_all(&self.pool)
             .await
             .context("failed to query LibreNMS ports table")?;
@@ -212,14 +234,16 @@ impl LibreNmsDb {
         // 3. Processors inventory
         let mut total_processors = 0usize;
         if self.schema_caps.has_processors_table {
-            let proc_rows = sqlx::query(
-                "SELECT processor_id, device_id, processor_oid, processor_index, \
-                 processor_type, processor_descr, processor_precision \
-                 FROM processors",
-            )
-            .fetch_all(&self.pool)
-            .await
-            .context("failed to query LibreNMS processors table")?;
+            let proc_sql = format!(
+                "SELECT t.processor_id, t.device_id, t.processor_oid, t.processor_index, \
+                 t.processor_type, t.processor_descr, t.processor_precision \
+                 FROM processors t{}",
+                pg_join
+            );
+            let proc_rows = sqlx::query(&proc_sql)
+                .fetch_all(&self.pool)
+                .await
+                .context("failed to query LibreNMS processors table")?;
 
             for r in proc_rows {
                 let device_id: u32 = r.try_get("device_id")?;
@@ -248,18 +272,24 @@ impl LibreNmsDb {
         let mut total_mempools = 0usize;
         if self.schema_caps.has_mempools_table {
             let mem_sql = if self.schema_caps.mempools_has_polling_method {
-                "SELECT mempool_id, device_id, mempool_index, mempool_type, mempool_class, \
-                 mempool_precision, mempool_descr, mempool_total, mempool_perc_oid, \
-                 mempool_used_oid, mempool_free_oid, mempool_total_oid, polling_method \
-                 FROM mempools WHERE mempool_deleted = 0"
+                format!(
+                    "SELECT t.mempool_id, t.device_id, t.mempool_index, t.mempool_type, t.mempool_class, \
+                     t.mempool_precision, t.mempool_descr, t.mempool_total, t.mempool_perc_oid, \
+                     t.mempool_used_oid, t.mempool_free_oid, t.mempool_total_oid, t.polling_method \
+                     FROM mempools t{} WHERE t.mempool_deleted = 0",
+                    pg_join
+                )
             } else {
-                "SELECT mempool_id, device_id, mempool_index, mempool_type, mempool_class, \
-                 mempool_precision, mempool_descr, mempool_total, mempool_perc_oid, \
-                 mempool_used_oid, mempool_free_oid, mempool_total_oid \
-                 FROM mempools WHERE mempool_deleted = 0"
+                format!(
+                    "SELECT t.mempool_id, t.device_id, t.mempool_index, t.mempool_type, t.mempool_class, \
+                     t.mempool_precision, t.mempool_descr, t.mempool_total, t.mempool_perc_oid, \
+                     t.mempool_used_oid, t.mempool_free_oid, t.mempool_total_oid \
+                     FROM mempools t{} WHERE t.mempool_deleted = 0",
+                    pg_join
+                )
             };
 
-            let mem_rows = sqlx::query(mem_sql)
+            let mem_rows = sqlx::query(&mem_sql)
                 .fetch_all(&self.pool)
                 .await
                 .context("failed to query LibreNMS mempools table")?;
