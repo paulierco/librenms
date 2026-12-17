@@ -101,7 +101,7 @@ LUA;
 
         if ($this->redis instanceof Connection) {
             try {
-                /** @phpstan-ignore arguments.count, argument.type */
+                /** @phpstan-ignore arguments.count, argument.type, argument.type */
                 $res = $this->redis->eval(self::LUA_RENEW, 1, $key, $this->ownerId(), (string) $ttl);
 
                 return (int) $res === 1;
@@ -127,7 +127,7 @@ LUA;
 
         if ($this->redis instanceof Connection) {
             try {
-                /** @phpstan-ignore arguments.count, argument.type */
+                /** @phpstan-ignore arguments.count, argument.type, argument.type */
                 $res = $this->redis->eval(self::LUA_UNLOCK, 1, $key, $this->ownerId());
 
                 return (int) $res === 1;
