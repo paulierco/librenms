@@ -15,6 +15,7 @@ use LibreNMS\Interfaces\Polling\ProcessorPolling;
 use LibreNMS\OS;
 use LibreNMS\RRD\RrdDefinition;
 use LibreNMS\Traits\RequiresPollingMethod;
+use LibreNMS\Util\FastPoller;
 use SnmpQuery;
 
 class Processors implements Module
@@ -66,6 +67,12 @@ class Processors implements Module
         $processors = $os->getDevice()->processors;
 
         if ($processors->isEmpty()) {
+            return;
+        }
+
+        if (! $os instanceof ProcessorPolling && FastPoller::shouldSkipPhpProcessors($os->getDeviceId())) {
+            Log::info('Skipping PHP processors polling: freshly handled by librenms-fast-poller');
+
             return;
         }
 
