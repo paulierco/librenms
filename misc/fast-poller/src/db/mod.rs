@@ -503,7 +503,7 @@ impl LibreNmsDb {
             Some(parse_laravel_app_key(&self.cfg.app_key)?)
         };
 
-        let mut decrypted_cache: HashMap<i64, serde_json::Value> = HashMap::new();
+        let mut decrypted_cache: HashMap<u64, serde_json::Value> = HashMap::new();
         let mut devices_by_id: HashMap<u32, DeviceInventory> = HashMap::with_capacity(rows.len());
 
         for r in rows {
@@ -544,7 +544,16 @@ impl LibreNmsDb {
                 .unwrap_or_default()
                 .to_string();
 
-            let secret_id: Option<i64> = r.try_get("secret_id").ok().flatten();
+            let secret_id: Option<u64> = r
+                .try_get::<Option<u64>, _>("secret_id")
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    r.try_get::<Option<i64>, _>("secret_id")
+                        .ok()
+                        .flatten()
+                        .and_then(|v| u64::try_from(v).ok())
+                });
             let secret_type: Option<String> = r.try_get("secret_type").ok().flatten();
             let secret_data: Option<String> = r.try_get("secret_data").ok().flatten();
 
