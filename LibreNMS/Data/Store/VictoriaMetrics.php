@@ -5,7 +5,7 @@ namespace LibreNMS\Data\Store;
 use App\Facades\LibrenmsConfig;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
-use LibreNMS\Data\Measure\Measurement;
+use App\Polling\Measure\Measurement;
 
 class VictoriaMetrics extends BaseDatastore
 {
@@ -28,9 +28,9 @@ class VictoriaMetrics extends BaseDatastore
     }
 
     /**
-     * @param  array<string, mixed>  $device
-     * @param  array<string, mixed>  $tags
      * @param  array<string, mixed>  $fields
+     * @param  array<string, mixed>  $tags
+     * @param  array<string, mixed>  $meta
      */
     public function write(string $measurement, array $fields, array $tags = [], array $meta = []): void
     {
@@ -82,8 +82,8 @@ class VictoriaMetrics extends BaseDatastore
             if ($resp->failed()) {
                 Log::warning('VictoriaMetrics write failed: HTTP ' . $resp->status());
             }
-        } catch (\Throwable $e) {
-            Log::error('VictoriaMetrics write exception: ' . $e->getMessage());
+        } catch (\Throwable $throwable) {
+            Log::error('VictoriaMetrics write exception: ' . $throwable->getMessage());
         }
     }
 
@@ -101,7 +101,7 @@ class VictoriaMetrics extends BaseDatastore
                 continue;
             }
             $fk = self::escapeKey((string) $k);
-            $cleanFields[] = $fk . '=' . (string) (float) $v;
+            $cleanFields[] = $fk . '=' . (float) $v;
         }
         if ($cleanFields === []) {
             return null;

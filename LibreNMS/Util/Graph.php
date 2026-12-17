@@ -66,7 +66,7 @@ class Graph
         $params = new GraphParameters(is_string($vars) ? Url::parseLegacyPathVars($vars) : $vars);
 
         try {
-            if ($vmImage = VictoriaMetricsGraph::tryRender($params)) {
+            if (($vmImage = VictoriaMetricsGraph::tryRender($params)) instanceof GraphImage) {
                 return $vmImage;
             }
 

@@ -98,7 +98,7 @@ class VictoriaMetricsGraph
      */
     public static function buildQuerySpec(string $fullType, GraphParameters $params): ?array
     {
-        $device = $params->device > 0 ? Device::find($params->device) : null;
+        $device = ($params->deviceId ?? 0) > 0 ? Device::find($params->deviceId) : null;
         $host = $device ? self::escapePromLabel((string) $device->hostname) : null;
 
         if ($fullType === 'port_bits' && $host !== null) {
