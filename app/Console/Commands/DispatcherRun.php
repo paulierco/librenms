@@ -197,19 +197,17 @@ class DispatcherRun extends LnmsCommand
         int $interval,
     ): void {
         try {
-            PollerCluster::query()->updateOrCreate(
-                ['node_id' => $nodeId],
-                [
-                    'poller_name' => $pollerName,
-                    'poller_version' => 'php-dispatcher',
-                    'poller_groups' => implode(',', $pollerGroups),
-                    'last_report' => now(),
-                    'master' => true,
-                    'poller_enabled' => true,
-                    'poller_workers' => $maxWorkers,
-                    'poller_frequency' => $interval,
-                ]
-            );
+            $node = PollerCluster::query()->firstOrNew(['node_id' => $nodeId]);
+            $node->node_id = $nodeId;
+            $node->poller_name = $pollerName;
+            $node->poller_version = 'php-dispatcher';
+            $node->poller_groups = implode(',', $pollerGroups);
+            $node->last_report = now();
+            $node->master = true;
+            $node->poller_enabled = true;
+            $node->poller_workers = $maxWorkers;
+            $node->poller_frequency = $interval;
+            $node->save();
         } catch (\Throwable) {
             // Non-fatal: polling continues even if heartbeat write fails transiently
         }
