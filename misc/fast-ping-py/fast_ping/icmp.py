@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 from dataclasses import dataclass
+import errno
 import ipaddress
 import logging
 import os
@@ -368,7 +369,8 @@ class DualStackPinger:
         make_dest,
         family_label: str,
     ) -> None:
-        batch_yield = max(self.concurrency, 64)
+        # Cap burst size to <= 512 to avoid overflowing Linux qdisc buffers (ENOBUFS)
+        batch_yield = min(max(self.concurrency, 64), 512)
         for round_idx in range(self.count):
             seq = round_idx + 1
             pkt = build_pkt(seq)
@@ -393,12 +395,19 @@ class DualStackPinger:
 
 
 async def _send_nonblocking(sock: socket.socket, pkt: bytes, dest: tuple) -> None:
+    enobufs_retries = 0
     for _ in range(16):
         try:
             sock.sendto(pkt, dest)
             return
         except BlockingIOError:
             await asyncio.sleep(0.001)
+        except OSError as exc:
+            if exc.errno == errno.ENOBUFS and enobufs_retries < 6:
+                enobufs_retries += 1
+                await asyncio.sleep(0.002 * enobufs_retries)
+                continue
+            raise
     sock.sendto(pkt, dest)
 
 
