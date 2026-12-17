@@ -7,6 +7,7 @@ namespace App\Console\Commands;
 use App\Console\LnmsCommand;
 use App\Facades\LibrenmsConfig;
 use App\Models\Device;
+use App\Models\PollerCluster;
 use Illuminate\Database\Eloquent\Builder;
 use LibreNMS\Dispatcher\MemoryPressureGate;
 use LibreNMS\Dispatcher\RedisLock;
@@ -71,11 +72,19 @@ class DispatcherRun extends LnmsCommand
         ));
 
         $lastCycleStart = 0.0;
+        $lastHeartbeat = 0.0;
+        $nodeId = (string) config('librenms.node_id', gethostname() ?: 'php-dispatcher');
+        $pollerName = (string) LibrenmsConfig::get('distributed_poller_name', gethostname() ?: $nodeId);
         /** @var list<int> $queue */
         $queue = [];
 
         while ($running) {
             $now = microtime(true);
+
+            if (($now - $lastHeartbeat) >= 30.0) {
+                $lastHeartbeat = $now;
+                self::recordHeartbeat($nodeId, $pollerName, $pollerGroups, $maxWorkers, $interval);
+            }
 
             if ($queue === [] && ($now - $lastCycleStart) >= $interval) {
                 $lastCycleStart = $now;
@@ -173,5 +182,36 @@ class DispatcherRun extends LnmsCommand
         }
 
         return $groups;
+    }
+
+    /**
+     * Register or refresh this dispatcher node in `poller_cluster` so it appears in the Web UI (/poller).
+     *
+     * @param  list<int>  $pollerGroups
+     */
+    private static function recordHeartbeat(
+        string $nodeId,
+        string $pollerName,
+        array $pollerGroups,
+        int $maxWorkers,
+        int $interval,
+    ): void {
+        try {
+            PollerCluster::query()->updateOrCreate(
+                ['node_id' => $nodeId],
+                [
+                    'poller_name' => $pollerName,
+                    'poller_version' => 'php-dispatcher',
+                    'poller_groups' => implode(',', $pollerGroups),
+                    'last_report' => now(),
+                    'master' => true,
+                    'poller_enabled' => true,
+                    'poller_workers' => $maxWorkers,
+                    'poller_frequency' => $interval,
+                ]
+            );
+        } catch (\Throwable) {
+            // Non-fatal: polling continues even if heartbeat write fails transiently
+        }
     }
 }
