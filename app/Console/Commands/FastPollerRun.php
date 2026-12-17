@@ -187,6 +187,7 @@ class FastPollerRun extends LnmsCommand
             'poll_ports = ' . $b((bool) LibrenmsConfig::get('fast_poller.skip_php_ports', true)),
             'poll_processors = ' . $b((bool) LibrenmsConfig::get('fast_poller.skip_php_processors', true)),
             'poll_mempools = ' . $b((bool) LibrenmsConfig::get('fast_poller.skip_php_mempools', false)),
+            'poll_sensors = ' . $b((bool) LibrenmsConfig::get('fast_poller.skip_php_sensors', false)),
             'max_oids_per_get = 20',
             'only_active_ports = true',
             'initial_max_repeaters = 40',

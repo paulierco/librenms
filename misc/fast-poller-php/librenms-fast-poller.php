@@ -56,7 +56,7 @@ $runCycle = function () use ($db, $poller, $cfg, $pollerGroups, $dryRun, $writeB
 
     if (!$dryRun) {
         if ($writeBack) {
-            $dbWritten = $db->flushBatchedUpdates($res["port_updates"], $res["proc_updates"], $res["mem_updates"], $batchSize);
+            $dbWritten = $db->flushBatchedUpdates($res["port_updates"], $res["proc_updates"], $res["mem_updates"], $batchSize, $res["sensor_updates"] ?? []);
         }
         $redisWritten = Sinks::writeRedis($cfg, $res["redis_states"]);
         $rrdWritten = Sinks::writeRrdcached($cfg, $res["rrd_lines"]);
@@ -67,12 +67,13 @@ $runCycle = function () use ($db, $poller, $cfg, $pollerGroups, $dryRun, $writeB
     $invMs = (int) round(($tInv - $t0) * 1000);
     fprintf(
         STDERR,
-        "INFO completed PHP-8.5-async SNMP cycle ok_devices=%d err_devices=%d ports=%d cpus=%d mems=%d snmp_packets=%d snmp_retries=%d db_written=%d redis_written=%d rrd_written=%d tsdb_written=%d inv_ms=%d elapsed_ms=%d\n",
+        "INFO completed PHP-8.5-async SNMP cycle ok_devices=%d err_devices=%d ports=%d cpus=%d mems=%d sensors=%d snmp_packets=%d snmp_retries=%d db_written=%d redis_written=%d rrd_written=%d tsdb_written=%d inv_ms=%d elapsed_ms=%d\n",
         $res["ok_devices"],
         $res["err_devices"],
         $res["ports_polled"],
         $res["processors_polled"],
         $res["mempools_polled"],
+        $res["sensors_polled"] ?? 0,
         $res["snmp_packets"],
         $res["snmp_retries"],
         $dbWritten,

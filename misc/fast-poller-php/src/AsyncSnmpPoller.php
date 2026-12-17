@@ -56,6 +56,7 @@ final class AsyncSnmpPoller
         $pollPorts = (bool) $cfg->get("polling", "poll_ports", true);
         $pollProcs = (bool) $cfg->get("polling", "poll_processors", true);
         $pollMems = (bool) $cfg->get("polling", "poll_mempools", true);
+        $pollSensors = (bool) $cfg->get("polling", "poll_sensors", false);
         $bufBytes = (int) $cfg->get("general", "socket_buffer_bytes", 16777216);
 
         $sock = socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
@@ -84,11 +85,13 @@ final class AsyncSnmpPoller
         $portsPolled = 0;
         $procsPolled = 0;
         $memsPolled = 0;
+        $sensorsPolled = 0;
 
         $ts = time();
         $portUpdates = [];
         $procUpdates = [];
         $memUpdates = [];
+        $sensorUpdates = [];
         $rrdLines = [];
         $tsdbLines = [];
         $redisStates = [];
@@ -134,9 +137,9 @@ final class AsyncSnmpPoller
         };
 
         $finishDevice = function (array $st, bool $ok) use (
-            &$okDevices, &$errDevices, &$portsPolled, &$procsPolled, &$memsPolled,
-            &$portUpdates, &$procUpdates, &$memUpdates, &$rrdLines, &$tsdbLines, &$redisStates,
-            $ts, $rrdEnabled, $rrdDir, $rrdOnlyExisting, $tsdbEnabled, $metaOnly
+            &$okDevices, &$errDevices, &$portsPolled, &$procsPolled, &$memsPolled, &$sensorsPolled,
+            &$portUpdates, &$procUpdates, &$memUpdates, &$sensorUpdates, &$rrdLines, &$tsdbLines, &$redisStates,
+            $ts, $rrdEnabled, $rrdDir, $rrdOnlyExisting, $tsdbEnabled, $metaOnly, $pollSensors
         ): void {
             if (!$ok) {
                 $errDevices++;
@@ -242,16 +245,48 @@ final class AsyncSnmpPoller
                 }
             }
 
+            $sOk = false;
+            $devSensors = $dev["sensors"] ?? [];
+            if ($pollSensors && ($dev["sensors_complete"] ?? false) && $devSensors !== []) {
+                $devSensorsOk = 0;
+                foreach ($devSensors as $sn) {
+                    $sOid = $sn["oid"];
+                    if (isset($st["scalar_data"][$sOid]) && is_numeric($st["scalar_data"][$sOid])) {
+                        $devSensorsOk++;
+                        $sensorsPolled++;
+                        $val = round((((float) $st["scalar_data"][$sOid]) * $sn["multiplier"]) / $sn["divisor"], 4);
+                        $sensorUpdates[] = ["id" => $sn["sensor_id"], "val" => $val];
+                        if ($rrdEnabled) {
+                            $safeClass = preg_replace("/[^a-zA-Z0-9,._\\-]/", "_", $sn["class"]) ?: $sn["class"];
+                            $safeType = preg_replace("/[^a-zA-Z0-9,._\\-]/", "_", $sn["type"]) ?: $sn["type"];
+                            $safeIdx = preg_replace("/[^a-zA-Z0-9,._\\-]/", "_", $sn["index"]) ?: $sn["index"];
+                            $rel = "{$host}/sensor-{$safeClass}-{$safeType}-{$safeIdx}.rrd";
+                            if (!$rrdOnlyExisting || is_file("{$rrdDir}/{$rel}")) {
+                                $rrdLines[] = "UPDATE {$rel} {$ts}:{$val}";
+                            }
+                        }
+                        if ($tsdbEnabled) {
+                            $cTag = Sinks::escapeTag($sn["class"]);
+                            $tTag = Sinks::escapeTag($sn["type"]);
+                            $iTag = Sinks::escapeTag($sn["index"]);
+                            $tsdbLines[] = "sensor,hostname={$hostTag},sensor_class={$cTag},sensor_type={$tTag},sensor_index={$iTag} sensor={$val} {$ts}";
+                        }
+                    }
+                }
+                $sOk = $devSensorsOk === count($devSensors);
+            }
+
             $redisStates[] = [
                 "device_id" => $did,
                 "ts" => $ts,
                 "ports_ok" => $pOk,
                 "procs_ok" => $prOk,
                 "mems_ok" => $mOk,
+                "sensors_ok" => $sOk,
             ];
         };
 
-        $advanceScalarOrFinish = function (array $st) use (&$activeCount, $sendStep, $finishDevice, $pollProcs, $pollMems): void {
+        $advanceScalarOrFinish = function (array $st) use (&$activeCount, $sendStep, $finishDevice, $pollProcs, $pollMems, $pollSensors): void {
             $dev = $st["dev"];
             $oids = [];
             if ($pollProcs) {
@@ -267,6 +302,11 @@ final class AsyncSnmpPoller
                     $tOid = $mp["total_oid"] !== "" ? "." . ltrim($mp["total_oid"], ".") : ".1.3.6.1.2.1.25.2.3.1.5.{$mp["index"]}";
                     $oids[] = $uOid;
                     $oids[] = $tOid;
+                }
+            }
+            if ($pollSensors && ($dev["sensors_complete"] ?? false)) {
+                foreach ($dev["sensors"] ?? [] as $sn) {
+                    $oids[] = $sn["oid"];
                 }
             }
             $oids = array_values(array_unique($oids));
@@ -503,11 +543,13 @@ final class AsyncSnmpPoller
             "ports_polled" => $portsPolled,
             "processors_polled" => $procsPolled,
             "mempools_polled" => $memsPolled,
+            "sensors_polled" => $sensorsPolled,
             "snmp_packets" => $packetsSent,
             "snmp_retries" => $retriesTotal,
             "port_updates" => $portUpdates,
             "proc_updates" => $procUpdates,
             "mem_updates" => $memUpdates,
+            "sensor_updates" => $sensorUpdates,
             "rrd_lines" => $rrdLines,
             "tsdb_lines" => $tsdbLines,
             "redis_states" => $redisStates,

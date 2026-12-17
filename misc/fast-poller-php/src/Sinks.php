@@ -57,6 +57,12 @@ final class Sinks
                     $pipe->expire($k, $ttl);
                     $written++;
                 }
+                if (!empty($st["sensors_ok"])) {
+                    $k = "{$prefix}:device:{$did}:sensors";
+                    $pipe->hSet($k, "ts", $ts);
+                    $pipe->expire($k, $ttl);
+                    $written++;
+                }
             }
             $pipe->exec();
         }
@@ -119,8 +125,8 @@ final class Sinks
             foreach ($chunk as $st) {
                 $did = $st["device_id"];
                 $ts = (string) $st["ts"];
-                foreach (["ports_ok" => "ports", "procs_ok" => "processors", "mems_ok" => "mempools"] as $flag => $mod) {
-                    if ($st[$flag]) {
+                foreach (["ports_ok" => "ports", "procs_ok" => "processors", "mems_ok" => "mempools", "sensors_ok" => "sensors"] as $flag => $mod) {
+                    if (!empty($st[$flag])) {
                         $k = "{$prefix}:device:{$did}:{$mod}";
                         $buf .= $encode(["HSET", $k, "ts", $ts]);
                         $buf .= $encode(["EXPIRE", $k, $ttlStr]);

@@ -166,6 +166,8 @@ final class Db
                     "ports" => [],
                     "processors" => [],
                     "mempools" => [],
+                    "sensors" => [],
+                    "sensors_complete" => true,
                 ];
             }
         } else {
@@ -189,6 +191,8 @@ final class Db
                     "ports" => [],
                     "processors" => [],
                     "mempools" => [],
+                    "sensors" => [],
+                    "sensors_complete" => true,
                 ];
             }
         }
@@ -260,6 +264,43 @@ final class Db
             }
         }
 
+        $sStmt = $this->pdo->prepare(
+            "SELECT t.sensor_id, t.device_id, t.sensor_class, t.sensor_type, t.sensor_index, t.sensor_oid, t.poller_type, t.sensor_divisor, t.sensor_multiplier, t.user_func "
+            . "FROM sensors t" . $filterSql
+        );
+        $sStmt->execute($params);
+        while ($r = $sStmt->fetch()) {
+            $did = (int) $r["device_id"];
+            if (!isset($devices[$did])) {
+                continue;
+            }
+            $oid = trim((string) ($r["sensor_oid"] ?? ""));
+            $pollerType = strtolower((string) ($r["poller_type"] ?? "snmp"));
+            $userFunc = trim((string) ($r["user_func"] ?? ""));
+            if ($pollerType !== "snmp" || $userFunc !== "" || preg_match("/^\.?1(\.\d+)+$/", $oid) !== 1) {
+                // Device has IPMI / custom user_func / non-numeric sensor; keep PHP Sensors active for it
+                $devices[$did]["sensors_complete"] = false;
+                continue;
+            }
+            $div = (float) ($r["sensor_divisor"] ?: 1);
+            if ($div == 0.0) {
+                $div = 1.0;
+            }
+            $mult = (float) ($r["sensor_multiplier"] ?: 1);
+            if ($mult == 0.0) {
+                $mult = 1.0;
+            }
+            $devices[$did]["sensors"][] = [
+                "sensor_id" => (int) $r["sensor_id"],
+                "class" => (string) $r["sensor_class"],
+                "type" => (string) $r["sensor_type"],
+                "index" => (string) $r["sensor_index"],
+                "oid" => "." . ltrim($oid, "."),
+                "divisor" => $div,
+                "multiplier" => $mult,
+            ];
+        }
+
         return $devices;
     }
 
@@ -281,12 +322,13 @@ final class Db
     }
 
     /**
-     * Ghost-safe sorted batched UPDATE ... INNER JOIN for dirty ports, processors, and mempools.
+     * Ghost-safe sorted batched UPDATE ... INNER JOIN for dirty ports, processors, mempools, and sensors.
      * @param array<int, array{port_id:int, oper:string, admin:string, speed:int, alias:string, ts:int}> $portUpdates
      * @param array<int, array{id:int, usage:int}> $procUpdates
      * @param array<int, array{id:int, perc:int, used:int, total:int, free:int}> $memUpdates
+     * @param array<int, array{id:int, val:float}> $sensorUpdates
      */
-    public function flushBatchedUpdates(array $portUpdates, array $procUpdates, array $memUpdates, int $batchSize = 1000): int
+    public function flushBatchedUpdates(array $portUpdates, array $procUpdates, array $memUpdates, int $batchSize = 1000, array $sensorUpdates = []): int
     {
         $written = 0;
 
@@ -366,6 +408,26 @@ final class Db
                      . "WHERE mempool_id IN ({$in})";
                 $stmt = $this->pdo->prepare($sql);
                 $stmt->execute(array_merge($pPerc, $pUsed, $pTot, $pFree, $ids));
+                $written += count($chunk);
+            }
+        }
+
+        if ($sensorUpdates !== []) {
+            usort($sensorUpdates, fn ($a, $b) => $a["id"] <=> $b["id"]);
+            foreach (array_chunk($sensorUpdates, $batchSize) as $chunk) {
+                $cases = [];
+                $ids = [];
+                $params = [];
+                foreach ($chunk as $u) {
+                    $cases[] = "WHEN ? THEN ?";
+                    $params[] = $u["id"];
+                    $params[] = $u["val"];
+                    $ids[] = $u["id"];
+                }
+                $in = implode(",", array_fill(0, count($ids), "?"));
+                $sql = "UPDATE sensors SET sensor_prev = sensor_current, sensor_current = CASE sensor_id " . implode(" ", $cases) . " END WHERE sensor_id IN ({$in})";
+                $stmt = $this->pdo->prepare($sql);
+                $stmt->execute(array_merge($params, $ids));
                 $written += count($chunk);
             }
         }
