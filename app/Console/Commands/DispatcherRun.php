@@ -120,7 +120,7 @@ class DispatcherRun extends LnmsCommand
             $memLimitPct
         ));
 
-        $lastPollStart = 0.0;
+        $lastPollBucket = -1;
         $lastDiscoverStart = 0.0;
         $lastServicesStart = 0.0;
         $lastAlertStart = 0.0;
@@ -142,12 +142,13 @@ class DispatcherRun extends LnmsCommand
         while ($running) {
             $now = microtime(true);
 
-            // 1. Poller queue: check frequently (every <=10s) for due devices so devices
-            // finishing mid-cycle are never skipped to 2x pollerFreq.
-            $pollCheckInterval = min(10, max(2, (int) floor($pollerFreq / 6)));
-            if ($pollerEnabled && $pollQueue === [] && ($now - $lastPollStart) >= $pollCheckInterval) {
-                $lastPollStart = $now;
-                $pollQueue = self::fetchDueDeviceIds($pollerGroups, $runOnce ? 0 : $pollerFreq);
+            // 1. Poller queue: wall-clock cycle buckets (matching librenms-service.py)
+            // so poll duration never causes 60s cadence drift; per-cycle Redis locks
+            // guarantee each device is polled at most once per cycle across all nodes.
+            $currentBucket = intdiv((int) $now, $pollerFreq);
+            if ($pollerEnabled && ($runOnce ? $lastPollBucket === -1 : $currentBucket !== $lastPollBucket)) {
+                $lastPollBucket = $currentBucket;
+                $pollQueue = self::fetchDueDeviceIds($pollerGroups, 0, orderLongestFirst: ! $runOnce);
                 if ($pollQueue !== []) {
                     $this->line(sprintf('Queued %d devices for polling', count($pollQueue)));
                 }
@@ -157,12 +158,14 @@ class DispatcherRun extends LnmsCommand
                 queue: $pollQueue,
                 pool: $pollerPool,
                 lock: $lock,
-                lockPrefix: 'poll:device:',
+                lockPrefix: $runOnce ? 'poll:device:' : "poll:cycle:{$lastPollBucket}:device:",
                 jobPrefix: 'poll:',
                 timeout: $pollerTimeout,
                 dryRun: $dryRun,
                 baseDir: $baseDir,
                 buildCmd: static fn (int $id): array => [PHP_BINARY, $lnmsBin, 'device:poll', (string) $id, '--no-ansi'],
+                lockTtl: $runOnce ? null : max(15, $pollerFreq - 2),
+                releaseOnComplete: $runOnce,
             );
 
             if (! $runOnce) {
@@ -328,12 +331,15 @@ class DispatcherRun extends LnmsCommand
         bool $dryRun,
         string $baseDir,
         callable $buildCmd,
+        ?int $lockTtl = null,
+        bool $releaseOnComplete = true,
     ): void {
+        $effectiveTtl = $lockTtl ?? ((int) ceil($timeout) + 15);
         while ($queue !== [] && $pool->hasCapacity()) {
             $deviceId = array_shift($queue);
             $lockName = $lockPrefix . $deviceId;
 
-            if (! $lock->acquire($lockName, (int) ceil($timeout) + 15)) {
+            if (! $lock->acquire($lockName, $effectiveTtl)) {
                 continue;
             }
 
@@ -343,13 +349,17 @@ class DispatcherRun extends LnmsCommand
                 continue;
             }
 
+            $onComplete = $releaseOnComplete
+                ? static function () use ($lock, $lockName): void {
+                    $lock->release($lockName);
+                }
+                : null;
+
             $spawned = $pool->spawn(
                 $jobPrefix . $deviceId,
                 $buildCmd($deviceId),
                 $timeout,
-                static function () use ($lock, $lockName): void {
-                    $lock->release($lockName);
-                },
+                $onComplete,
                 $baseDir
             );
 
@@ -405,8 +415,11 @@ class DispatcherRun extends LnmsCommand
      * @param  list<int>  $pollerGroups
      * @return list<int>
      */
-    public static function fetchDueDeviceIds(array $pollerGroups = [], int $minAgeSeconds = 0): array
-    {
+    public static function fetchDueDeviceIds(
+        array $pollerGroups = [],
+        int $minAgeSeconds = 0,
+        bool $orderLongestFirst = false,
+    ): array {
         $cutoff = $minAgeSeconds > 0 ? now()->subSeconds(max(1, $minAgeSeconds - 5)) : null;
 
         /** @var array<int, int|string> $ids */
@@ -416,7 +429,11 @@ class DispatcherRun extends LnmsCommand
             ->when($cutoff !== null, static fn (Builder $query): Builder => $query->where(static function (Builder $q) use ($cutoff): void {
                 $q->whereNull('last_polled')->orWhere('last_polled', '<=', $cutoff);
             }))
-            ->orderBy('last_polled')
+            ->when(
+                $orderLongestFirst,
+                static fn (Builder $query): Builder => $query->orderByDesc('last_polled_timetaken')->orderBy('last_polled'),
+                static fn (Builder $query): Builder => $query->orderBy('last_polled'),
+            )
             ->pluck('device_id')
             ->all();
 
