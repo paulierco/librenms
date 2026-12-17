@@ -497,6 +497,7 @@ class DispatcherRun extends LnmsCommand
         /** @var array<int, int|string> $ids */
         $ids = Device::query()
             ->where('disabled', 0)
+            ->where('status', 1)
             ->when($pollerGroups !== [], static fn (Builder $query): Builder => $query->whereIn('poller_group', $pollerGroups))
             ->when($cutoff !== null, static fn (Builder $query): Builder => $query->where(static function (Builder $q) use ($cutoff): void {
                 $q->whereNull('last_discovered')->orWhere('last_discovered', '<=', $cutoff);
