@@ -328,7 +328,29 @@ final class SnmpAdaptiveProfilerTest extends TestCase
         $this->assertSame('v3', $method->version($v3Method));
         $overrides = $this->profiler->configOverrides($device, ['version' => 'v1'], $method->defaults($device), $method->version($v3Method));
         $this->assertSame(50, $overrides['max_repeaters']);
+    }
 
+    public function testSlowBulkWalkOnLowRttDeviceHalvesMaxRepeaters(): void
+    {
+        LibrenmsConfig::set('snmp.adaptive.enable', true);
+
+        $device = $this->makeDevice(108);
+        Cache::forget('snmp:adaptive:device:108');
+        $defaults = (new SnmpPollingMethod)->defaults($device);
+
+        // Low-RTT embedded agent (e.g. Cisco WLC at 38ms)
+        $this->profiler->recordQuery($this->makeEvent($device, 'snmpget', 0.038, new SnmpResponse(['sysUpTime.0' => '12345'])));
+
+        // Bulk walk stalls for 6.0s and exits 0 with "No Such Object" -> must halve 50 -> 25
+        $noSuchObj = new SnmpResponse([], '', 0);
+        $this->profiler->recordQuery($this->makeEvent($device, 'snmpbulkwalk', 6.020, $noSuchObj));
+
+        $this->assertSame(25, $this->profiler->configOverrides($device, [], $defaults)['max_repeaters']);
+
+        $profile = $this->profiler->finalizePoll($device, 1_750_000_000);
+        $this->assertInstanceOf(SnmpAdaptiveProfile::class, $profile);
+        $this->assertSame(25, $profile->optimalMaxRep);
+        $this->assertSame(0, $profile->cleanCycles);
     }
 
     private function makeDevice(int $id): Device

@@ -7120,7 +7120,7 @@
             "section": "snmp",
             "order": 32,
             "type": "integer",
-            "default": 50
+            "default": 25
         },
         "snmp.adaptive.min_max_repeaters": {
             "group": "poller",

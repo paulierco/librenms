@@ -26,6 +26,8 @@ class SnmpAdaptiveProfiler
     private const int RAMP_UP_CLEAN_CYCLES = 5;
     private const int RAMP_UP_STEP = 5;
     private const float RAMP_UP_MAX_RTT_MS = 250.0;
+    private const float SLOW_WALK_THRESHOLD_MS = 2500.0;
+    private const float SLOW_WALK_MAX_RTT_MS = 250.0;
     private const int MAX_RTT_SAMPLES_PER_CYCLE = 64;
     private const int MAX_TRACKED_DEVICES = 256;
 
@@ -38,7 +40,7 @@ class SnmpAdaptiveProfiler
     /**
      * Per-poll-cycle accumulator keyed by device_id.
      *
-     * @var array<int, array{rtt_ms: float[], saw_success: bool, saw_walk_success: bool, walk_timeouts: int, mid_poll_timeout_backoffs: int, too_big: int, backed_off_mid_poll: bool}>
+     * @var array<int, array{rtt_ms: float[], saw_success: bool, saw_walk_success: bool, walk_timeouts: int, slow_walks: int, mid_poll_timeout_backoffs: int, too_big: int, backed_off_mid_poll: bool}>
      */
     private array $cycleStats = [];
 
@@ -146,6 +148,8 @@ class SnmpAdaptiveProfiler
             return;
         }
 
+        $durationMs = $event->duration * 1000.0;
+
         if ($exitCode === 0 && $event->response->isValid()) {
             $this->cycleStats[$deviceId]['saw_success'] = true;
 
@@ -154,10 +158,22 @@ class SnmpAdaptiveProfiler
                 && $event->duration > 0.0
                 && count($this->cycleStats[$deviceId]['rtt_ms']) < self::MAX_RTT_SAMPLES_PER_CYCLE
             ) {
-                $this->cycleStats[$deviceId]['rtt_ms'][] = $event->duration * 1000.0;
+                $this->cycleStats[$deviceId]['rtt_ms'][] = $durationMs;
             } elseif ($isBulkWalk) {
-                $this->cycleStats[$deviceId]['saw_walk_success'] = true;
+                if ($this->isSlowBulkWalk($device, $deviceId, $durationMs)) {
+                    $this->recordSlowWalkBackoff($device, $deviceId);
+                } else {
+                    $this->cycleStats[$deviceId]['saw_walk_success'] = true;
+                }
             }
+
+            return;
+        }
+
+        // Embedded agents (e.g. Cisco WLC) can stall for 5-10s on large GETBULK
+        // requests over unsupported subtrees and still exit 0 with "No Such Object".
+        if ($isBulkWalk && $exitCode === 0 && $this->isSlowBulkWalk($device, $deviceId, $durationMs)) {
+            $this->recordSlowWalkBackoff($device, $deviceId);
 
             return;
         }
@@ -218,10 +234,10 @@ class SnmpAdaptiveProfiler
             $profile->timeouts += $uncountedTimeouts;
         }
 
-        if ($stats['walk_timeouts'] > 0 && ! $stats['backed_off_mid_poll']) {
+        if (($stats['walk_timeouts'] > 0 || $stats['slow_walks'] > 0) && ! $stats['backed_off_mid_poll']) {
             $profile->cleanCycles = 0;
             $profile->optimalMaxRep = max($bounds['min_max_rep'], intdiv($profile->optimalMaxRep, 2));
-        } elseif ($stats['walk_timeouts'] === 0 && $stats['too_big'] === 0 && $stats['saw_walk_success']) {
+        } elseif ($stats['walk_timeouts'] === 0 && $stats['slow_walks'] === 0 && $stats['too_big'] === 0 && $stats['saw_walk_success']) {
             $profile->cleanCycles++;
             if (
                 $profile->cleanCycles >= self::RAMP_UP_CLEAN_CYCLES
@@ -303,6 +319,7 @@ class SnmpAdaptiveProfiler
             'saw_success' => false,
             'saw_walk_success' => false,
             'walk_timeouts' => 0,
+            'slow_walks' => 0,
             'mid_poll_timeout_backoffs' => 0,
             'too_big' => 0,
             'backed_off_mid_poll' => false,
@@ -345,6 +362,31 @@ class SnmpAdaptiveProfiler
         $this->activeProfiles[$deviceId] = $fresh;
 
         return $fresh;
+    }
+
+    private function isSlowBulkWalk(Device $device, int $deviceId, float $durationMs): bool
+    {
+        if ($durationMs < self::SLOW_WALK_THRESHOLD_MS) {
+            return false;
+        }
+
+        $rttSamples = $this->cycleStats[$deviceId]['rtt_ms'] ?? [];
+        $refRttMs = $rttSamples !== []
+            ? self::median($rttSamples)
+            : $this->getOrLoadProfile($device)->avgRttMs;
+
+        return $refRttMs > 0.0 && $refRttMs <= self::SLOW_WALK_MAX_RTT_MS;
+    }
+
+    private function recordSlowWalkBackoff(Device $device, int $deviceId): void
+    {
+        $this->cycleStats[$deviceId]['slow_walks']++;
+
+        if (! $this->cycleStats[$deviceId]['backed_off_mid_poll']) {
+            $this->backoffInMemory($device, isTooBig: false);
+            $this->cycleStats[$deviceId]['backed_off_mid_poll'] = true;
+            $this->cycleStats[$deviceId]['mid_poll_timeout_backoffs']++;
+        }
     }
 
     private function backoffInMemory(Device $device, bool $isTooBig): void
@@ -415,7 +457,7 @@ class SnmpAdaptiveProfiler
     {
         $minMaxRep = max(1, (int) LibrenmsConfig::get('snmp.adaptive.min_max_repeaters', 5));
         $maxMaxRep = max($minMaxRep, (int) LibrenmsConfig::get('snmp.adaptive.max_max_repeaters', 50));
-        $initialMaxRep = max($minMaxRep, min($maxMaxRep, (int) LibrenmsConfig::get('snmp.adaptive.initial_max_repeaters', 50)));
+        $initialMaxRep = max($minMaxRep, min($maxMaxRep, (int) LibrenmsConfig::get('snmp.adaptive.initial_max_repeaters', 25)));
 
         $minTimeoutMs = max(200, (int) LibrenmsConfig::get('snmp.adaptive.min_timeout_ms', 1000));
         $maxTimeoutMs = max($minTimeoutMs, (int) LibrenmsConfig::get('snmp.adaptive.max_timeout_ms', 5000));
