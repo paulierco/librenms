@@ -2492,6 +2492,101 @@
             "order": 0,
             "type": "integer"
         },
+        "fast_poller.enable": {
+            "default": false,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 0,
+            "type": "boolean"
+        },
+        "fast_poller.skip_php_ports": {
+            "default": false,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 1,
+            "type": "boolean"
+        },
+        "fast_poller.skip_php_processors": {
+            "default": false,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 2,
+            "type": "boolean"
+        },
+        "fast_poller.skip_php_mempools": {
+            "default": false,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 3,
+            "type": "boolean"
+        },
+        "fast_poller.stale_seconds": {
+            "default": 180,
+            "units": "seconds",
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 4,
+            "type": "integer"
+        },
+        "fast_poller.redis_prefix": {
+            "default": "librenms:fastpoller",
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 5,
+            "type": "text"
+        },
+        "fast_poller.use_db_fallback": {
+            "default": false,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 6,
+            "type": "boolean"
+        },
+        "fast_poller.full_php_ports_interval": {
+            "default": 3600,
+            "units": "seconds",
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 7,
+            "type": "integer"
+        },
+        "fast_poller.snmp_interval_secs": {
+            "default": 60,
+            "units": "seconds",
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 8,
+            "type": "integer"
+        },
+        "fast_poller.snmp_concurrency": {
+            "default": 256,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 9,
+            "type": "integer"
+        },
+        "fast_poller.write_back_enabled": {
+            "default": true,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 10,
+            "type": "boolean"
+        },
+        "fast_poller.metadata_changes_only": {
+            "default": true,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 11,
+            "type": "boolean"
+        },
+        "fast_poller.rate_flush_interval_secs": {
+            "default": 300,
+            "units": "seconds",
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 12,
+            "type": "integer"
+        },
         "favicon": {
             "default": "",
             "group": "webui",
