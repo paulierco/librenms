@@ -27,6 +27,13 @@ final class PersistentWorkerPool
      */
     private array $workers = [];
 
+    /**
+     * Workers sent SIGTERM that are being reaped non-blockingly with a bounded SIGKILL grace period.
+     *
+     * @var list<array{proc: resource, killed_at: float}>
+     */
+    private array $terminating = [];
+
     private int $nextSlotId = 1;
 
     private int $completed = 0;
@@ -67,6 +74,10 @@ final class PersistentWorkerPool
 
     public function hasCapacity(): bool
     {
+        if ($this->activeCount() >= $this->maxWorkers) {
+            return false;
+        }
+
         foreach ($this->workers as $worker) {
             if (! $worker['busy']) {
                 return true;
@@ -99,6 +110,10 @@ final class PersistentWorkerPool
         float $timeout,
         ?callable $onComplete = null,
     ): bool {
+        if ($this->activeCount() >= $this->maxWorkers) {
+            return false;
+        }
+
         $slotId = $this->findIdleWorker();
         if ($slotId === null) {
             if (count($this->workers) >= $this->maxWorkers || $this->memGate->isUnderPressure()) {
@@ -136,6 +151,7 @@ final class PersistentWorkerPool
     {
         $finished = [];
         $now = microtime(true);
+        $this->reapTerminating($now);
 
         foreach (array_keys($this->workers) as $slotId) {
             if (! isset($this->workers[$slotId])) {
@@ -182,7 +198,18 @@ final class PersistentWorkerPool
                         'duration' => $duration,
                         'timed_out' => false,
                     ];
+
+                    // Retire surplus workers immediately after finishing when pool size was reduced live
+                    if (count($this->workers) > $this->maxWorkers) {
+                        @fwrite($this->workers[$slotId]['stdin'], "quit\n");
+                        $this->destroyWorker($slotId, forceKill: false);
+                        break;
+                    }
                 }
+            }
+
+            if (! isset($this->workers[$slotId])) {
+                continue;
             }
 
             $status = proc_get_status($this->workers[$slotId]['proc']);
@@ -323,10 +350,42 @@ final class PersistentWorkerPool
         @fclose($worker['stdout']);
 
         if (is_resource($worker['proc'])) {
-            if ($forceKill) {
-                @proc_terminate($worker['proc'], 15);
+            $status = proc_get_status($worker['proc']);
+            if ($status['running']) {
+                if ($forceKill) {
+                    @proc_terminate($worker['proc'], 15);
+                }
+                // Reap non-blockingly in poll() with bounded SIGKILL escalation so a hung child never stalls the dispatcher
+                $this->terminating[] = [
+                    'proc' => $worker['proc'],
+                    'killed_at' => microtime(true),
+                ];
+
+                return;
             }
             @proc_close($worker['proc']);
+        }
+    }
+
+    private function reapTerminating(float $now): void
+    {
+        foreach ($this->terminating as $idx => $entry) {
+            if (! is_resource($entry['proc'])) {
+                unset($this->terminating[$idx]);
+                continue;
+            }
+            $status = proc_get_status($entry['proc']);
+            if (! $status['running']) {
+                @proc_close($entry['proc']);
+                unset($this->terminating[$idx]);
+                continue;
+            }
+            if (($now - $entry['killed_at']) >= 5.0) {
+                @proc_terminate($entry['proc'], 9);
+            }
+        }
+        if ($this->terminating !== []) {
+            $this->terminating = array_values($this->terminating);
         }
     }
 }

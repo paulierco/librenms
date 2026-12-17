@@ -31,9 +31,14 @@ final class WorkerPool
     private int $timedOut = 0;
 
     public function __construct(
-        private readonly int $maxWorkers = 16,
+        private int $maxWorkers = 16,
         private readonly ?MemoryPressureGate $memoryGate = null,
     ) {
+    }
+
+    public function setMaxWorkers(int $maxWorkers): void
+    {
+        $this->maxWorkers = max(1, $maxWorkers);
     }
 
     public function activeCount(): int

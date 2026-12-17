@@ -79,14 +79,16 @@ class DispatcherRun extends LnmsCommand
         $runOnce = (bool) $this->option('once');
         $dryRun = (bool) $this->option('dry-run');
 
+        $cliGroupOverride = $this->option('poller-group') !== null;
         $pollerGroupRaw = (string) ($this->option('poller-group') ?? $nodeConfig->poller_groups ?? LibrenmsConfig::get('distributed_poller_group', ''));
         $pollerGroups = self::parsePollerGroups($pollerGroupRaw);
 
         $baseDir = base_path();
         $lnmsBin = base_path('lnms');
         $usePersistent = ! $runOnce && ! (bool) $this->option('no-persistent-workers');
+        $requireDistributed = (bool) LibrenmsConfig::get('distributed_poller', false);
 
-        $lock = RedisLock::fromLaravel();
+        $lock = RedisLock::fromLaravel(requireDistributed: $requireDistributed);
         $memGate = new MemoryPressureGate($memLimitPct);
         $pollerPool = $usePersistent
             ? new PersistentWorkerPool($pollerWorkers, $memGate, $lnmsBin, $baseDir)
@@ -155,13 +157,14 @@ class DispatcherRun extends LnmsCommand
             &$servicesQueue,
             &$intervalDevices,
             &$intervalSeconds,
+            &$pollerWorkers,
+            &$pollerFreq,
             $nodeId,
             $pollerName,
             $pollerGroups,
+            $cliGroupOverride,
             $lock,
             $pollerEnabled,
-            $pollerWorkers,
-            $pollerFreq,
             $discoveryEnabled,
             $discoveryWorkers,
             $discoveryFreq,
@@ -180,6 +183,7 @@ class DispatcherRun extends LnmsCommand
                 nodeId: $nodeId,
                 pollerName: $pollerName,
                 pollerGroups: $pollerGroups,
+                persistPollerGroups: ! $cliGroupOverride,
                 lock: $lock,
                 stats: [
                     'poller' => ['depth' => count($pollQueue), 'devices' => $intervalDevices['poller'], 'worker_seconds' => $intervalSeconds['poller'], 'workers' => $pollerEnabled ? $pollerWorkers : 0, 'frequency' => $pollerFreq],
@@ -210,9 +214,7 @@ class DispatcherRun extends LnmsCommand
                             if ($newWorkers !== $pollerWorkers) {
                                 $this->info("Hot-reloaded poller_workers: {$pollerWorkers} -> {$newWorkers}");
                                 $pollerWorkers = $newWorkers;
-                                if ($pollerPool instanceof PersistentWorkerPool) {
-                                    $pollerPool->setMaxWorkers($pollerWorkers);
-                                }
+                                $pollerPool->setMaxWorkers($pollerWorkers);
                             }
                         }
                         if (! $cliIntervalOverride && $freshNode->poller_frequency !== null) {
@@ -256,8 +258,9 @@ class DispatcherRun extends LnmsCommand
                 dryRun: $dryRun,
                 baseDir: $baseDir,
                 buildCmd: static fn (int $id): array => [PHP_BINARY, $lnmsBin, 'device:poll', (string) $id, '--no-ansi'],
-                lockTtl: $runOnce ? null : max(15, $pollerFreq - 2),
+                lockTtl: $runOnce ? null : max(20, $pollerFreq + 15),
                 releaseOnComplete: $runOnce,
+                execLockPrefix: 'poll:exec:device:',
             );
 
             if (! $runOnce) {
@@ -408,27 +411,57 @@ class DispatcherRun extends LnmsCommand
         callable $buildCmd,
         ?int $lockTtl = null,
         bool $releaseOnComplete = true,
+        ?string $execLockPrefix = null,
     ): void {
         $effectiveTtl = $lockTtl ?? ((int) ceil($timeout) + 15);
+        $execTtl = (int) ceil($timeout) + 15;
         while ($queue !== [] && $pool->hasCapacity()) {
             $deviceId = array_shift($queue);
             $lockName = $lockPrefix . $deviceId;
+            $execLockName = $execLockPrefix !== null ? $execLockPrefix . $deviceId : null;
 
-            if (! $lock->acquire($lockName, $effectiveTtl)) {
+            $status = $lock->acquireStatus($lockName, $effectiveTtl);
+            if ($status === RedisLock::STATUS_UNAVAILABLE) {
+                array_unshift($queue, $deviceId);
+                $lock->reconnect();
+                break;
+            }
+            if ($status !== RedisLock::STATUS_ACQUIRED) {
                 continue;
+            }
+
+            if ($execLockName !== null) {
+                $execStatus = $lock->acquireStatus($execLockName, $execTtl);
+                if ($execStatus === RedisLock::STATUS_UNAVAILABLE) {
+                    $lock->release($lockName);
+                    array_unshift($queue, $deviceId);
+                    $lock->reconnect();
+                    break;
+                }
+                if ($execStatus !== RedisLock::STATUS_ACQUIRED) {
+                    // Previous cycle's poll is still running for this device; release cycle claim so it isn't overlapped
+                    $lock->release($lockName);
+                    continue;
+                }
             }
 
             if ($dryRun) {
                 $this->line("DRY-RUN {$jobPrefix}{$deviceId}");
+                if ($execLockName !== null) {
+                    $lock->release($execLockName);
+                }
                 $lock->release($lockName);
                 continue;
             }
 
-            $onComplete = $releaseOnComplete
-                ? static function () use ($lock, $lockName): void {
+            $onComplete = static function () use ($lock, $lockName, $releaseOnComplete, $execLockName): void {
+                if ($execLockName !== null) {
+                    $lock->release($execLockName);
+                }
+                if ($releaseOnComplete) {
                     $lock->release($lockName);
                 }
-                : null;
+            };
 
             $spawned = $pool instanceof PersistentWorkerPool
                 ? $pool->dispatch($jobPrefix . $deviceId, $deviceId, $timeout, $onComplete)
@@ -441,6 +474,9 @@ class DispatcherRun extends LnmsCommand
                 );
 
             if (! $spawned) {
+                if ($execLockName !== null) {
+                    $lock->release($execLockName);
+                }
                 $lock->release($lockName);
                 array_unshift($queue, $deviceId);
                 break;
@@ -571,6 +607,7 @@ class DispatcherRun extends LnmsCommand
         string $nodeId,
         string $pollerName,
         array $pollerGroups,
+        bool $persistPollerGroups,
         RedisLock $lock,
         array $stats,
     ): void {
@@ -583,7 +620,10 @@ class DispatcherRun extends LnmsCommand
             $cluster->node_id = $nodeId;
             $cluster->poller_name = $pollerName;
             $cluster->poller_version = 'dispatcher-php';
-            $cluster->poller_groups = $pollerGroups === [] ? '0' : implode(',', $pollerGroups);
+            // Preserve all-groups ('') vs explicit group 0 ('0') and never persist one-off CLI overrides
+            if (! $cluster->exists && $persistPollerGroups) {
+                $cluster->poller_groups = $pollerGroups === [] ? '' : implode(',', $pollerGroups);
+            }
             $cluster->last_report = now();
             $cluster->master = $isMaster;
             $cluster->save();

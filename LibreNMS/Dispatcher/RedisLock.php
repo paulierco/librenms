@@ -13,6 +13,12 @@ use Illuminate\Support\Facades\Redis;
  */
 final class RedisLock
 {
+    public const string STATUS_ACQUIRED = 'acquired';
+
+    public const string STATUS_BUSY = 'busy';
+
+    public const string STATUS_UNAVAILABLE = 'unavailable';
+
     private const string LUA_RENEW = <<<'LUA'
 if redis.call("GET", KEYS[1]) == ARGV[1] then
     return redis.call("EXPIRE", KEYS[1], tonumber(ARGV[2]))
@@ -30,27 +36,52 @@ LUA;
     /** @var array<string, array{owner: string, expires_at: float}> */
     private array $localLocks = [];
 
+    private float $lastLocalPrune = 0.0;
+
     public function __construct(
         private readonly string $prefix = 'librenms:dispatcher:',
         private readonly string $ownerId = '',
-        private readonly ?Connection $redis = null,
+        private ?Connection $redis = null,
+        private readonly ?string $connectionName = null,
+        private readonly bool $requireDistributed = false,
     ) {
     }
 
     /**
      * Create a lock manager using Laravel's configured Redis connection when available.
      */
-    public static function fromLaravel(?string $connection = null, string $prefix = 'librenms:dispatcher:', string $ownerId = ''): self
-    {
+    public static function fromLaravel(
+        ?string $connection = null,
+        string $prefix = 'librenms:dispatcher:',
+        string $ownerId = '',
+        bool $requireDistributed = false,
+    ): self {
         $owner = $ownerId !== '' ? $ownerId : (gethostname() ?: 'node') . ':' . getmypid();
 
         try {
             $conn = Redis::connection($connection);
             $conn->command('PING');
 
-            return new self($prefix, $owner, $conn);
+            return new self($prefix, $owner, $conn, $connection, $requireDistributed);
         } catch (\Throwable) {
-            return new self($prefix, $owner);
+            return new self($prefix, $owner, null, $connection, $requireDistributed);
+        }
+    }
+
+    public function reconnect(): bool
+    {
+        if (! $this->requireDistributed && ! $this->redis instanceof Connection) {
+            return false;
+        }
+
+        try {
+            $conn = Redis::connection($this->connectionName);
+            $conn->command('PING');
+            $this->redis = $conn;
+
+            return true;
+        } catch (\Throwable) {
+            return false;
         }
     }
 
@@ -64,7 +95,20 @@ LUA;
         return $this->ownerId !== '' ? $this->ownerId : 'local';
     }
 
+    public function localLockCount(): int
+    {
+        return count($this->localLocks);
+    }
+
     public function acquire(string $name, int $ttlSeconds = 300): bool
+    {
+        return $this->acquireStatus($name, $ttlSeconds) === self::STATUS_ACQUIRED;
+    }
+
+    /**
+     * Tri-state lock acquisition distinguishing acquired, busy (held by peer), and unavailable (Redis outage).
+     */
+    public function acquireStatus(string $name, int $ttlSeconds = 300): string
     {
         $ttl = max(1, $ttlSeconds);
         $key = $this->prefix . $name;
@@ -73,17 +117,24 @@ LUA;
             try {
                 /** @phpstan-ignore arguments.count, argument.type */
                 $res = $this->redis->set($key, $this->ownerId(), 'EX', $ttl, 'NX');
+                $ok = $res === true || ((is_string($res) || $res instanceof \Stringable) && (string) $res === 'OK');
 
-                return $res === true || ((is_string($res) || $res instanceof \Stringable) && (string) $res === 'OK');
+                return $ok ? self::STATUS_ACQUIRED : self::STATUS_BUSY;
             } catch (\Throwable) {
-                return false;
+                return self::STATUS_UNAVAILABLE;
             }
         }
 
+        if ($this->requireDistributed) {
+            return self::STATUS_UNAVAILABLE;
+        }
+
         $now = microtime(true);
+        $this->pruneExpiredLocalLocks($now);
+
         $existing = $this->localLocks[$key] ?? null;
         if ($existing !== null && $existing['expires_at'] > $now) {
-            return false;
+            return self::STATUS_BUSY;
         }
 
         $this->localLocks[$key] = [
@@ -91,7 +142,21 @@ LUA;
             'expires_at' => $now + $ttl,
         ];
 
-        return true;
+        return self::STATUS_ACQUIRED;
+    }
+
+    public function pruneExpiredLocalLocks(?float $now = null): void
+    {
+        $ts = $now ?? microtime(true);
+        if (count($this->localLocks) < 64 && ($ts - $this->lastLocalPrune) < 60.0) {
+            return;
+        }
+        $this->lastLocalPrune = $ts;
+        foreach ($this->localLocks as $k => $entry) {
+            if ($entry['expires_at'] <= $ts) {
+                unset($this->localLocks[$k]);
+            }
+        }
     }
 
     public function renew(string $name, int $ttlSeconds = 300): bool

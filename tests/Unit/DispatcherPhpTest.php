@@ -78,4 +78,27 @@ final class DispatcherPhpTest extends TestCase
         $this->assertSame([0, 2, 5], DispatcherRun::parsePollerGroups(' 0, 2 , foo, 5 '));
         $this->assertSame([], DispatcherRun::parsePollerGroups(''));
     }
+
+    public function testRedisLockDistributedUnavailableAndLocalPrune(): void
+    {
+        $distLock = new RedisLock('test:', 'node-a', null, null, requireDistributed: true);
+        $this->assertSame(RedisLock::STATUS_UNAVAILABLE, $distLock->acquireStatus('dev:1', 60));
+
+        $localLock = new RedisLock('test:', 'node-b');
+        for ($i = 0; $i < 80; $i++) {
+            $this->assertSame(RedisLock::STATUS_ACQUIRED, $localLock->acquireStatus("bucket:1:dev:{$i}", 1));
+        }
+        $localLock->pruneExpiredLocalLocks(microtime(true) + 10.0);
+        $this->assertSame(0, $localLock->localLockCount());
+    }
+
+    public function testWorkerPoolDynamicResize(): void
+    {
+        $pool = new WorkerPool(1);
+        $this->assertTrue($pool->spawn('resize-1', [PHP_BINARY, '-r', 'usleep(40000); exit(0);'], 5.0));
+        $this->assertFalse($pool->hasCapacity());
+        $pool->setMaxWorkers(2);
+        $this->assertTrue($pool->hasCapacity());
+        $pool->terminateAll();
+    }
 }
