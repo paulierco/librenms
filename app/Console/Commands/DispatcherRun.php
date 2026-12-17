@@ -37,37 +37,47 @@ class DispatcherRun extends LnmsCommand
 
     public function handle(): int
     {
-        $pollerEnabled = (bool) LibrenmsConfig::get('service_poller_enabled', true);
-        $pollerWorkers = max(1, (int) ($this->option('workers') ?? LibrenmsConfig::get('service_poller_workers', 16)));
-        $pollerFreq = max(10, (int) ($this->option('interval') ?? LibrenmsConfig::get('service_poller_frequency', 300)));
+        $nodeId = (string) (config('librenms.node_id') ?: (gethostname() ?: 'node'));
+        $pollerName = (string) (LibrenmsConfig::get('distributed_poller_name') ?: (gethostname() ?: 'librenms'));
+
+        $nodeConfig = null;
+        try {
+            $nodeConfig = PollerCluster::query()->where('node_id', $nodeId)->first();
+        } catch (\Throwable) {
+            // Allow startup/dry-run even if poller_cluster table is unavailable
+        }
+
+        $pollerEnabled = (bool) ($nodeConfig?->poller_enabled ?? LibrenmsConfig::get('service_poller_enabled', true));
+        $pollerWorkers = max(1, (int) ($this->option('workers') ?? $nodeConfig?->poller_workers ?? LibrenmsConfig::get('service_poller_workers', 16)));
+        $pollerFreq = max(10, (int) ($this->option('interval') ?? $nodeConfig?->poller_frequency ?? LibrenmsConfig::get('service_poller_frequency', 300)));
         $pollerTimeout = max(10.0, (float) ($this->option('timeout') ?? max(30, $pollerFreq - 10)));
 
-        $discoveryEnabled = (bool) LibrenmsConfig::get('service_discovery_enabled', true);
-        $discoveryWorkers = max(0, (int) ($this->option('discovery-workers') ?? LibrenmsConfig::get('service_discovery_workers', 4)));
-        $discoveryFreq = max(60, (int) LibrenmsConfig::get('service_discovery_frequency', 21600));
+        $discoveryEnabled = (bool) ($nodeConfig?->discovery_enabled ?? LibrenmsConfig::get('service_discovery_enabled', true));
+        $discoveryWorkers = max(0, (int) ($this->option('discovery-workers') ?? $nodeConfig?->discovery_workers ?? LibrenmsConfig::get('service_discovery_workers', 4)));
+        $discoveryFreq = max(60, (int) ($nodeConfig?->discovery_frequency ?? LibrenmsConfig::get('service_discovery_frequency', 21600)));
 
-        $servicesEnabled = (bool) LibrenmsConfig::get('service_services_enabled', true);
-        $servicesWorkers = max(0, (int) ($this->option('services-workers') ?? LibrenmsConfig::get('service_services_workers', 4)));
-        $servicesFreq = max(30, (int) LibrenmsConfig::get('service_services_frequency', 300));
+        $servicesEnabled = (bool) ($nodeConfig?->services_enabled ?? LibrenmsConfig::get('service_services_enabled', true));
+        $servicesWorkers = max(0, (int) ($this->option('services-workers') ?? $nodeConfig?->services_workers ?? LibrenmsConfig::get('service_services_workers', 4)));
+        $servicesFreq = max(30, (int) ($nodeConfig?->services_frequency ?? LibrenmsConfig::get('service_services_frequency', 300)));
 
-        $alertingEnabled = (bool) LibrenmsConfig::get('service_alerting_enabled', true);
-        $alertingFreq = max(15, (int) LibrenmsConfig::get('service_alerting_frequency', 60));
+        $alertingEnabled = (bool) ($nodeConfig?->alerting_enabled ?? LibrenmsConfig::get('service_alerting_enabled', true));
+        $alertingFreq = max(15, (int) ($nodeConfig?->alerting_frequency ?? LibrenmsConfig::get('service_alerting_frequency', 60)));
 
-        $billingEnabled = (bool) LibrenmsConfig::get('service_billing_enabled', true);
-        $billingPollFreq = max(60, (int) LibrenmsConfig::get('service_billing_frequency', 300));
-        $billingCalcFreq = max(60, (int) LibrenmsConfig::get('service_billing_calculate_frequency', 60));
+        $billingEnabled = (bool) ($nodeConfig?->billing_enabled ?? LibrenmsConfig::get('service_billing_enabled', true));
+        $billingPollFreq = max(60, (int) ($nodeConfig?->billing_frequency ?? LibrenmsConfig::get('service_billing_frequency', 300)));
+        $billingCalcFreq = max(60, (int) ($nodeConfig?->billing_calculate_frequency ?? LibrenmsConfig::get('service_billing_calculate_frequency', 60)));
 
-        $pingEnabled = (bool) LibrenmsConfig::get('service_ping_enabled', false);
-        $pingFreq = max(15, (int) LibrenmsConfig::get('service_ping_frequency', 60));
+        $pingEnabled = (bool) ($nodeConfig?->ping_enabled ?? LibrenmsConfig::get('service_ping_enabled', false));
+        $pingFreq = max(15, (int) ($nodeConfig?->ping_frequency ?? LibrenmsConfig::get('service_ping_frequency', 60)));
 
-        $updateEnabled = (bool) LibrenmsConfig::get('service_update_enabled', false);
-        $updateFreq = max(3600, (int) LibrenmsConfig::get('service_update_frequency', 86400));
+        $updateEnabled = (bool) ($nodeConfig?->update_enabled ?? LibrenmsConfig::get('service_update_enabled', false));
+        $updateFreq = max(3600, (int) ($nodeConfig?->update_frequency ?? LibrenmsConfig::get('service_update_frequency', 86400)));
 
         $memLimitPct = (float) $this->option('memory-limit-pct');
         $runOnce = (bool) $this->option('once');
         $dryRun = (bool) $this->option('dry-run');
 
-        $pollerGroupRaw = (string) ($this->option('poller-group') ?? LibrenmsConfig::get('distributed_poller_group', ''));
+        $pollerGroupRaw = (string) ($this->option('poller-group') ?? $nodeConfig?->poller_groups ?? LibrenmsConfig::get('distributed_poller_group', ''));
         $pollerGroups = self::parsePollerGroups($pollerGroupRaw);
 
         $lock = RedisLock::fromLaravel();
@@ -119,8 +129,6 @@ class DispatcherRun extends LnmsCommand
         $lastPingStart = 0.0;
         $lastUpdateStart = microtime(true);
         $lastClusterCheckin = 0.0;
-        $nodeId = (string) (config('librenms.node_id') ?: (gethostname() ?: 'node'));
-        $pollerName = (string) (LibrenmsConfig::get('distributed_poller_name') ?: (gethostname() ?: 'librenms'));
         $intervalDevices = ['poller' => 0, 'discovery' => 0, 'services' => 0, 'alerting' => 0, 'billing' => 0, 'ping' => 0];
         $intervalSeconds = ['poller' => 0.0, 'discovery' => 0.0, 'services' => 0.0, 'alerting' => 0.0, 'billing' => 0.0, 'ping' => 0.0];
 
