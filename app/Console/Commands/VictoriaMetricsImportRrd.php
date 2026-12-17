@@ -65,52 +65,12 @@ class VictoriaMetricsImportRrd extends LnmsCommand
         ));
 
         $t0 = microtime(true);
+        /** @var list<string> $buffer */
         $buffer = [];
         $filesRead = 0;
         $pointsSent = 0;
         $batchesSent = 0;
         $errors = 0;
-
-        $flush = function () use (&$buffer, &$pointsSent, &$batchesSent, &$errors, $dryRun, $vmUrl, $vmToken, $timeout): void {
-            if ($buffer === []) {
-                return;
-            }
-            $count = count($buffer);
-            $payload = implode("\n", $buffer);
-            $buffer = [];
-
-            if ($dryRun) {
-                $pointsSent += $count;
-                $batchesSent++;
-
-                return;
-            }
-
-            $headers = ['Content-Type' => 'text/plain; charset=utf-8'];
-            if ($vmToken !== '') {
-                $headers['Authorization'] = 'Token ' . $vmToken;
-            }
-
-            $gz = function_exists('gzencode') ? gzencode($payload, 1) : false;
-            if ($gz !== false) {
-                $headers['Content-Encoding'] = 'gzip';
-                $body = $gz;
-            } else {
-                $body = $payload;
-            }
-
-            try {
-                $resp = Http::timeout($timeout)->withHeaders($headers)->withBody($body, 'text/plain')->post($vmUrl);
-                if ($resp->successful()) {
-                    $pointsSent += $count;
-                    $batchesSent++;
-                } else {
-                    $errors++;
-                }
-            } catch (\Throwable) {
-                $errors++;
-            }
-        };
 
         foreach ($devices as $device) {
             $host = (string) $device->hostname;
@@ -134,7 +94,7 @@ class VictoriaMetricsImportRrd extends LnmsCommand
                         }
                         $buffer[] = "icmp_perf,hostname={$hostTag} {$fields} {$row['ts']}";
                         if (count($buffer) >= $batchSize) {
-                            $flush();
+                            $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
                         }
                     }
                 }
@@ -174,7 +134,7 @@ class VictoriaMetricsImportRrd extends LnmsCommand
                     }
                     $buffer[] = "ports,hostname={$hostTag},port_id={$port->port_id},ifName={$ifNameTag} " . implode(',', $fields) . " {$row['ts']}";
                     if (count($buffer) >= $batchSize) {
-                        $flush();
+                        $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
                     }
                 }
             }
@@ -195,7 +155,7 @@ class VictoriaMetricsImportRrd extends LnmsCommand
                     if ($usage !== null) {
                         $buffer[] = "processors,hostname={$hostTag},processor_id={$proc->processor_id} usage={$usage} {$row['ts']}";
                         if (count($buffer) >= $batchSize) {
-                            $flush();
+                            $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
                         }
                     }
                 }
@@ -229,7 +189,7 @@ class VictoriaMetricsImportRrd extends LnmsCommand
                     $freeVal = $free ?? 0.0;
                     $buffer[] = "mempools,hostname={$hostTag},mempool_id={$mp->mempool_id} used={$used},free={$freeVal},perc={$perc} {$row['ts']}";
                     if (count($buffer) >= $batchSize) {
-                        $flush();
+                        $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
                     }
                 }
             }
@@ -253,14 +213,14 @@ class VictoriaMetricsImportRrd extends LnmsCommand
                     if ($val !== null) {
                         $buffer[] = "sensor,hostname={$hostTag},sensor_id={$sensor->sensor_id},sensor_class={$sCls},sensor_type={$sType},sensor_index={$sIdx} sensor={$val} {$row['ts']}";
                         if (count($buffer) >= $batchSize) {
-                            $flush();
+                            $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
                         }
                     }
                 }
             }
         }
 
-        $flush();
+        $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
         $elapsed = round(microtime(true) - $t0, 2);
 
         $this->info(sprintf(
@@ -273,6 +233,61 @@ class VictoriaMetricsImportRrd extends LnmsCommand
         ));
 
         return $errors === 0 ? self::SUCCESS : self::FAILURE;
+    }
+
+
+    /**
+     * @param  list<string>  $buffer
+     */
+    private function flushBatch(
+        array &$buffer,
+        int &$pointsSent,
+        int &$batchesSent,
+        int &$errors,
+        bool $dryRun,
+        string $vmUrl,
+        string $vmToken,
+        int $timeout,
+    ): void {
+        if ($buffer === []) {
+            return;
+        }
+
+        $count = count($buffer);
+        $payload = implode("\n", $buffer);
+        $buffer = [];
+
+        if ($dryRun) {
+            $pointsSent += $count;
+            $batchesSent++;
+
+            return;
+        }
+
+        $headers = ['Content-Type' => 'text/plain; charset=utf-8'];
+        if ($vmToken !== '') {
+            $headers['Authorization'] = 'Token ' . $vmToken;
+        }
+
+        $gz = function_exists('gzencode') ? gzencode($payload, 1) : false;
+        if ($gz !== false) {
+            $headers['Content-Encoding'] = 'gzip';
+            $body = $gz;
+        } else {
+            $body = $payload;
+        }
+
+        try {
+            $resp = Http::timeout($timeout)->withHeaders($headers)->withBody($body, 'text/plain')->post($vmUrl);
+            if ($resp->successful()) {
+                $pointsSent += $count;
+                $batchesSent++;
+            } else {
+                $errors++;
+            }
+        } catch (\Throwable) {
+            $errors++;
+        }
     }
 
     /**
