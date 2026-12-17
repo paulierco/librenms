@@ -325,7 +325,8 @@ impl DualStackPinger {
             }
         });
 
-        let batch_yield = self.concurrency.max(64);
+        // Cap burst size to <= 512 to avoid overflowing Linux qdisc buffers (ENOBUFS / os error 105)
+        let batch_yield = self.concurrency.clamp(64, 512);
         for round in 0..self.count {
             let seq = round + 1;
             let pkt = build_icmpv4_echo_request(base_ident, seq);
@@ -436,7 +437,8 @@ impl DualStackPinger {
             }
         });
 
-        let batch_yield = self.concurrency.max(64);
+        // Cap burst size to <= 512 to avoid overflowing Linux qdisc buffers (ENOBUFS / os error 105)
+        let batch_yield = self.concurrency.clamp(64, 512);
         for round in 0..self.count {
             let seq = round + 1;
             let pkt = build_icmpv6_echo_request(base_ident, seq);
@@ -540,7 +542,10 @@ async fn send_probe_nonblocking<Ip: Copy + Eq + Hash>(
     key: (Ip, u16),
     dev_indices: &[usize],
 ) -> Result<()> {
+    const ENOBUFS_LINUX: i32 = 105;
+    const MAX_ENOBUFS_RETRIES: u8 = 6;
     let addr = socket2::SockAddr::from(*dest);
+    let mut enobufs_retries: u8 = 0;
     loop {
         let mut guard = fd.writable().await?;
         inflight.insert(
@@ -555,6 +560,14 @@ async fn send_probe_nonblocking<Ip: Copy + Eq + Hash>(
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 inflight.remove(&key);
                 guard.clear_ready();
+            }
+            Err(e)
+                if e.raw_os_error() == Some(ENOBUFS_LINUX)
+                    && enobufs_retries < MAX_ENOBUFS_RETRIES =>
+            {
+                inflight.remove(&key);
+                enobufs_retries += 1;
+                tokio::time::sleep(Duration::from_millis(2 * u64::from(enobufs_retries))).await;
             }
             Err(e) => {
                 inflight.remove(&key);
