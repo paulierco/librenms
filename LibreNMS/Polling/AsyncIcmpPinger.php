@@ -96,7 +96,7 @@ final class AsyncIcmpPinger
             }
         }
 
-        $activeSocks = array_values(array_filter([$sock4, $sock6], static fn ($s): bool => $s !== null));
+        $activeSocks = array_values(array_filter([$sock4, $sock6], static fn (?\Socket $s): bool => $s instanceof \Socket));
         $sweepNonce = random_int(1, 0x7FFFFFFF);
         /** @var array<string, float> $sentAt */
         $sentAt = [];
@@ -106,7 +106,7 @@ final class AsyncIcmpPinger
         $drain = static function () use ($sock4, $sock6, $sweepNonce, &$sentAt, &$rtts): int {
             $drained = 0;
             foreach ([[$sock4, 0], [$sock6, 129]] as [$sock, $replyType]) {
-                if ($sock === null) {
+                if (! $sock instanceof \Socket) {
                     continue;
                 }
                 while (true) {
@@ -145,7 +145,7 @@ final class AsyncIcmpPinger
                 $did = $t['device_id'];
                 $isV6 = filter_var($t['ip'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
                 $sock = $isV6 ? $sock6 : $sock4;
-                if ($sock === null) {
+                if (! $sock instanceof \Socket) {
                     continue;
                 }
                 $pkt = $isV6
