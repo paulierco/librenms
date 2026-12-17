@@ -43,8 +43,12 @@ class VictoriaMetricsGraph
         $token = (string) LibrenmsConfig::get('victoriametrics.token', '');
         $timeout = max(1, (int) LibrenmsConfig::get('victoriametrics.timeout', 5));
 
-        $start = $params->from;
-        $end = $params->to;
+        $now = time();
+        $start = $params->from < 0 ? $now + $params->from : $params->from;
+        $end = $params->to <= 0 ? $now + $params->to : $params->to;
+        if ($end <= $start) {
+            $start = $end - 86400;
+        }
         $step = max(15, (int) ceil(($end - $start) / max(60, min(300, $params->width / 2))));
 
         $seriesList = [];
@@ -98,27 +102,32 @@ class VictoriaMetricsGraph
      */
     public static function buildQuerySpec(string $fullType, GraphParameters $params): ?array
     {
+        $portId = ($params->portId ?? 0) > 0 ? $params->portId : null;
         $device = ($params->deviceId ?? 0) > 0 ? Device::find($params->deviceId) : null;
         $host = $device ? self::escapePromLabel((string) $device->hostname) : null;
 
-        if ($fullType === 'port_bits' && $host !== null) {
+        if ($fullType === 'port_bits' && ($portId !== null || $host !== null)) {
+            $sel = $portId !== null ? "port_id=\"{$portId}\"" : "hostname=\"{$host}\"";
+
             return [
                 'title' => 'Port Traffic (VictoriaMetrics)',
                 'unit' => 'bps',
                 'queries' => [
-                    ['label' => 'Inbound', 'color' => '#22c55e', 'promql' => "rate(ports_ifInOctets{hostname=\"{$host}\"}[5m]) * 8"],
-                    ['label' => 'Outbound', 'color' => '#3b82f6', 'promql' => "rate(ports_ifOutOctets{hostname=\"{$host}\"}[5m]) * 8"],
+                    ['label' => 'Inbound', 'color' => '#22c55e', 'promql' => "(rate(ports_INOCTETS{{$sel}}[5m]) or rate(ports_ifInOctets{{$sel}}[5m])) * 8"],
+                    ['label' => 'Outbound', 'color' => '#3b82f6', 'promql' => "(rate(ports_OUTOCTETS{{$sel}}[5m]) or rate(ports_ifOutOctets{{$sel}}[5m])) * 8"],
                 ],
             ];
         }
 
-        if ($fullType === 'port_errors' && $host !== null) {
+        if ($fullType === 'port_errors' && ($portId !== null || $host !== null)) {
+            $sel = $portId !== null ? "port_id=\"{$portId}\"" : "hostname=\"{$host}\"";
+
             return [
                 'title' => 'Port Errors (VictoriaMetrics)',
                 'unit' => 'err/s',
                 'queries' => [
-                    ['label' => 'In Errors', 'color' => '#ef4444', 'promql' => "rate(ports_ifInErrors{hostname=\"{$host}\"}[5m])"],
-                    ['label' => 'Out Errors', 'color' => '#f97316', 'promql' => "rate(ports_ifOutErrors{hostname=\"{$host}\"}[5m])"],
+                    ['label' => 'In Errors', 'color' => '#ef4444', 'promql' => "rate(ports_INERRORS{{$sel}}[5m]) or rate(ports_ifInErrors{{$sel}}[5m])"],
+                    ['label' => 'Out Errors', 'color' => '#f97316', 'promql' => "rate(ports_OUTERRORS{{$sel}}[5m]) or rate(ports_ifOutErrors{{$sel}}[5m])"],
                 ],
             ];
         }
