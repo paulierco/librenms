@@ -13,14 +13,14 @@ use Illuminate\Support\Facades\Redis;
  */
 final class RedisLock
 {
-    private const LUA_RENEW = <<<'LUA'
+    private const string LUA_RENEW = <<<'LUA'
 if redis.call("GET", KEYS[1]) == ARGV[1] then
     return redis.call("EXPIRE", KEYS[1], tonumber(ARGV[2]))
 end
 return 0
 LUA;
 
-    private const LUA_UNLOCK = <<<'LUA'
+    private const string LUA_UNLOCK = <<<'LUA'
 if redis.call("GET", KEYS[1]) == ARGV[1] then
     return redis.call("DEL", KEYS[1])
 end
@@ -50,13 +50,13 @@ LUA;
 
             return new self($prefix, $owner, $conn);
         } catch (\Throwable) {
-            return new self($prefix, $owner, null);
+            return new self($prefix, $owner);
         }
     }
 
     public function isDistributed(): bool
     {
-        return $this->redis !== null;
+        return $this->redis instanceof Connection;
     }
 
     public function ownerId(): string
@@ -69,7 +69,7 @@ LUA;
         $ttl = max(1, $ttlSeconds);
         $key = $this->prefix . $name;
 
-        if ($this->redis !== null) {
+        if ($this->redis instanceof Connection) {
             try {
                 $res = $this->redis->command('SET', [$key, $this->ownerId(), 'EX', $ttl, 'NX']);
 
@@ -98,9 +98,9 @@ LUA;
         $ttl = max(1, $ttlSeconds);
         $key = $this->prefix . $name;
 
-        if ($this->redis !== null) {
+        if ($this->redis instanceof Connection) {
             try {
-                $res = $this->redis->eval(self::LUA_RENEW, 1, $key, $this->ownerId(), (string) $ttl);
+                $res = $this->redis->command('EVAL', [self::LUA_RENEW, 1, $key, $this->ownerId(), (string) $ttl]);
 
                 return (int) $res === 1;
             } catch (\Throwable) {
@@ -123,9 +123,9 @@ LUA;
     {
         $key = $this->prefix . $name;
 
-        if ($this->redis !== null) {
+        if ($this->redis instanceof Connection) {
             try {
-                $res = $this->redis->eval(self::LUA_UNLOCK, 1, $key, $this->ownerId());
+                $res = $this->redis->command('EVAL', [self::LUA_UNLOCK, 1, $key, $this->ownerId()]);
 
                 return (int) $res === 1;
             } catch (\Throwable) {
@@ -147,7 +147,7 @@ LUA;
     {
         $key = $this->prefix . $name;
 
-        if ($this->redis !== null) {
+        if ($this->redis instanceof Connection) {
             try {
                 $val = $this->redis->command('GET', [$key]);
 

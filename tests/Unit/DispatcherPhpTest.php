@@ -14,7 +14,7 @@ final class DispatcherPhpTest extends TestCase
 {
     public function testRedisLockLocalModeLifecycle(): void
     {
-        $lock = new RedisLock('test:', 'node-a', null);
+        $lock = new RedisLock('test:', 'node-a');
 
         $this->assertFalse($lock->isDistributed());
         $this->assertTrue($lock->acquire('dev:1', 60));

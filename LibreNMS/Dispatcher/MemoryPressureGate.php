@@ -8,13 +8,13 @@ namespace LibreNMS\Dispatcher;
  * Detects host or container (cgroup v2 / /proc/meminfo) memory pressure
  * so the dispatcher pauses spawning new workers before OOM occurs.
  */
-final class MemoryPressureGate
+final readonly class MemoryPressureGate
 {
     public function __construct(
-        private readonly float $maxUsedPercent = 85.0,
-        private readonly string $cgroupCurrentPath = '/sys/fs/cgroup/memory.current',
-        private readonly string $cgroupMaxPath = '/sys/fs/cgroup/memory.max',
-        private readonly string $procMeminfoPath = '/proc/meminfo',
+        private float $maxUsedPercent = 85.0,
+        private string $cgroupCurrentPath = '/sys/fs/cgroup/memory.current',
+        private string $cgroupMaxPath = '/sys/fs/cgroup/memory.max',
+        private string $procMeminfoPath = '/proc/meminfo',
     ) {
     }
 
