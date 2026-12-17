@@ -192,6 +192,26 @@
                             <x-toggle size="compact" label-first :label="__('graph.options.mirror')" x-bind:checked="options.mirror"
                                       x-on:change="setOption('mirror', $event.target.checked)"></x-toggle>
                         </div>
+
+                        @if (\App\Facades\LibrenmsConfig::get('victoriametrics.enable', false))
+                            @php
+                                $selectedBackend = request()->query('backend', (string) \App\Facades\LibrenmsConfig::get('graph.backend', 'auto'));
+                            @endphp
+                            <div class="{{ $row }}">
+                                <span id="graph-data-backend" class="{{ $rowLabel }}">Data source</span>
+                                <div class="{{ $segments }}" role="group" aria-labelledby="graph-data-backend">
+                                    @foreach (['auto' => 'Auto', 'victoriametrics' => 'VM', 'rrd' => 'RRD'] as $backendVal => $backendLbl)
+                                        <button type="button" class="{{ $segment }}"
+                                                aria-pressed="{{ $selectedBackend === $backendVal ? 'true' : 'false' }}"
+                                                x-on:click="(() => { const u = new URL(withShownRange(window.location.href), window.location.origin); u.searchParams.set('backend', '{{ $backendVal }}'); window.location = u.toString(); })()">{{ $backendLbl }}</button>
+                                    @endforeach
+                                </div>
+                            </div>
+                            <div class="tw:flex tw:items-center tw:justify-between tw:text-xs tw:text-gray-500 tw:dark:text-gray-400">
+                                <span>Active source</span>
+                                <span id="graph-active-backend" class="tw:font-semibold">—</span>
+                            </div>
+                        @endif
                     @else
                         @foreach ($imageOptions as $option)
                             <x-toggle size="compact" label-first :label="$option['label']" :checked="$option['checked']"

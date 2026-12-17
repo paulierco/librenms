@@ -1,0 +1,22 @@
+[Unit]
+Description=LibreNMS Pure-PHP 8.5 Async Fast Ping Daemon
+After=network-online.target mariadb.service redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=librenms
+Group=librenms
+WorkingDirectory=/opt/librenms
+ExecStart=/usr/bin/php -d memory_limit=1G -d opcache.enable_cli=1 -d opcache.jit=tracing -d opcache.jit_buffer_size=32M /opt/librenms/lnms fast-ping:run
+Restart=on-failure
+RestartSec=5
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/librenms/storage /opt/librenms/logs
+
+[Install]
+WantedBy=multi-user.target
