@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace LibreNMS\Util;
 
 use App\Facades\LibrenmsConfig;
-use Illuminate\Support\Facades\DB;
+use App\Models\Port;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Redis;
 
@@ -330,7 +330,7 @@ final class FastPoller
         }
 
         try {
-            $val = DB::table('ports')
+            $val = Port::query()
                 ->where('device_id', $deviceId)
                 ->where('deleted', 0)
                 ->max('poll_time');
