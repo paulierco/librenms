@@ -31,12 +31,15 @@ class PollerWorker extends LnmsCommand
         parent::__construct();
         $this->addOption('max-jobs', null, InputOption::VALUE_REQUIRED, 'Recycle worker cleanly after this many polled devices', '200');
         $this->addOption('max-memory', null, InputOption::VALUE_REQUIRED, 'Recycle worker cleanly above this memory limit (MB)', '256');
+        $this->addOption('max-uptime', null, InputOption::VALUE_REQUIRED, 'Recycle worker cleanly after this many seconds (stays below rrdtool 1200s timeout)', '900');
     }
 
     public function handle(Dispatcher $dispatcher): int
     {
         $maxJobs = max(1, (int) $this->option('max-jobs'));
         $maxMemoryMb = max(64, (int) $this->option('max-memory'));
+        $maxUptime = max(60, (int) $this->option('max-uptime'));
+        $workerStartedAt = time();
         $moduleList = new ModuleList();
 
         $running = true;
@@ -94,6 +97,15 @@ class PollerWorker extends LnmsCommand
             } catch (\Throwable $throwable) {
                 $ok = false;
                 $error = $throwable->getMessage();
+            } finally {
+                // Flush buffered time-series datastores (e.g. VictoriaMetrics) after every device so points never sit stale in memory
+                $vmClass = 'LibreNMS\\Data\\Store\\VictoriaMetrics';
+                if (app()->bound($vmClass)) {
+                    $vm = app($vmClass);
+                    if (is_object($vm) && method_exists($vm, 'flush')) {
+                        $vm->flush();
+                    }
+                }
             }
 
             $jobs++;
@@ -118,7 +130,7 @@ class PollerWorker extends LnmsCommand
             fwrite(STDOUT, self::DONE_PREFIX . json_encode($payload) . "\n");
             fflush(STDOUT);
 
-            if ($jobs >= $maxJobs || $memMb >= $maxMemoryMb) {
+            if ($jobs >= $maxJobs || $memMb >= $maxMemoryMb || (time() - $workerStartedAt) >= $maxUptime) {
                 break;
             }
         }
