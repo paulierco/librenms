@@ -1051,6 +1051,14 @@ return [
                 'description' => 'Skip PHP sensors polling when fast-poller is fresh',
                 'help' => 'Skips redundant PHP sensor SNMP polling when the async fast-poller has freshly polled numeric sensor OIDs.',
             ],
+            'skip_php_storage' => [
+                'description' => 'Skip PHP storage polling when fast-poller is fresh',
+                'help' => 'Skips redundant PHP storage SNMP polling when the async fast-poller has freshly polled numeric storage OIDs.',
+            ],
+            'skip_php_bgp' => [
+                'description' => 'Skip PHP BGP peers polling when fast-poller is fresh',
+                'help' => 'Skips redundant PHP BGP4-MIB peer polling when the async fast-poller has freshly polled BGP peer OIDs.',
+            ],
             'stale_seconds' => [
                 'description' => 'Sidecar heartbeat stale threshold',
                 'help' => 'Maximum age (in seconds) of a sidecar heartbeat before LibreNMS falls back to standard PHP polling.',

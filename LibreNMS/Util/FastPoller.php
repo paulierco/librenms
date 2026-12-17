@@ -196,6 +196,38 @@ final class FastPoller
         return self::hasFreshRedisModuleHeartbeat($deviceId, 'sensors', $staleSeconds, $nowTs);
     }
 
+    /**
+     * Determine whether the PHP `storage` poller module can safely skip this device
+     * because `librenms-fast-poller` has already polled all numeric SNMP storage OIDs within `stale_seconds`.
+     */
+    public static function shouldSkipPhpStorage(int $deviceId, ?int $now = null): bool
+    {
+        if ($deviceId <= 0 || ! self::isEnabled() || ! LibrenmsConfig::get('fast_poller.skip_php_storage', false)) {
+            return false;
+        }
+
+        $nowTs = $now ?? time();
+        $staleSeconds = max(30, (int) LibrenmsConfig::get('fast_poller.stale_seconds', 180));
+
+        return self::hasFreshRedisModuleHeartbeat($deviceId, 'storage', $staleSeconds, $nowTs);
+    }
+
+    /**
+     * Determine whether the PHP `bgp-peers` poller module can safely skip this device
+     * because `librenms-fast-poller` has already polled all RFC 4273 BGP peer OIDs within `stale_seconds`.
+     */
+    public static function shouldSkipPhpBgpPeers(int $deviceId, ?int $now = null): bool
+    {
+        if ($deviceId <= 0 || ! self::isEnabled() || ! LibrenmsConfig::get('fast_poller.skip_php_bgp', false)) {
+            return false;
+        }
+
+        $nowTs = $now ?? time();
+        $staleSeconds = max(30, (int) LibrenmsConfig::get('fast_poller.stale_seconds', 180));
+
+        return self::hasFreshRedisModuleHeartbeat($deviceId, 'bgp-peers', $staleSeconds, $nowTs);
+    }
+
     private static function redisPrefix(): string
     {
         $prefix = trim((string) LibrenmsConfig::get('fast_poller.redis_prefix', 'librenms:fastpoller'), ':');
