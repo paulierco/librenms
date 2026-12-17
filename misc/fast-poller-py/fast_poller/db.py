@@ -505,6 +505,8 @@ class LibreNmsDb:
                 except (ValueError, TypeError):
                     settings = {}
 
+                if not isinstance(settings, dict):
+                    settings = {}
                 port_raw = _parse_int(settings.get("port"))
                 port = port_raw if (port_raw is not None and port_raw > 0) else 161
                 t_val = _parse_float(settings.get("timeout"))
