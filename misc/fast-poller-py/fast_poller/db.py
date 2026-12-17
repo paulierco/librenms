@@ -252,18 +252,28 @@ class LibreNmsDb:
             if not devices_by_id:
                 return []
 
+            # Optional SQL poller_group filter so sharded deployments only scan/load
+            # rows belonging to their assigned poller_groups.
+            pg_join = ""
+            if poller_groups:
+                pg_list = ",".join(str(int(g)) for g in poller_groups)
+                pg_join = (
+                    " INNER JOIN devices d ON d.device_id = t.device_id "
+                    f"AND d.disabled = 0 AND d.poller_group IN ({pg_list})"
+                )
+
             # Ports
             if only_active_ports:
                 port_sql = (
-                    "SELECT port_id, device_id, ifIndex, ifName, ifDescr, ifAlias, "
-                    "ifOperStatus, ifAdminStatus, ifSpeed "
-                    "FROM ports WHERE deleted = 0 AND disabled = 0 AND `ignore` = 0"
+                    "SELECT t.port_id, t.device_id, t.ifIndex, t.ifName, t.ifDescr, t.ifAlias, "
+                    "t.ifOperStatus, t.ifAdminStatus, t.ifSpeed "
+                    f"FROM ports t{pg_join} WHERE t.deleted = 0 AND t.disabled = 0 AND t.`ignore` = 0"
                 )
             else:
                 port_sql = (
-                    "SELECT port_id, device_id, ifIndex, ifName, ifDescr, ifAlias, "
-                    "ifOperStatus, ifAdminStatus, ifSpeed "
-                    "FROM ports WHERE deleted = 0"
+                    "SELECT t.port_id, t.device_id, t.ifIndex, t.ifName, t.ifDescr, t.ifAlias, "
+                    "t.ifOperStatus, t.ifAdminStatus, t.ifSpeed "
+                    f"FROM ports t{pg_join} WHERE t.deleted = 0"
                 )
             total_ports = 0
             with conn.cursor() as cur:
@@ -296,8 +306,8 @@ class LibreNmsDb:
             if self.schema_caps.has_processors_table:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "SELECT processor_id, device_id, processor_oid, processor_index, "
-                        "processor_type, processor_descr, processor_precision FROM processors"
+                        "SELECT t.processor_id, t.device_id, t.processor_oid, t.processor_index, "
+                        f"t.processor_type, t.processor_descr, t.processor_precision FROM processors t{pg_join}"
                     )
                     for r in cur.fetchall():
                         dev = devices_by_id.get(int(r["device_id"]))
@@ -324,16 +334,16 @@ class LibreNmsDb:
             total_mems = 0
             if self.schema_caps.has_mempools_table:
                 pm_col = (
-                    ", polling_method"
+                    ", t.polling_method"
                     if self.schema_caps.mempools_has_polling_method
                     else ""
                 )
                 with conn.cursor() as cur:
                     cur.execute(
-                        "SELECT mempool_id, device_id, mempool_index, mempool_type, "
-                        "mempool_class, mempool_precision, mempool_descr, mempool_total, "
-                        "mempool_perc_oid, mempool_used_oid, mempool_free_oid, "
-                        f"mempool_total_oid{pm_col} FROM mempools WHERE mempool_deleted = 0"
+                        "SELECT t.mempool_id, t.device_id, t.mempool_index, t.mempool_type, "
+                        "t.mempool_class, t.mempool_precision, t.mempool_descr, t.mempool_total, "
+                        "t.mempool_perc_oid, t.mempool_used_oid, t.mempool_free_oid, "
+                        f"t.mempool_total_oid{pm_col} FROM mempools t{pg_join} WHERE t.mempool_deleted = 0"
                     )
                     for r in cur.fetchall():
                         dev = devices_by_id.get(int(r["device_id"]))
