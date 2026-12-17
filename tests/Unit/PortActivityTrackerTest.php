@@ -1,0 +1,80 @@
+<?php
+
+declare(strict_types=1);
+
+namespace LibreNMS\Tests\Unit;
+
+use LibreNMS\Tests\TestCase;
+use LibreNMS\Util\PortActivityTracker;
+
+final class PortActivityTrackerTest extends TestCase
+{
+    public function test_mac_normalization(): void
+    {
+        $this->assertSame('aa:bb:cc:dd:ee:ff', PortActivityTracker::normalizeMac('AA-BB-CC-DD-EE-FF'));
+        $this->assertSame('aa:bb:cc:dd:ee:ff', PortActivityTracker::normalizeMac('aabb.ccdd.eeff'));
+        $this->assertSame('00:11:22:33:44:55', PortActivityTracker::normalizeMac('00:11:22:33:44:55'));
+        $this->assertSame('', PortActivityTracker::normalizeMac('invalid'));
+    }
+
+    public function test_change_only_port_activity_suppresses_steady_state_writes(): void
+    {
+        $existing = [
+            10 => [
+                'last_oper_status' => 'up',
+                'last_up_at' => 1000,
+                'last_traffic_at' => 1000,
+                'state_changes' => 2,
+                'updated_at' => 1000,
+            ],
+            11 => [
+                'last_oper_status' => 'down',
+                'last_up_at' => 500,
+                'last_traffic_at' => 500,
+                'state_changes' => 1,
+                'updated_at' => 1000,
+            ],
+        ];
+
+        // Steady state after 300s (< 3600s refresh interval): 0 writes!
+        $delta = PortActivityTracker::computeActivityDelta([
+            ['port_id' => 10, 'device_id' => 1, 'oper_status' => 'up', 'has_traffic' => true],
+            ['port_id' => 11, 'device_id' => 1, 'oper_status' => 'down', 'has_traffic' => false],
+        ], $existing, 1300, 3600);
+
+        $this->assertSame([], $delta);
+
+        // Status flip on port 11 (down -> up): emits 1 upsert with incremented state_changes
+        $flip = PortActivityTracker::computeActivityDelta([
+            ['port_id' => 10, 'device_id' => 1, 'oper_status' => 'up', 'has_traffic' => true],
+            ['port_id' => 11, 'device_id' => 1, 'oper_status' => 'up', 'has_traffic' => false],
+        ], $existing, 1300, 3600);
+
+        $this->assertCount(1, $flip);
+        $this->assertSame(11, $flip[0]['port_id']);
+        $this->assertSame('up', $flip[0]['last_oper_status']);
+        $this->assertSame(1300, $flip[0]['last_up_at']);
+        $this->assertSame(500, $flip[0]['last_traffic_at']);
+        $this->assertSame(2, $flip[0]['state_changes']);
+    }
+
+    public function test_delta_mac_history_tracks_insert_close_and_touch(): void
+    {
+        $active = [
+            ['id' => 1, 'device_id' => 5, 'port_id' => 100, 'mac_address' => 'aa:bb:cc:dd:ee:01', 'vlan_id' => 10, 'last_seen_at' => 1000],
+            ['id' => 2, 'device_id' => 5, 'port_id' => 101, 'mac_address' => 'aa:bb:cc:dd:ee:02', 'vlan_id' => 10, 'last_seen_at' => 1000],
+        ];
+
+        // MAC 01 stays on port 100 (aged 4000s -> touch), MAC 02 moved from port 101 to port 102 (close id=2, insert new)
+        $res = PortActivityTracker::computeMacDelta([
+            ['device_id' => 5, 'port_id' => 100, 'mac_address' => 'AA-BB-CC-DD-EE-01', 'vlan_id' => 10],
+            ['device_id' => 5, 'port_id' => 102, 'mac_address' => 'aabb.ccdd.ee02', 'vlan_id' => 10],
+        ], $active, 5000, 3600);
+
+        $this->assertSame([2], $res['close']);
+        $this->assertSame([1], $res['touch']);
+        $this->assertCount(1, $res['insert']);
+        $this->assertSame('aa:bb:cc:dd:ee:02', $res['insert'][0]['mac_address']);
+        $this->assertSame(102, $res['insert'][0]['port_id']);
+    }
+}
