@@ -92,5 +92,5 @@ write_url = "http://127.0.0.1:8428/api/v2/write?bucket=librenms&precision=s"
 # Bearer/Token header (or set LIBRENMS_TSDB_TOKEN env var; leave empty for VictoriaMetrics without auth)
 token = ""
 batch_lines = 2000
-timeout_ms = 5000
+timeout_ms = 30000
 gzip = true

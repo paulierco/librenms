@@ -51,3 +51,13 @@ Run the built-in local UDP benchmark (spawns local mock switches with ports, CPU
    ./lnms config:set fast_poller.skip_php_processors true
    ./lnms config:set fast_poller.skip_php_mempools true
    ```
+
+### High-Scale TSDB & Retry Settings (`[tsdb]`)
+
+| Setting | Default | Description |
+| :--- | :--- | :--- |
+| `tsdb.enabled` | `false` | Enable batched InfluxDB Line Protocol ingestion (VictoriaMetrics / InfluxDB v2). |
+| `tsdb.write_url` | `http://127.0.0.1:8428/api/v2/write?bucket=librenms` | TSDB HTTP write endpoint (append `&precision=s` for Unix-second timestamps). |
+| `tsdb.batch_lines` | `2000` | Maximum lines formatted and gzip-compressed per HTTP batch (clamped `1..=20000`). Formatting is streamed per chunk to keep peak RSS low. |
+| `tsdb.timeout_ms` | `30000` | Per-batch HTTP timeout in milliseconds. Transient timeouts, HTTP `429`, and `5xx` responses are automatically retried up to 3 times with exponential backoff. |
+| `tsdb.gzip` | `true` | Gzip-compress Line Protocol batches before sending. |
