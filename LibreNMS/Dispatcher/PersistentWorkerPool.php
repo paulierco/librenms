@@ -29,8 +29,9 @@ final class PersistentWorkerPool
 
     /**
      * Workers sent SIGTERM that are being reaped non-blockingly with a bounded SIGKILL grace period.
+     * Any execution-lock release callback is held here until the child process actually exits.
      *
-     * @var list<array{proc: resource, killed_at: float}>
+     * @var list<array{proc: resource, killed_at: float, on_complete: ?callable}>
      */
     private array $terminating = [];
 
@@ -239,10 +240,8 @@ final class PersistentWorkerPool
                 $cb = $this->workers[$slotId]['on_complete'];
                 $this->timedOut++;
                 $this->failed++;
-                $this->destroyWorker($slotId, forceKill: true);
-                if ($cb !== null) {
-                    $cb();
-                }
+                // Retain execution-lock callback until the timed-out child has actually exited
+                $this->destroyWorker($slotId, forceKill: true, onComplete: $cb);
                 $finished[] = [
                     'id' => $jobId,
                     'exit_code' => 124,
@@ -258,9 +257,34 @@ final class PersistentWorkerPool
     public function terminateAll(): void
     {
         foreach (array_keys($this->workers) as $slotId) {
+            $cb = $this->workers[$slotId]['busy'] ? $this->workers[$slotId]['on_complete'] : null;
             @fwrite($this->workers[$slotId]['stdin'], "quit\n");
-            $this->destroyWorker($slotId, forceKill: true);
+            $this->destroyWorker($slotId, forceKill: true, onComplete: $cb);
         }
+
+        // Wait briefly for terminating workers, then SIGKILL and fire release callbacks
+        $deadline = microtime(true) + 2.0;
+        while ($this->terminating !== [] && microtime(true) < $deadline) {
+            $this->reapTerminating(microtime(true));
+            if ($this->terminating !== []) {
+                usleep(20_000);
+            }
+        }
+        foreach ($this->terminating as $entry) {
+            if (is_resource($entry['proc'])) {
+                @proc_terminate($entry['proc'], 9);
+                @proc_close($entry['proc']);
+            }
+            if ($entry['on_complete'] !== null) {
+                ($entry['on_complete'])();
+            }
+        }
+        $this->terminating = [];
+    }
+
+    public function terminatingCount(): int
+    {
+        return count($this->terminating);
     }
 
     /**
@@ -337,7 +361,7 @@ final class PersistentWorkerPool
         return $slotId;
     }
 
-    private function destroyWorker(int $slotId, bool $forceKill): void
+    private function destroyWorker(int $slotId, bool $forceKill, ?callable $onComplete = null): void
     {
         if (! isset($this->workers[$slotId])) {
             return;
@@ -355,15 +379,20 @@ final class PersistentWorkerPool
                 if ($forceKill) {
                     @proc_terminate($worker['proc'], 15);
                 }
-                // Reap non-blockingly in poll() with bounded SIGKILL escalation so a hung child never stalls the dispatcher
+                // Reap non-blockingly in poll() with bounded SIGKILL escalation; release lock only after confirmed exit
                 $this->terminating[] = [
                     'proc' => $worker['proc'],
                     'killed_at' => microtime(true),
+                    'on_complete' => $onComplete,
                 ];
 
                 return;
             }
             @proc_close($worker['proc']);
+        }
+
+        if ($onComplete !== null) {
+            $onComplete();
         }
     }
 
@@ -371,13 +400,21 @@ final class PersistentWorkerPool
     {
         foreach ($this->terminating as $idx => $entry) {
             if (! is_resource($entry['proc'])) {
+                $cb = $entry['on_complete'];
                 unset($this->terminating[$idx]);
+                if ($cb !== null) {
+                    $cb();
+                }
                 continue;
             }
             $status = proc_get_status($entry['proc']);
             if (! $status['running']) {
                 @proc_close($entry['proc']);
+                $cb = $entry['on_complete'];
                 unset($this->terminating[$idx]);
+                if ($cb !== null) {
+                    $cb();
+                }
                 continue;
             }
             if (($now - $entry['killed_at']) >= 5.0) {

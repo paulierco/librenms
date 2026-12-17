@@ -83,12 +83,14 @@ final class DispatcherPhpTest extends TestCase
     {
         $distLock = new RedisLock('test:', 'node-a', null, null, requireDistributed: true);
         $this->assertSame(RedisLock::STATUS_UNAVAILABLE, $distLock->acquireStatus('dev:1', 60));
+        $this->assertSame('unavailable', $distLock->coordinationMode());
 
         $localLock = new RedisLock('test:', 'node-b');
+        $this->assertSame('local', $localLock->coordinationMode());
         for ($i = 0; $i < 80; $i++) {
             $this->assertSame(RedisLock::STATUS_ACQUIRED, $localLock->acquireStatus("bucket:1:dev:{$i}", 1));
         }
-        $localLock->pruneExpiredLocalLocks(microtime(true) + 10.0);
+        $localLock->pruneExpiredLocalLocks(microtime(true) + 10.0, force: true);
         $this->assertSame(0, $localLock->localLockCount());
     }
 

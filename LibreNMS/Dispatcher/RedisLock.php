@@ -90,6 +90,15 @@ LUA;
         return $this->redis instanceof Connection;
     }
 
+    public function coordinationMode(): string
+    {
+        if ($this->redis instanceof Connection) {
+            return 'enabled';
+        }
+
+        return $this->requireDistributed ? 'unavailable' : 'local';
+    }
+
     public function ownerId(): string
     {
         return $this->ownerId !== '' ? $this->ownerId : 'local';
@@ -130,7 +139,7 @@ LUA;
         }
 
         $now = microtime(true);
-        $this->pruneExpiredLocalLocks($now);
+        $this->pruneExpiredLocalLocks($now, force: false);
 
         $existing = $this->localLocks[$key] ?? null;
         if ($existing !== null && $existing['expires_at'] > $now) {
@@ -145,10 +154,13 @@ LUA;
         return self::STATUS_ACQUIRED;
     }
 
-    public function pruneExpiredLocalLocks(?float $now = null): void
+    /**
+     * Prune expired local lock entries on a fixed 60s cadence (O(N) per minute instead of O(N^2) per acquire).
+     */
+    public function pruneExpiredLocalLocks(?float $now = null, bool $force = true): void
     {
         $ts = $now ?? microtime(true);
-        if (count($this->localLocks) < 64 && ($ts - $this->lastLocalPrune) < 60.0) {
+        if (! $force && ($ts - $this->lastLocalPrune) < 60.0) {
             return;
         }
         $this->lastLocalPrune = $ts;

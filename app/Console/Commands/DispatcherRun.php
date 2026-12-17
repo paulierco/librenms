@@ -124,7 +124,7 @@ class DispatcherRun extends LnmsCommand
             $alertingEnabled ? "{$alertingFreq}s" : 'off',
             $billingEnabled ? "{$billingPollFreq}s" : 'off',
             $pingEnabled ? "{$pingFreq}s" : 'off',
-            $lock->isDistributed() ? 'enabled' : 'local',
+            $lock->coordinationMode(),
             $memLimitPct
         ));
 
@@ -138,6 +138,7 @@ class DispatcherRun extends LnmsCommand
         $lastUpdateStart = microtime(true);
         $lastClusterCheckin = 0.0;
         $lastClusterConfigReload = microtime(true);
+        $lastRedisReconnect = 0.0;
         $cliWorkersOverride = $this->option('workers') !== null;
         $cliIntervalOverride = $this->option('interval') !== null;
         $intervalDevices = ['poller' => 0, 'discovery' => 0, 'services' => 0, 'alerting' => 0, 'billing' => 0, 'ping' => 0];
@@ -202,6 +203,14 @@ class DispatcherRun extends LnmsCommand
 
         while ($running) {
             $now = microtime(true);
+
+            // Reconnect Redis with bounded backoff so alert-only / billing-only nodes also recover after a Redis outage
+            if ($requireDistributed && ! $lock->isDistributed() && ($now - $lastRedisReconnect) >= 10.0) {
+                $lastRedisReconnect = $now;
+                if ($lock->reconnect()) {
+                    $this->info('Reconnected to Redis distributed lock backend');
+                }
+            }
 
             // 0. Hot-reload PollerCluster settings every 60s so Web UI changes take effect without restarting systemd
             if (! $runOnce && ($now - $lastClusterConfigReload) >= 60.0) {
@@ -496,7 +505,16 @@ class DispatcherRun extends LnmsCommand
         bool $dryRun,
         string $baseDir,
     ): void {
-        if (! $pool->hasCapacity() || ! $lock->acquire($lockName, $ttlSeconds)) {
+        if (! $pool->hasCapacity()) {
+            return;
+        }
+        $lockStatus = $lock->acquireStatus($lockName, $ttlSeconds);
+        if ($lockStatus === RedisLock::STATUS_UNAVAILABLE) {
+            $lock->reconnect();
+
+            return;
+        }
+        if ($lockStatus !== RedisLock::STATUS_ACQUIRED) {
             return;
         }
 

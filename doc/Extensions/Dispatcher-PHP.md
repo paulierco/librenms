@@ -16,7 +16,10 @@
 
 ## Redis Distributed Locking
 
-`LibreNMS\Dispatcher\RedisLock` uses atomic `SET key owner EX ttl NX` with Lua-based owner-checked `renew()` and `release()`. Both **Predis** (LibreNMS default `REDIS_CLIENT=predis`) and **PhpRedis** (`REDIS_CLIENT=phpredis`) are supported. If Redis is unavailable, the dispatcher automatically falls back to local in-process locking.
+`LibreNMS\Dispatcher\RedisLock` uses atomic `SET key owner EX ttl NX` with Lua-based owner-checked `renew()` and `release()`. Both **Predis** (LibreNMS default `REDIS_CLIENT=predis`) and **PhpRedis** (`REDIS_CLIENT=phpredis`) are supported.
+
+- **Distributed mode (`distributed_poller = true`):** Requires Redis coordination (`redis=enabled`). If Redis is unavailable at startup or mid-cycle, locking reports `unavailable`, queued devices are retained (never silently dropped or split-brained onto local locks), and the main loop automatically reconnects with bounded backoff (including on alert-only or billing-only nodes).
+- **Standalone single-node mode (`distributed_poller = false`):** Uses Redis when reachable and automatically falls back to local in-process locking (`redis=local`) with periodic expiry pruning.
 
 ## Running Manually or via Systemd
 
