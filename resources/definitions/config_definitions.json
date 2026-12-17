@@ -2539,6 +2539,20 @@
             "type": "boolean",
             "default": false
         },
+        "fast_poller.skip_php_storage": {
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 36,
+            "type": "boolean",
+            "default": false
+        },
+        "fast_poller.skip_php_bgp": {
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 37,
+            "type": "boolean",
+            "default": false
+        },
         "fast_poller.stale_seconds": {
             "default": 180,
             "units": "seconds",
