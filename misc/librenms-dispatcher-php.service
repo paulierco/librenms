@@ -1,0 +1,18 @@
+[Unit]
+Description=LibreNMS Pure-PHP Async Dispatcher Service
+After=network-online.target mariadb.service redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=librenms
+Group=librenms
+WorkingDirectory=/opt/librenms
+ExecStart=/usr/bin/php -d opcache.enable_cli=1 -d opcache.jit=tracing -d opcache.jit_buffer_size=64M /opt/librenms/lnms dispatcher:run
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

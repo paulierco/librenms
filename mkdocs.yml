@@ -193,6 +193,7 @@ nav:
       - Cleanup Options: Support/Cleanup-options.md
       - Customizing the Web UI: Extensions/Customizing-the-Web-UI.md
       - Dispatcher Service: Extensions/Dispatcher-Service.md
+      - Pure-PHP Dispatcher: Extensions/Dispatcher-PHP.md
       - Environment Variables: Support/Environment-Variables.md
       - Fast Ping Checking: Extensions/Fast-Ping-Check.md
       - Galera Database Cluster: Extensions/Galera-Cluster.md
