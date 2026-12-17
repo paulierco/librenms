@@ -76,7 +76,7 @@ class PhpSnmp implements SnmpBackendInterface
             $this->snmpver($config->version),
             Rewrite::addIpv6Brackets($target) . ':' . $config->port,
             $this->communityOrUsername($config, $options->context),
-            $config->timeout * 1000000,
+            (int) round($config->timeout * 1000000),
             $config->retries,
         );
 
