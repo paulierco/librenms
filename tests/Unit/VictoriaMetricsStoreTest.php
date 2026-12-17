@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LibreNMS\Tests\Unit;
 
+use App\Graphs\VictoriaMetricsSeriesReader;
 use LibreNMS\Data\Store\VictoriaMetrics;
 use LibreNMS\Tests\TestCase;
 use LibreNMS\Util\VictoriaMetricsGraph;
@@ -40,5 +41,18 @@ final class VictoriaMetricsStoreTest extends TestCase
         $this->assertStringContainsString('Port Traffic', $svg);
         $this->assertStringContainsString('<polyline ', $svg);
         $this->assertStringEndsWith('</svg>', $svg);
+    }
+
+    public function testSumMemberSeriesReturnsNullWhenAnyMemberIsMissing(): void
+    {
+        $sum = VictoriaMetricsSeriesReader::sumMemberSeries(
+            [
+                [10.0, 10.0, 10.0],
+                [20.0, null, 20.0],
+            ],
+            3
+        );
+
+        $this->assertSame([30.0, null, 30.0], $sum);
     }
 }

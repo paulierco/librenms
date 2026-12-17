@@ -129,10 +129,16 @@ class VictoriaMetricsSeriesReader
             $json = $resp->json();
             $results = $json['data']['result'] ?? [];
             if (! is_array($results) || $results === []) {
+                if ($backend === 'auto') {
+                    return null;
+                }
                 continue;
             }
             $values = $results[0]['values'] ?? [];
             if (! is_array($values)) {
+                if ($backend === 'auto') {
+                    return null;
+                }
                 continue;
             }
             $map = [];
@@ -151,14 +157,18 @@ class VictoriaMetricsSeriesReader
                     }
                 }
             }
-            if ($map !== [] && $seriesEarliest !== null && $seriesLatest !== null) {
-                $rawMaps[$key] = $map;
-                if ($worstEarliestTs === null || $seriesEarliest > $worstEarliestTs) {
-                    $worstEarliestTs = $seriesEarliest;
+            if ($map === [] || $seriesEarliest === null || $seriesLatest === null) {
+                if ($backend === 'auto') {
+                    return null;
                 }
-                if ($worstLatestTs === null || $seriesLatest < $worstLatestTs) {
-                    $worstLatestTs = $seriesLatest;
-                }
+                continue;
+            }
+            $rawMaps[$key] = $map;
+            if ($worstEarliestTs === null || $seriesEarliest > $worstEarliestTs) {
+                $worstEarliestTs = $seriesEarliest;
+            }
+            if ($worstLatestTs === null || $seriesLatest < $worstLatestTs) {
+                $worstLatestTs = $seriesLatest;
             }
         }
 
@@ -209,21 +219,12 @@ class VictoriaMetricsSeriesReader
                 continue;
             }
 
-            $sumAvg = [];
-            foreach ($timestamps as $idx => $_ts) {
-                $total = 0.0;
-                $hasAny = false;
-                foreach ($memberKeys as $mk) {
-                    $v = $outSeries[$mk]['avg'][$idx] ?? null;
-                    if ($v !== null) {
-                        $total += $v;
-                        $hasAny = true;
-                    }
-                }
-                $sumAvg[] = $hasAny ? $total : null;
+            $memberArrays = [];
+            foreach ($memberKeys as $mk) {
+                $memberArrays[] = $outSeries[$mk]['avg'];
             }
             $outSeries[$key] = [
-                'avg' => $sumAvg,
+                'avg' => self::sumMemberSeries($memberArrays, count($timestamps)),
                 'min' => null,
                 'max' => null,
             ];
@@ -317,6 +318,32 @@ class VictoriaMetricsSeriesReader
         }
 
         return "max({$metricName}{{$selector}})";
+    }
+
+    /**
+     * Sum member series across timestamps, returning null whenever any member is missing at that point.
+     *
+     * @param  list<list<float|null>>  $memberArrays
+     * @return list<float|null>
+     */
+    public static function sumMemberSeries(array $memberArrays, int $count): array
+    {
+        $sumAvg = [];
+        for ($idx = 0; $idx < $count; $idx++) {
+            $total = 0.0;
+            $complete = $memberArrays !== [];
+            foreach ($memberArrays as $series) {
+                $v = $series[$idx] ?? null;
+                if ($v === null) {
+                    $complete = false;
+                    break;
+                }
+                $total += $v;
+            }
+            $sumAvg[] = $complete ? $total : null;
+        }
+
+        return $sumAvg;
     }
 
     private static function escapeLabel(string $value): string
