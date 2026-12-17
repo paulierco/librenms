@@ -90,6 +90,7 @@ return [
             'dispatcherservice' => ['name' => 'Dispatcher Service'],
             'poller_modules' => ['name' => 'Poller Modules'],
             'ports' => ['name' => 'Ports Poller Module'],
+            'fast_poller' => ['name' => 'Fast Poller Sidecar'],
         ],
         'system' => [
             'billing' => ['name' => 'Billing'],
@@ -1026,6 +1027,64 @@ return [
                     'description' => 'Top Ports',
                     'help' => 'Number of top ports to show on the front page',
                 ],
+            ],
+        ],
+        'fast_poller' => [
+            'enable' => [
+                'description' => 'Enable Fast Poller integration',
+                'help' => 'Enable coordination with the optional librenms-fast-poller Python sidecar daemon (misc/fast-poller-py).',
+            ],
+            'skip_php_ports' => [
+                'description' => 'Skip PHP ports polling when handled by Fast Poller',
+                'help' => 'Skip includes/polling/ports.inc.php for devices with a fresh sidecar heartbeat. Automatically falls back to PHP polling if the sidecar stops or goes stale.',
+            ],
+            'skip_php_processors' => [
+                'description' => 'Skip PHP processors (CPU) polling when handled by Fast Poller',
+                'help' => 'Skip standard numeric-OID CPU polling in LibreNMS/Modules/Processors.php when the sidecar has a fresh heartbeat. Devices with custom OS pollers or stale heartbeats automatically fall back to PHP.',
+            ],
+            'skip_php_mempools' => [
+                'description' => 'Skip PHP mempools (Memory) polling when handled by Fast Poller',
+                'help' => 'Skip SNMP mempool polling in LibreNMS/Modules/Mempools.php when the sidecar has a fresh heartbeat. Non-SNMP mempools or stale heartbeats automatically fall back to PHP.',
+            ],
+            'skip_php_sensors' => [
+                'description' => 'Skip PHP sensors polling when fast-poller is fresh',
+                'help' => 'Skips redundant PHP sensor SNMP polling when the async fast-poller has freshly polled numeric sensor OIDs.',
+            ],
+            'stale_seconds' => [
+                'description' => 'Sidecar heartbeat stale threshold',
+                'help' => 'Maximum age (in seconds) of a sidecar heartbeat before LibreNMS falls back to standard PHP polling.',
+            ],
+            'redis_prefix' => [
+                'description' => 'Sidecar Redis key prefix',
+                'help' => 'Must match [redis].key_prefix in librenms-fast-poller config.toml (default: librenms:fastpoller).',
+            ],
+            'use_db_fallback' => [
+                'description' => 'Use MariaDB ports.poll_time fallback when Redis is unavailable',
+                'help' => 'If Redis has no fresh sidecar heartbeat, also check MAX(ports.poll_time) when sidecar MariaDB write-back is enabled (requires periodic SQL poll_time writes).',
+            ],
+            'full_php_ports_interval' => [
+                'description' => 'Periodic full PHP ports sync interval',
+                'help' => 'Maximum seconds between full PHP ports.inc.php runs (for port discovery, RRD limit tuning, VLAN/PAgP, and ports_statistics) when skip_php_ports is enabled. Set to 0 to disable periodic full sync.',
+            ],
+            'snmp_interval_secs' => [
+                'description' => 'Fast Poller SNMP cycle interval',
+                'help' => 'Interval in seconds between async SNMP polling cycles when running ./lnms fast-poller:run (default: 60s).',
+            ],
+            'snmp_concurrency' => [
+                'description' => 'Fast Poller SNMP concurrency',
+                'help' => 'Maximum number of concurrent in-flight SNMP device polls (default: 256).',
+            ],
+            'write_back_enabled' => [
+                'description' => 'Write batched updates back to MariaDB',
+                'help' => 'Enable ghost-safe sorted batched SQL UPDATEs for dirty ports, processors, and mempools.',
+            ],
+            'metadata_changes_only' => [
+                'description' => 'Only write port metadata changes to SQL',
+                'help' => 'Avoid writing raw byte/packet counters to MariaDB every cycle; only flush when status/speed/alias changes or at rate_flush_interval_secs.',
+            ],
+            'rate_flush_interval_secs' => [
+                'description' => 'Periodic SQL rate flush interval',
+                'help' => 'Seconds between periodic SQL port traffic rate refreshes when metadata_changes_only is enabled (0 = TSDB/RRD only, 300 = refresh every 5 minutes).',
             ],
         ],
         'fping_options' => [
