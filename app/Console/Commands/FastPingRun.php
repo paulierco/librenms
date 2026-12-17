@@ -65,24 +65,42 @@ class FastPingRun extends LnmsCommand
 
                 try {
                     $redis = Redis::connection();
+                    $rawClient = method_exists($redis, 'client') ? $redis->client() : null;
                     foreach ($results as $r) {
                         if ($r['up']) {
                             $upCount++;
                         }
                         $key = "{$redisPrefix}:device:{$r['device_id']}";
                         $lossStr = ($r['up'] && $r['loss_pct'] >= 99.5) ? '99' : (string) (int) round($r['loss_pct']);
-                        $redis->hmset($key, [
-                            'up' => $r['up'] ? '1' : '0',
-                            'ts' => (string) $nowTs,
-                            'xmt' => (string) $r['xmt'],
-                            'rcv' => (string) $r['rcv'],
-                            'loss' => $lossStr,
-                            'min' => sprintf('%.3f', $r['min_ms']),
-                            'avg' => sprintf('%.3f', $r['avg_ms']),
-                            'max' => sprintf('%.3f', $r['max_ms']),
-                            'target' => $r['ip'],
-                        ]);
-                        $redis->expire($key, $redisTtl);
+                        if ($rawClient instanceof \Redis) {
+                            $rawClient->rawCommand(
+                                'HSET',
+                                $key,
+                                'up', $r['up'] ? '1' : '0',
+                                'ts', (string) $nowTs,
+                                'xmt', (string) $r['xmt'],
+                                'rcv', (string) $r['rcv'],
+                                'loss', $lossStr,
+                                'min', sprintf('%.3f', $r['min_ms']),
+                                'avg', sprintf('%.3f', $r['avg_ms']),
+                                'max', sprintf('%.3f', $r['max_ms']),
+                                'target', $r['ip'],
+                            );
+                            $rawClient->rawCommand('EXPIRE', $key, (string) $redisTtl);
+                        } else {
+                            $redis->hmset($key, [
+                                'up' => $r['up'] ? '1' : '0',
+                                'ts' => (string) $nowTs,
+                                'xmt' => (string) $r['xmt'],
+                                'rcv' => (string) $r['rcv'],
+                                'loss' => $lossStr,
+                                'min' => sprintf('%.3f', $r['min_ms']),
+                                'avg' => sprintf('%.3f', $r['avg_ms']),
+                                'max' => sprintf('%.3f', $r['max_ms']),
+                                'target' => $r['ip'],
+                            ]);
+                            $redis->expire($key, $redisTtl);
+                        }
                     }
                 } catch (\Throwable $throwable) {
                     $this->warn('Redis publish failed: ' . $throwable->getMessage());
