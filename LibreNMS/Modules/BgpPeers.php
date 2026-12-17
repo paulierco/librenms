@@ -41,6 +41,7 @@ use LibreNMS\DB\SyncsModels;
 use LibreNMS\Enum\PollingMethodType;
 use LibreNMS\Enum\Severity;
 use LibreNMS\Exceptions\SnmpConnectionException;
+use LibreNMS\Util\FastPoller;
 use LibreNMS\Interfaces\Data\DataStorageInterface;
 use LibreNMS\Interfaces\Discovery\BgpAddressFamilyDiscovery;
 use LibreNMS\Interfaces\Module;
@@ -130,6 +131,11 @@ class BgpPeers implements Module
     public function poll(OS $os, DataStorageInterface $datastore): void
     {
         $device = $os->getDevice();
+        if (FastPoller::shouldSkipPhpBgpPeers($device->device_id)) {
+            Log::info('FastPoller: skipping PHP bgp-peers poll (fresh Redis heartbeat)');
+
+            return;
+        }
         $peers = $device->bgppeers()->whereIn('context_name', $device->getVrfContexts())->get();
 
         if ($peers->isEmpty()) {

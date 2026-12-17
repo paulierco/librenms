@@ -113,6 +113,25 @@
         function refreshGraph() {
             document.getElementById('page-graph')?.timeSeriesGraph?.refresh();
         }
+        (function () {
+            if (window.__lnmsVmFetchHooked) return;
+            window.__lnmsVmFetchHooked = true;
+            const origFetch = window.fetch.bind(window);
+            window.fetch = function (input, init) {
+                const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+                return origFetch(input, init).then(function (resp) {
+                    if (url.indexOf('graph-data') !== -1) {
+                        const backend = resp.headers.get('X-Graph-Backend');
+                        const el = document.getElementById('graph-active-backend');
+                        if (el && backend) {
+                            el.textContent = backend === 'victoriametrics' ? 'VictoriaMetrics' : 'RRD';
+                            el.style.color = backend === 'victoriametrics' ? '#16a34a' : '';
+                        }
+                    }
+                    return resp;
+                });
+            };
+        })();
     @endif
 
     @if ($isDynamicGraph)

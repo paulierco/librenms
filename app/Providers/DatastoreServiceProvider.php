@@ -38,6 +38,7 @@ class DatastoreServiceProvider extends ServiceProvider
         \LibreNMS\Data\Store\Graphite::class,
         \LibreNMS\Data\Store\InfluxDB::class,
         \LibreNMS\Data\Store\InfluxDBv2::class,
+        \LibreNMS\Data\Store\VictoriaMetrics::class,
         \LibreNMS\Data\Store\OpenTSDB::class,
         \LibreNMS\Data\Store\Prometheus::class,
         \LibreNMS\Data\Store\Rrd::class,

@@ -63,6 +63,11 @@ class GraphsPageController extends Controller
             }
         }
 
+        $backendParam = $request->query('backend');
+        if (is_string($backendParam) && in_array($backendParam, ['auto', 'victoriametrics', 'rrd'], true)) {
+            $dataVars['backend'] = $backendParam;
+        }
+
         return view('graphs.show', [
             'device' => $device,
             'port' => $port,

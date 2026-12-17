@@ -560,7 +560,9 @@
             }
         },
         "api.cors.origin": {
-            "default": ["*"],
+            "default": [
+                "*"
+            ],
             "group": "api",
             "section": "cors",
             "order": 3,
@@ -722,7 +724,10 @@
             "validate": {
                 "value": "array|array_keys_not_empty",
                 "value.*": "array|array_keys_not_empty",
-                "value.*.listener": ["not_regex:/[:|@]/", "regex:/^\\\\SocialiteProviders\\\\[^\\\\]+\\\\[^\\\\]+ExtendSocialite$/"],
+                "value.*.listener": [
+                    "not_regex:/[:|@]/",
+                    "regex:/^\\\\SocialiteProviders\\\\[^\\\\]+\\\\[^\\\\]+ExtendSocialite$/"
+                ],
                 "value.*.redirect": "url",
                 "value.*.attribute_map": "array",
                 "value.saml.metadata": "url_or_xml",
@@ -742,11 +747,11 @@
             "order": 5,
             "type": "select",
             "default": "none",
-            "options" : {
-                "none" : "No Permissions",
-                "normal" : "Normal Access",
-                "global-read" : "Global Viewing Access",
-                "admin" : "Global Administrative Access"
+            "options": {
+                "none": "No Permissions",
+                "normal": "Normal Access",
+                "global-read": "Global Viewing Access",
+                "admin": "Global Administrative Access"
             }
         },
         "auth.socialite.claims": {
@@ -838,7 +843,9 @@
             "order": 1,
             "type": "text",
             "validate": {
-                "value": ["regex:#^ldaps?://([-0-9a-zA-Z_.]+|\\[[a-fA-F0-9:]{3,39}\\])(:\\d+)?(\\s+ldaps?://([-0-9a-zA-Z_.]+|\\[[a-fA-F0-9:]{3,39}\\])(:\\d+)?)*$#"]
+                "value": [
+                    "regex:#^ldaps?://([-0-9a-zA-Z_.]+|\\[[a-fA-F0-9:]{3,39}\\])(:\\d+)?(\\s+ldaps?://([-0-9a-zA-Z_.]+|\\[[a-fA-F0-9:]{3,39}\\])(:\\d+)?)*$#"
+                ]
             }
         },
         "auth_ad_starttls": {
@@ -906,7 +913,6 @@
             "order": 23,
             "type": "boolean"
         },
-
         "auth_ldap_emailattr": {
             "default": "mail",
             "group": "auth",
@@ -1331,7 +1337,9 @@
             "type": "text"
         },
         "core_descr": {
-            "default": ["core"],
+            "default": [
+                "core"
+            ],
             "type": "array",
             "group": "webui",
             "section": "port-descr",
@@ -1342,7 +1350,9 @@
             "type": "boolean"
         },
         "custom_descr": {
-            "default": [""],
+            "default": [
+                ""
+            ],
             "type": "array",
             "group": "webui",
             "section": "port-descr",
@@ -1390,9 +1400,9 @@
             "section": "custom-map",
             "order": 104,
             "options": {
-                "Streets":  "Streets",
+                "Streets": "Streets",
                 "Sattelite": "Sattelite",
-                "Topography":  "Topography"
+                "Topography": "Topography"
             },
             "when": {
                 "setting": "custom_map.background_type",
@@ -1475,9 +1485,9 @@
         "custom_map.legend_colours": {
             "type": "array",
             "validate": {
-                 "value": "array",
-                 "value.*": "string"
-             }
+                "value": "array",
+                "value.*": "string"
+            }
         },
         "custom_map.node_align": {
             "default": 10,
@@ -1567,7 +1577,9 @@
             "order": 1
         },
         "customers_descr": {
-            "default": ["cust"],
+            "default": [
+                "cust"
+            ],
             "type": "array",
             "group": "webui",
             "section": "port-descr",
@@ -1669,9 +1681,9 @@
             "type": "select",
             "options": {
                 "{{ $hostname }}": "hostname",
-                "{{ $sysName_fallback }}":  "sysName_fallback",
-                "{{ $sysName }}":  "sysName",
-                "{{ $ip }}":  "ip"
+                "{{ $sysName_fallback }}": "sysName_fallback",
+                "{{ $sysName }}": "sysName",
+                "{{ $ip }}": "ip"
             }
         },
         "device_stats_avg_factor": {
@@ -2333,7 +2345,7 @@
             "order": 13,
             "type": "password",
             "when": {
-                "and" : [
+                "and": [
                     {
                         "setting": "email_backend",
                         "operator": "equals",
@@ -2492,6 +2504,122 @@
             "order": 0,
             "type": "integer"
         },
+        "fast_poller.enable": {
+            "default": false,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 0,
+            "type": "boolean"
+        },
+        "fast_poller.skip_php_ports": {
+            "default": false,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 1,
+            "type": "boolean"
+        },
+        "fast_poller.skip_php_processors": {
+            "default": false,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 2,
+            "type": "boolean"
+        },
+        "fast_poller.skip_php_mempools": {
+            "default": false,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 3,
+            "type": "boolean"
+        },
+        "fast_poller.skip_php_sensors": {
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 35,
+            "type": "boolean",
+            "default": false
+        },
+        "fast_poller.skip_php_storage": {
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 36,
+            "type": "boolean",
+            "default": false
+        },
+        "fast_poller.skip_php_bgp": {
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 37,
+            "type": "boolean",
+            "default": false
+        },
+        "fast_poller.stale_seconds": {
+            "default": 180,
+            "units": "seconds",
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 4,
+            "type": "integer"
+        },
+        "fast_poller.redis_prefix": {
+            "default": "librenms:fastpoller",
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 5,
+            "type": "text"
+        },
+        "fast_poller.use_db_fallback": {
+            "default": false,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 6,
+            "type": "boolean"
+        },
+        "fast_poller.full_php_ports_interval": {
+            "default": 3600,
+            "units": "seconds",
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 7,
+            "type": "integer"
+        },
+        "fast_poller.snmp_interval_secs": {
+            "default": 60,
+            "units": "seconds",
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 8,
+            "type": "integer"
+        },
+        "fast_poller.snmp_concurrency": {
+            "default": 256,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 9,
+            "type": "integer"
+        },
+        "fast_poller.write_back_enabled": {
+            "default": true,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 10,
+            "type": "boolean"
+        },
+        "fast_poller.metadata_changes_only": {
+            "default": true,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 11,
+            "type": "boolean"
+        },
+        "fast_poller.rate_flush_interval_secs": {
+            "default": 300,
+            "units": "seconds",
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 12,
+            "type": "integer"
+        },
         "favicon": {
             "default": "",
             "group": "webui",
@@ -2631,9 +2759,9 @@
             "order": 7,
             "type": "select",
             "options": {
-                "Streets":  "Streets",
+                "Streets": "Streets",
                 "Sattelite": "Sattelite",
-                "Topography":  "Topography"
+                "Topography": "Topography"
             },
             "when": {
                 "setting": "geoloc.engine",
@@ -4470,7 +4598,7 @@
                 "order": 0,
                 "descr": "Total Capacity"
             },
-          "type": "graph"
+            "type": "graph"
         },
         "graph_types.device.purestorage_used_capacity": {
             "default": {
@@ -4478,55 +4606,55 @@
                 "order": 1,
                 "descr": "Used Capacity"
             },
-          "type": "graph"
+            "type": "graph"
         },
         "graph_types.device.purestorage_read_iops": {
             "default": {
                 "section": "storage",
                 "order": 2,
                 "descr": "Read IOPS"
-        },
-          "type": "graph"
+            },
+            "type": "graph"
         },
         "graph_types.device.purestorage_write_iops": {
             "default": {
                 "section": "storage",
                 "order": 3,
                 "descr": "Write IOPS"
-        },
-          "type": "graph"
+            },
+            "type": "graph"
         },
         "graph_types.device.purestorage_read_bandwidth": {
             "default": {
                 "section": "storage",
                 "order": 4,
                 "descr": "Read Bandwidth"
-        },
-          "type": "graph"
+            },
+            "type": "graph"
         },
         "graph_types.device.purestorage_write_bandwidth": {
             "default": {
                 "section": "storage",
                 "order": 5,
                 "descr": "Write Bandwidth"
-        },
-          "type": "graph"
+            },
+            "type": "graph"
         },
         "graph_types.device.purestorage_read_latency": {
             "default": {
                 "section": "storage",
                 "order": 6,
                 "descr": "Read Latency"
-        },
-          "type": "graph"
+            },
+            "type": "graph"
         },
         "graph_types.device.purestorage_write_latency": {
             "default": {
-           "section": "storage",
-           "order": 7,
-           "descr": "Write Latency"
-        },
-           "type": "graph"
+                "section": "storage",
+                "order": 7,
+                "descr": "Write Latency"
+            },
+            "type": "graph"
         },
         "graphite.enable": {
             "default": false,
@@ -4801,16 +4929,14 @@
             "group": "discovery",
             "section": "storage",
             "order": 6,
-            "default": [
-            ],
+            "default": [],
             "type": "array"
         },
         "ignore_junos_os_drives": {
             "group": "discovery",
             "section": "storage",
             "order": 7,
-            "default": [
-            ],
+            "default": [],
             "type": "array"
         },
         "ignore_mount": {
@@ -4976,6 +5102,60 @@
             "section": "influxdb",
             "order": 11
         },
+        "victoriametrics.enable": {
+            "group": "poller",
+            "section": "victoriametrics",
+            "order": 1,
+            "type": "boolean",
+            "default": false
+        },
+        "victoriametrics.url": {
+            "group": "poller",
+            "section": "victoriametrics",
+            "order": 2,
+            "type": "text",
+            "default": "http://127.0.0.1:8428"
+        },
+        "victoriametrics.token": {
+            "group": "poller",
+            "section": "victoriametrics",
+            "order": 3,
+            "type": "password",
+            "default": ""
+        },
+        "victoriametrics.batch_size": {
+            "group": "poller",
+            "section": "victoriametrics",
+            "order": 4,
+            "type": "integer",
+            "default": 2000
+        },
+        "victoriametrics.gzip": {
+            "group": "poller",
+            "section": "victoriametrics",
+            "order": 5,
+            "type": "boolean",
+            "default": true
+        },
+        "victoriametrics.timeout": {
+            "group": "poller",
+            "section": "victoriametrics",
+            "order": 6,
+            "type": "integer",
+            "default": 5
+        },
+        "graph.backend": {
+            "group": "webui",
+            "section": "graph",
+            "order": 5,
+            "type": "select",
+            "options": {
+                "rrd": "RRD (Default)",
+                "auto": "VictoriaMetrics with RRD fallback",
+                "victoriametrics": "VictoriaMetrics only"
+            },
+            "default": "rrd"
+        },
         "influxdbv2.enable": {
             "default": false,
             "type": "boolean",
@@ -5056,8 +5236,7 @@
             "section": "influxdbv2",
             "order": 10,
             "type": "array",
-            "default": [
-            ]
+            "default": []
         },
         "kafka.enable": {
             "default": false,
@@ -5071,9 +5250,9 @@
             "group": "poller",
             "section": "kafka",
             "validate": {
-                 "value": "array",
-                 "value.*": "int"
-             },
+                "value": "array",
+                "value.*": "int"
+            },
             "order": 1
         },
         "kafka.measurement-exclude": {
@@ -5081,9 +5260,9 @@
             "group": "poller",
             "section": "kafka",
             "validate": {
-                 "value": "array",
-                 "value.*": "string"
-             },
+                "value": "array",
+                "value.*": "string"
+            },
             "order": 2
         },
         "kafka.debug": {
@@ -5364,7 +5543,7 @@
             "type": "text"
         },
         "leaflet.default_lat": {
-            "default": 51.4800,
+            "default": 51.48,
             "type": "float"
         },
         "leaflet.default_lng": {
@@ -5864,7 +6043,7 @@
         },
         "oxidized.ignore_groups": {
             "default": [],
-            "type" : "array",
+            "type": "array",
             "group": "external",
             "section": "oxidized",
             "order": 5
@@ -5916,17 +6095,50 @@
             "default": {
                 "os": {
                     "os": [
-                        {"match": "airos-af-ltu", "value": "airfiber"},
-                        {"match": "airos-af", "value": "airfiber"},
-                        {"match": "arista_eos", "value": "eos"},
-                        {"match": "ciscosb", "value": "ciscosmb"},
-                        {"match": "f5", "value": "tmos"},
-                        {"match": "fireware", "value": "firewareos"},
-                        {"match": "fortiswitch", "value": "fortios"},
-                        {"match": "siklu-mhtg", "value": "siklumhtg"},
-                        {"match": "vyos", "value": "vyatta"},
-                        {"match": "slms", "value": "zhoneolt"},
-                        {"match": "oneaccess", "value": "oneos"}
+                        {
+                            "match": "airos-af-ltu",
+                            "value": "airfiber"
+                        },
+                        {
+                            "match": "airos-af",
+                            "value": "airfiber"
+                        },
+                        {
+                            "match": "arista_eos",
+                            "value": "eos"
+                        },
+                        {
+                            "match": "ciscosb",
+                            "value": "ciscosmb"
+                        },
+                        {
+                            "match": "f5",
+                            "value": "tmos"
+                        },
+                        {
+                            "match": "fireware",
+                            "value": "firewareos"
+                        },
+                        {
+                            "match": "fortiswitch",
+                            "value": "fortios"
+                        },
+                        {
+                            "match": "siklu-mhtg",
+                            "value": "siklumhtg"
+                        },
+                        {
+                            "match": "vyos",
+                            "value": "vyatta"
+                        },
+                        {
+                            "match": "slms",
+                            "value": "zhoneolt"
+                        },
+                        {
+                            "match": "oneaccess",
+                            "value": "oneos"
+                        }
                     ]
                 }
             },
@@ -6092,6 +6304,35 @@
             "type": "boolean",
             "default": false
         },
+        "poller_module_throttle.enable": {
+            "default": false,
+            "group": "poller",
+            "section": "poller_module_throttle",
+            "order": 0,
+            "type": "boolean"
+        },
+        "poller_module_throttle.redis_prefix": {
+            "default": "librenms:module_throttle",
+            "group": "poller",
+            "section": "poller_module_throttle",
+            "order": 1,
+            "type": "text"
+        },
+        "poller_module_throttle.intervals": {
+            "default": {
+                "vlans": 1800,
+                "stp": 1800,
+                "arp-table": 900,
+                "fdb-table": 900,
+                "entity-physical": 3600,
+                "entity-state": 1800,
+                "os": 3600,
+                "ports-poe": 900,
+                "packages": 3600,
+                "hr-mib": 900
+            },
+            "type": "array"
+        },
         "poller_modules.unix-agent": {
             "order": 420,
             "group": "poller",
@@ -6242,7 +6483,6 @@
         "poller_modules.customoid": {
             "default": true,
             "type": "boolean"
-
         },
         "poller_modules.bgp-peers": {
             "order": 30,
@@ -6529,7 +6769,7 @@
             "group": "webui",
             "section": "device",
             "order": 21,
-            "options":{
+            "options": {
                 "basic": "Basic",
                 "detail": "Details",
                 "arp": "ARP",
@@ -6542,7 +6782,7 @@
             "group": "webui",
             "section": "device",
             "order": 22,
-            "options":{
+            "options": {
                 "subnet": "Subnet",
                 "arp": "ARP"
             }
@@ -7097,6 +7337,68 @@
             "default": 2,
             "type": "integer"
         },
+        "snmp.adaptive.enable": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 30,
+            "type": "boolean",
+            "default": false
+        },
+        "snmp.adaptive.storage": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 31,
+            "type": "select",
+            "default": "cache",
+            "options": {
+                "cache": "Cache (Redis / default cache store)",
+                "attribs": "Database (devices_attribs)"
+            }
+        },
+        "snmp.adaptive.initial_max_repeaters": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 32,
+            "type": "integer",
+            "default": 25
+        },
+        "snmp.adaptive.min_max_repeaters": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 33,
+            "type": "integer",
+            "default": 5
+        },
+        "snmp.adaptive.max_max_repeaters": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 34,
+            "type": "integer",
+            "default": 50
+        },
+        "snmp.adaptive.min_timeout_ms": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 35,
+            "type": "integer",
+            "units": "ms",
+            "default": 1000
+        },
+        "snmp.adaptive.max_timeout_ms": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 36,
+            "type": "integer",
+            "units": "ms",
+            "default": 5000
+        },
+        "snmp.adaptive.rtt_multiplier": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 37,
+            "type": "float",
+            "default": 3.0
+        },
         "snmp.backend": {
             "group": "poller",
             "section": "snmp",
@@ -7199,37 +7501,37 @@
             "section": "sso",
             "order": 0
         },
-        "sso.descr_attr":{
+        "sso.descr_attr": {
             "type": "text",
             "group": "auth",
             "section": "sso",
             "order": 1
         },
-        "sso.email_attr":{
+        "sso.email_attr": {
             "type": "text",
             "group": "auth",
             "section": "sso",
             "order": 2
         },
-        "sso.group_attr":{
+        "sso.group_attr": {
             "type": "text",
             "group": "auth",
             "section": "sso",
             "order": 3
         },
-        "sso.group_delimiter":{
+        "sso.group_delimiter": {
             "type": "text",
             "group": "auth",
             "section": "sso",
             "order": 4
         },
-        "sso.group_filter":{
+        "sso.group_filter": {
             "type": "text",
             "group": "auth",
             "section": "sso",
             "order": 5
         },
-        "sso.group_level_map":{
+        "sso.group_level_map": {
             "default": {},
             "type": "group-role-map",
             "group": "auth",
@@ -7256,13 +7558,13 @@
             "section": "sso",
             "order": 7
         },
-        "sso.level_attr":{
+        "sso.level_attr": {
             "type": "text",
             "group": "auth",
             "section": "sso",
             "order": 8
         },
-        "sso.mode":{
+        "sso.mode": {
             "default": "env",
             "type": "select",
             "options": {
@@ -7273,27 +7575,27 @@
             "section": "sso",
             "order": 9
         },
-        "sso.realname_attr":{
+        "sso.realname_attr": {
             "type": "text",
             "group": "auth",
             "section": "sso",
             "order": 10
         },
-        "sso.static_level":{
+        "sso.static_level": {
             "type": "integer",
             "group": "auth",
             "section": "sso",
             "order": 11
         },
-        "sso.trusted_proxies":{
+        "sso.trusted_proxies": {
             "default": [],
             "type": "array",
             "group": "auth",
             "section": "sso",
             "validate": {
-                 "value": "array",
-                 "value.*": "string"
-             },
+                "value": "array",
+                "value.*": "string"
+            },
             "order": 12
         },
         "sso.update_users": {
@@ -7366,7 +7668,9 @@
             "type": "boolean"
         },
         "transit_descr": {
-            "default": ["transit"],
+            "default": [
+                "transit"
+            ],
             "type": "array",
             "group": "webui",
             "section": "port-descr",
@@ -7464,7 +7768,15 @@
             }
         },
         "update_on_days": {
-            "default": ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"],
+            "default": [
+                "monday",
+                "tuesday",
+                "wednesday",
+                "thursday",
+                "friday",
+                "saturday",
+                "sunday"
+            ],
             "type": "array",
             "options": {
                 "monday": "Monday",
@@ -7734,6 +8046,80 @@
             "section": "smokeping",
             "order": 3,
             "type": "text"
+        },
+        "snmp.zero_mib_numeric": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 25,
+            "type": "boolean",
+            "default": false
+        },
+        "fast_ping.enable": {
+            "default": false,
+            "group": "poller",
+            "section": "ping",
+            "order": 10,
+            "type": "boolean"
+        },
+        "fast_ping.skip_snmp_when_down": {
+            "default": true,
+            "group": "poller",
+            "section": "ping",
+            "order": 11,
+            "type": "boolean"
+        },
+        "fast_ping.stale_seconds": {
+            "default": 45,
+            "units": "seconds",
+            "group": "poller",
+            "section": "ping",
+            "order": 12,
+            "type": "integer"
+        },
+        "fast_ping.redis_prefix": {
+            "default": "librenms:fastping",
+            "group": "poller",
+            "section": "ping",
+            "order": 13,
+            "type": "text"
+        },
+        "fast_ping.interval_secs": {
+            "group": "poller",
+            "section": "ping",
+            "type": "integer",
+            "default": 15,
+            "units": "seconds",
+            "order": 23
+        },
+        "fast_ping.count": {
+            "group": "poller",
+            "section": "ping",
+            "type": "integer",
+            "default": 3,
+            "order": 33
+        },
+        "fast_ping.timeout_ms": {
+            "group": "poller",
+            "section": "ping",
+            "type": "integer",
+            "default": 1000,
+            "units": "ms",
+            "order": 43
+        },
+        "fast_ping.inter_round_delay_ms": {
+            "group": "poller",
+            "section": "ping",
+            "type": "integer",
+            "default": 50,
+            "units": "ms",
+            "order": 44
+        },
+        "fast_ping.write_victoriametrics": {
+            "group": "poller",
+            "section": "ping",
+            "type": "boolean",
+            "default": false,
+            "order": 45
         }
     }
 }

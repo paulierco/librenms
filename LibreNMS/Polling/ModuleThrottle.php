@@ -1,0 +1,200 @@
+<?php
+
+declare(strict_types=1);
+
+namespace LibreNMS\Polling;
+
+use App\Facades\LibrenmsConfig;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Redis;
+
+/**
+ * Tiered & event-driven poller module throttling (opt-in, fail-open).
+ *
+ * Allows slow-changing poller modules (such as `vlans`, `stp`, `arp-table`, `fdb-table`,
+ * `entity-physical`, `os`, `ports-poe`, `packages`) to run on longer intervals (e.g. 15–60 min)
+ * while high-frequency telemetry (`ports`, `processors`, `mempools`, `sensors`) continues on
+ * every poll cycle.
+ *
+ * Manual polls (`lnms device:poll -m <module>`) and event-driven refresh triggers
+ * (`triggerDeviceRefresh()`, e.g. on `sysUpTime` reset or interface-count change) always
+ * bypass throttling immediately.
+ */
+final class ModuleThrottle
+{
+    /** @var array<string, int> */
+    public const array DEFAULT_INTERVALS = [
+        'vlans' => 1800,
+        'stp' => 1800,
+        'arp-table' => 900,
+        'fdb-table' => 900,
+        'entity-physical' => 3600,
+        'entity-state' => 1800,
+        'os' => 3600,
+        'ports-poe' => 900,
+        'packages' => 3600,
+        'hr-mib' => 900,
+    ];
+
+    /** @var (callable(string, string): mixed)|null */
+    private static $redisHashReader = null;
+
+    /** @var (callable(string, string, string, int): void)|null */
+    private static $redisHashWriter = null;
+
+    public static function isEnabled(): bool
+    {
+        return (bool) LibrenmsConfig::get('poller_module_throttle.enable', false);
+    }
+
+    /**
+     * Return the configured throttle interval in seconds for `$module`, or `0` if not throttled.
+     */
+    public static function intervalFor(string $module): int
+    {
+        if ($module === '' || $module === 'core') {
+            return 0;
+        }
+
+        $configured = LibrenmsConfig::get('poller_module_throttle.intervals', self::DEFAULT_INTERVALS);
+        if (! is_array($configured)) {
+            return 0;
+        }
+
+        if (! array_key_exists($module, $configured)) {
+            return 0;
+        }
+
+        return max(0, (int) $configured[$module]);
+    }
+
+    /**
+     * Determine whether `$module` can be skipped on `$deviceId` for this cycle.
+     *
+     * Always fail-open (returns `false`) when disabled, manually requested, unconfigured,
+     * invalidated by an event-driven refresh trigger, or when Redis is unreachable.
+     */
+    public static function shouldSkip(int $deviceId, string $module, bool $isManual = false, ?int $now = null): bool
+    {
+        if ($deviceId <= 0 || $isManual || ! self::isEnabled()) {
+            return false;
+        }
+
+        $interval = self::intervalFor($module);
+        if ($interval <= 0) {
+            return false;
+        }
+
+        $nowTs = $now ?? time();
+        $prefix = self::redisPrefix();
+
+        $lastTs = self::readTimestamp("{$prefix}:device:{$deviceId}:{$module}", 'ts');
+        if ($lastTs === null || $lastTs <= 0) {
+            return false;
+        }
+
+        // Event-driven refresh trigger (e.g. device reboot, ifNumber change, syslog/trap)
+        $forceTs = self::readTimestamp("{$prefix}:device:{$deviceId}:force", 'ts');
+        if ($forceTs !== null && $forceTs >= $lastTs) {
+            return false;
+        }
+
+        $age = $nowTs - $lastTs;
+
+        return $age >= 0 && $age < $interval;
+    }
+
+    /**
+     * Record a successful poll timestamp for `$module` on `$deviceId`.
+     */
+    public static function recordPolled(int $deviceId, string $module, ?int $now = null): void
+    {
+        if ($deviceId <= 0 || ! self::isEnabled()) {
+            return;
+        }
+
+        $interval = self::intervalFor($module);
+        if ($interval <= 0) {
+            return;
+        }
+
+        $nowTs = $now ?? time();
+        $prefix = self::redisPrefix();
+        $ttl = max($interval * 2, 3600);
+
+        self::writeHashField("{$prefix}:device:{$deviceId}:{$module}", 'ts', (string) $nowTs, $ttl);
+    }
+
+    /**
+     * Force all throttled modules on `$deviceId` to re-poll on the very next cycle
+     * (e.g. after a device reboot, interface table change, or real-time syslog/trap event).
+     */
+    public static function triggerDeviceRefresh(int $deviceId, ?int $now = null): void
+    {
+        if ($deviceId <= 0) {
+            return;
+        }
+
+        $nowTs = $now ?? time();
+        $prefix = self::redisPrefix();
+
+        self::writeHashField("{$prefix}:device:{$deviceId}:force", 'ts', (string) $nowTs, 86400);
+    }
+
+    /**
+     * Test hook to inject fake Redis hash reader/writer closures.
+     *
+     * @param  (callable(string, string): mixed)|null  $reader
+     * @param  (callable(string, string, string, int): void)|null  $writer
+     */
+    public static function setTestHooks(?callable $reader = null, ?callable $writer = null): void
+    {
+        self::$redisHashReader = $reader;
+        self::$redisHashWriter = $writer;
+    }
+
+    private static function redisPrefix(): string
+    {
+        $prefix = trim((string) LibrenmsConfig::get('poller_module_throttle.redis_prefix', 'librenms:module_throttle'));
+
+        return rtrim($prefix !== '' ? $prefix : 'librenms:module_throttle', ':');
+    }
+
+    private static function readTimestamp(string $key, string $field): ?int
+    {
+        try {
+            $raw = self::$redisHashReader !== null
+                ? (self::$redisHashReader)($key, $field)
+                : Redis::connection()->hGet($key, $field);
+
+            if ($raw === null || $raw === false || $raw === '') {
+                return null;
+            }
+
+            if (is_numeric($raw)) {
+                return (int) $raw;
+            }
+        } catch (\Throwable $throwable) {
+            Log::debug('ModuleThrottle Redis read failed (failing open): ' . $throwable->getMessage());
+        }
+
+        return null;
+    }
+
+    private static function writeHashField(string $key, string $field, string $value, int $ttl): void
+    {
+        try {
+            if (self::$redisHashWriter !== null) {
+                (self::$redisHashWriter)($key, $field, $value, $ttl);
+
+                return;
+            }
+
+            $conn = Redis::connection();
+            $conn->hSet($key, $field, $value);
+            $conn->expire($key, $ttl);
+        } catch (\Throwable $throwable) {
+            Log::debug('ModuleThrottle Redis write failed: ' . $throwable->getMessage());
+        }
+    }
+}

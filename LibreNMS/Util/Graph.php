@@ -66,6 +66,10 @@ class Graph
         $params = new GraphParameters(is_string($vars) ? Url::parseLegacyPathVars($vars) : $vars);
 
         try {
+            if (($vmImage = VictoriaMetricsGraph::tryRender($params)) instanceof GraphImage) {
+                return $vmImage;
+            }
+
             return app(GraphAccess::class)->trusted(fn () => app(GraphFactory::class)->graphFor($params)->render());
         } catch (GraphException $graphException) {
             if (Debug::isEnabled()) {
