@@ -67,10 +67,11 @@ class VictoriaMetricsGraph
                     'step' => $step,
                 ]);
                 if ($resp->failed()) {
-                    continue;
+                    return null;
                 }
                 $json = $resp->json();
                 $results = $json['data']['result'] ?? [];
+                $addedForQuery = false;
                 foreach ($results as $rIdx => $r) {
                     $pts = [];
                     foreach ($r['values'] ?? [] as $pair) {
@@ -79,6 +80,7 @@ class VictoriaMetricsGraph
                         }
                     }
                     if ($pts !== []) {
+                        $addedForQuery = true;
                         $label = self::resolveSeriesLabel($q['label'], $r['metric'] ?? [], count($results) > 1);
                         $color = count($results) > 1 ? self::paletteColor($rIdx) : $q['color'];
                         $seriesList[] = [
@@ -87,6 +89,9 @@ class VictoriaMetricsGraph
                             'points' => $pts,
                         ];
                     }
+                }
+                if (! $addedForQuery) {
+                    return null;
                 }
             } catch (\Throwable) {
                 return null;
@@ -135,7 +140,8 @@ class VictoriaMetricsGraph
 
         $rawSeries = [];
         $allTimestamps = [];
-        $earliestTs = null;
+        $worstEarliestTs = null;
+        $worstLatestTs = null;
 
         foreach ($spec['queries'] as $idx => $q) {
             $headers = $token !== '' ? ['Authorization' => 'Token ' . $token] : [];
@@ -147,23 +153,36 @@ class VictoriaMetricsGraph
                     'step' => $step,
                 ]);
                 if ($resp->failed()) {
-                    continue;
+                    return null;
                 }
                 $json = $resp->json();
                 $results = $json['data']['result'] ?? [];
+                $addedForQuery = false;
                 foreach ($results as $rIdx => $r) {
                     $map = [];
+                    $sEarliest = null;
+                    $sLatest = null;
                     foreach ($r['values'] ?? [] as $pair) {
                         if (isset($pair[0], $pair[1]) && is_numeric($pair[1])) {
                             $ts = (int) round((float) $pair[0]);
                             $map[$ts] = (float) $pair[1];
                             $allTimestamps[$ts] = true;
-                            if ($earliestTs === null || $ts < $earliestTs) {
-                                $earliestTs = $ts;
+                            if ($sEarliest === null || $ts < $sEarliest) {
+                                $sEarliest = $ts;
+                            }
+                            if ($sLatest === null || $ts > $sLatest) {
+                                $sLatest = $ts;
                             }
                         }
                     }
-                    if ($map !== []) {
+                    if ($map !== [] && $sEarliest !== null && $sLatest !== null) {
+                        $addedForQuery = true;
+                        if ($worstEarliestTs === null || $sEarliest > $worstEarliestTs) {
+                            $worstEarliestTs = $sEarliest;
+                        }
+                        if ($worstLatestTs === null || $sLatest < $worstLatestTs) {
+                            $worstLatestTs = $sLatest;
+                        }
                         $label = self::resolveSeriesLabel($q['label'], $r['metric'] ?? [], count($results) > 1);
                         $color = count($results) > 1 ? self::paletteColor($rIdx) : $q['color'];
                         $rawSeries[] = [
@@ -175,17 +194,21 @@ class VictoriaMetricsGraph
                         ];
                     }
                 }
+                if (! $addedForQuery) {
+                    return null;
+                }
             } catch (\Throwable) {
                 return null;
             }
         }
 
-        if ($rawSeries === [] || $allTimestamps === [] || $earliestTs === null) {
+        if ($rawSeries === [] || $allTimestamps === [] || $worstEarliestTs === null || $worstLatestTs === null) {
             return null;
         }
 
-        // In auto mode, fail back to RRD when VictoriaMetrics doesn't cover the requested history window yet
-        if ($backend === 'auto' && $earliestTs > $start + (int) ($range * 0.25)) {
+        // In auto mode, fail back to RRD when VictoriaMetrics lacks start or recent/end coverage for the window
+        $maxGap = max(900, (int) ($range * 0.25));
+        if ($backend === 'auto' && ($worstEarliestTs > $start + $maxGap || $worstLatestTs < $end - $maxGap)) {
             return null;
         }
 

@@ -117,12 +117,14 @@ class VictoriaMetricsSeriesReader
         $rawMaps = [];
         /** @var array<int, true> $allTimestamps */
         $allTimestamps = [];
-        $earliestTs = null;
+        $worstEarliestTs = null;
+        $worstLatestTs = null;
 
         foreach ($queries as $key => $q) {
             $resp = $responses[$key] ?? null;
             if (! $resp instanceof Response || $resp->failed()) {
-                continue;
+                // Any failed query aborts VM rendering so the entire graph fails back cleanly to RRD
+                return null;
             }
             $json = $resp->json();
             $results = $json['data']['result'] ?? [];
@@ -134,27 +136,39 @@ class VictoriaMetricsSeriesReader
                 continue;
             }
             $map = [];
+            $seriesEarliest = null;
+            $seriesLatest = null;
             foreach ($values as $pair) {
                 if (isset($pair[0], $pair[1]) && is_numeric($pair[1])) {
                     $ts = (int) round((float) $pair[0]);
                     $map[$ts] = ((float) $pair[1] * $q['scale']) + $q['offset'];
                     $allTimestamps[$ts] = true;
-                    if ($earliestTs === null || $ts < $earliestTs) {
-                        $earliestTs = $ts;
+                    if ($seriesEarliest === null || $ts < $seriesEarliest) {
+                        $seriesEarliest = $ts;
+                    }
+                    if ($seriesLatest === null || $ts > $seriesLatest) {
+                        $seriesLatest = $ts;
                     }
                 }
             }
-            if ($map !== []) {
+            if ($map !== [] && $seriesEarliest !== null && $seriesLatest !== null) {
                 $rawMaps[$key] = $map;
+                if ($worstEarliestTs === null || $seriesEarliest > $worstEarliestTs) {
+                    $worstEarliestTs = $seriesEarliest;
+                }
+                if ($worstLatestTs === null || $seriesLatest < $worstLatestTs) {
+                    $worstLatestTs = $seriesLatest;
+                }
             }
         }
 
-        if ($rawMaps === [] || $allTimestamps === [] || $earliestTs === null) {
+        if ($rawMaps === [] || $allTimestamps === [] || $worstEarliestTs === null || $worstLatestTs === null) {
             return null;
         }
 
-        // In auto mode, fail back to RRD when VictoriaMetrics doesn't cover the requested window yet
-        if ($backend === 'auto' && $earliestTs > $start + (int) ($range * 0.25)) {
+        // In auto mode, fail back to RRD when any series lacks start or recent/end coverage for the window
+        $maxGap = max(900, (int) ($range * 0.25));
+        if ($backend === 'auto' && ($worstEarliestTs > $start + $maxGap || $worstLatestTs < $end - $maxGap)) {
             return null;
         }
 
@@ -181,14 +195,17 @@ class VictoriaMetricsSeriesReader
                 continue;
             }
 
-            // SeriesSum: sum already-resolved member series
+            // SeriesSum: require all member series so incomplete totals are never fabricated
             $memberKeys = [];
             foreach ($item->series as $member) {
                 if (isset($outSeries[$member])) {
                     $memberKeys[] = $member;
                 }
             }
-            if ($memberKeys === []) {
+            if ($memberKeys === [] || count($memberKeys) !== count($item->series)) {
+                if ($backend === 'auto') {
+                    return null;
+                }
                 continue;
             }
 
