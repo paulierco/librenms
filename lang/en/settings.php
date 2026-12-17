@@ -1045,6 +1045,18 @@ return [
                 'description' => 'Fast Ping Redis key prefix',
                 'help' => 'Must match [redis].key_prefix in librenms-fast-ping config.toml (default: librenms:fastping).',
             ],
+            'interval_secs' => [
+                'description' => 'Fast Ping sweep interval',
+                'help' => 'Interval in seconds between async ICMP sweeps when running ./lnms fast-ping:run (default: 15s).',
+            ],
+            'count' => [
+                'description' => 'Fast Ping ICMP probes per device',
+                'help' => 'Number of ICMP echo requests sent per device on each sweep (default: 3).',
+            ],
+            'timeout_ms' => [
+                'description' => 'Fast Ping reply timeout',
+                'help' => 'Wait window in milliseconds after the final probe for ICMP replies (default: 1000 ms).',
+            ],
         ],
         'fping_options' => [
             'count' => [

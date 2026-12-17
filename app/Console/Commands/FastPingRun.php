@@ -21,18 +21,18 @@ class FastPingRun extends LnmsCommand
     public function __construct()
     {
         parent::__construct();
-        $this->addOption('interval', 'i', InputOption::VALUE_REQUIRED, 'Sweep interval in seconds', '15');
-        $this->addOption('count', 'c', InputOption::VALUE_REQUIRED, 'ICMP echo probes per device', '3');
-        $this->addOption('timeout-ms', 't', InputOption::VALUE_REQUIRED, 'ICMP reply timeout in milliseconds', '1000');
+        $this->addOption('interval', 'i', InputOption::VALUE_REQUIRED, 'Sweep interval in seconds (defaults to fast_ping.interval_secs)');
+        $this->addOption('count', 'c', InputOption::VALUE_REQUIRED, 'ICMP echo probes per device (defaults to fast_ping.count)');
+        $this->addOption('timeout-ms', 't', InputOption::VALUE_REQUIRED, 'ICMP reply timeout in milliseconds (defaults to fast_ping.timeout_ms)');
         $this->addOption('poller-group', 'g', InputOption::VALUE_REQUIRED, 'Comma-separated poller group IDs');
         $this->addOption('once', null, InputOption::VALUE_NONE, 'Run a single ICMP sweep and exit');
     }
 
     public function handle(): int
     {
-        $interval = max(1, (int) $this->option('interval'));
-        $count = max(1, (int) $this->option('count'));
-        $timeoutMs = max(100, (int) $this->option('timeout-ms'));
+        $interval = max(1, (int) ($this->option('interval') ?? LibrenmsConfig::get('fast_ping.interval_secs', 15)));
+        $count = max(1, (int) ($this->option('count') ?? LibrenmsConfig::get('fast_ping.count', 3)));
+        $timeoutMs = max(100, (int) ($this->option('timeout-ms') ?? LibrenmsConfig::get('fast_ping.timeout_ms', 1000)));
         $runOnce = (bool) $this->option('once');
         $pollerGroups = self::parsePollerGroups((string) ($this->option('poller-group') ?? LibrenmsConfig::get('distributed_poller_group', '')));
 
