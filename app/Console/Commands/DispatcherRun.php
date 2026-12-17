@@ -139,6 +139,54 @@ class DispatcherRun extends LnmsCommand
         /** @var list<int> $servicesQueue */
         $servicesQueue = [];
 
+        $emitClusterHealth = static function (float $ts) use (
+            &$lastClusterCheckin,
+            &$pollQueue,
+            &$discoverQueue,
+            &$servicesQueue,
+            &$intervalDevices,
+            &$intervalSeconds,
+            $nodeId,
+            $pollerName,
+            $pollerGroups,
+            $lock,
+            $pollerEnabled,
+            $pollerWorkers,
+            $pollerFreq,
+            $discoveryEnabled,
+            $discoveryWorkers,
+            $discoveryFreq,
+            $servicesEnabled,
+            $servicesWorkers,
+            $servicesFreq,
+            $alertingEnabled,
+            $alertingFreq,
+            $billingEnabled,
+            $billingPollFreq,
+            $pingEnabled,
+            $pingFreq,
+        ): void {
+            $lastClusterCheckin = $ts;
+            self::reportClusterHealth(
+                nodeId: $nodeId,
+                pollerName: $pollerName,
+                pollerGroups: $pollerGroups,
+                lock: $lock,
+                stats: [
+                    'poller' => ['depth' => count($pollQueue), 'devices' => $intervalDevices['poller'], 'worker_seconds' => $intervalSeconds['poller'], 'workers' => $pollerEnabled ? $pollerWorkers : 0, 'frequency' => $pollerFreq],
+                    'discovery' => ['depth' => count($discoverQueue), 'devices' => $intervalDevices['discovery'], 'worker_seconds' => $intervalSeconds['discovery'], 'workers' => $discoveryEnabled ? $discoveryWorkers : 0, 'frequency' => $discoveryFreq],
+                    'services' => ['depth' => count($servicesQueue), 'devices' => $intervalDevices['services'], 'worker_seconds' => $intervalSeconds['services'], 'workers' => $servicesEnabled ? $servicesWorkers : 0, 'frequency' => $servicesFreq],
+                    'alerting' => ['depth' => 0, 'devices' => $intervalDevices['alerting'], 'worker_seconds' => $intervalSeconds['alerting'], 'workers' => $alertingEnabled ? 1 : 0, 'frequency' => $alertingFreq],
+                    'billing' => ['depth' => 0, 'devices' => $intervalDevices['billing'], 'worker_seconds' => $intervalSeconds['billing'], 'workers' => $billingEnabled ? 2 : 0, 'frequency' => $billingPollFreq],
+                    'ping' => ['depth' => 0, 'devices' => $intervalDevices['ping'], 'worker_seconds' => $intervalSeconds['ping'], 'workers' => $pingEnabled ? 1 : 0, 'frequency' => $pingFreq],
+                ],
+            );
+            foreach (array_keys($intervalDevices) as $k) {
+                $intervalDevices[$k] = 0;
+                $intervalSeconds[$k] = 0.0;
+            }
+        };
+
         while ($running) {
             $now = microtime(true);
 
@@ -147,6 +195,11 @@ class DispatcherRun extends LnmsCommand
             // guarantee each device is polled at most once per cycle across all nodes.
             $currentBucket = intdiv((int) $now, $pollerFreq);
             if ($pollerEnabled && ($runOnce ? $lastPollBucket === -1 : $currentBucket !== $lastPollBucket)) {
+                // Report end-of-cycle cluster health right at the cycle boundary (:00)
+                // before queuing the next cycle so Devices Pending reflects real overruns.
+                if (! $runOnce && $lastPollBucket !== -1) {
+                    $emitClusterHealth($now);
+                }
                 $lastPollBucket = $currentBucket;
                 $pollQueue = self::fetchDueDeviceIds($pollerGroups, 0, orderLongestFirst: ! $runOnce);
                 if ($pollQueue !== []) {
@@ -259,26 +312,9 @@ class DispatcherRun extends LnmsCommand
                 }
             }
 
-            if (! $runOnce && ($now - $lastClusterCheckin) >= 60.0) {
-                $lastClusterCheckin = $now;
-                self::reportClusterHealth(
-                    nodeId: $nodeId,
-                    pollerName: $pollerName,
-                    pollerGroups: $pollerGroups,
-                    lock: $lock,
-                    stats: [
-                        'poller' => ['depth' => count($pollQueue), 'devices' => $intervalDevices['poller'], 'worker_seconds' => $intervalSeconds['poller'], 'workers' => $pollerEnabled ? $pollerWorkers : 0, 'frequency' => $pollerFreq],
-                        'discovery' => ['depth' => count($discoverQueue), 'devices' => $intervalDevices['discovery'], 'worker_seconds' => $intervalSeconds['discovery'], 'workers' => $discoveryEnabled ? $discoveryWorkers : 0, 'frequency' => $discoveryFreq],
-                        'services' => ['depth' => count($servicesQueue), 'devices' => $intervalDevices['services'], 'worker_seconds' => $intervalSeconds['services'], 'workers' => $servicesEnabled ? $servicesWorkers : 0, 'frequency' => $servicesFreq],
-                        'alerting' => ['depth' => 0, 'devices' => $intervalDevices['alerting'], 'worker_seconds' => $intervalSeconds['alerting'], 'workers' => $alertingEnabled ? 1 : 0, 'frequency' => $alertingFreq],
-                        'billing' => ['depth' => 0, 'devices' => $intervalDevices['billing'], 'worker_seconds' => $intervalSeconds['billing'], 'workers' => $billingEnabled ? 2 : 0, 'frequency' => $billingPollFreq],
-                        'ping' => ['depth' => 0, 'devices' => $intervalDevices['ping'], 'worker_seconds' => $intervalSeconds['ping'], 'workers' => $pingEnabled ? 1 : 0, 'frequency' => $pingFreq],
-                    ],
-                );
-                foreach (array_keys($intervalDevices) as $k) {
-                    $intervalDevices[$k] = 0;
-                    $intervalSeconds[$k] = 0.0;
-                }
+            $fallbackCheckinSecs = $pollerFreq <= 60 ? 75.0 : 60.0;
+            if (! $runOnce && ($lastClusterCheckin === 0.0 || ($now - $lastClusterCheckin) >= $fallbackCheckinSecs)) {
+                $emitClusterHealth($now);
             }
 
             if ($runOnce && $pollQueue === [] && $pollerPool->activeCount() === 0) {
