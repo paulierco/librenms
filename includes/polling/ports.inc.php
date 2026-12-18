@@ -871,8 +871,7 @@ foreach ($ports as $port) {
             'port_id' => (int) $port_id,
             'device_id' => (int) $device['device_id'],
             'oper_status' => (string) ($this_port['ifOperStatus'] ?? 'unknown'),
-            'in_rate' => (float) ($this_port['ifInOctets_rate'] ?? 0),
-            'out_rate' => (float) ($this_port['ifOutOctets_rate'] ?? 0),
+            'has_traffic' => ((int) ($port['update']['ifInOctets_delta'] ?? 0) > 0) || ((int) ($port['update']['ifOutOctets_delta'] ?? 0) > 0),
         ];
     }
 
