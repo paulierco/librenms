@@ -33,6 +33,13 @@
                 </li>
             </ul>
 
+            @if(! empty($backendError))
+                <div class="alert alert-warning">
+                    <i class="fa fa-exclamation-triangle fa-fw"></i>
+                    <strong>{{ __('Metrics backend unavailable:') }}</strong> {{ $backendError }}
+                </div>
+            @endif
+
             {{-- TAB 1: UNIFIED SWITCH PORT MAPPER --}}
             @if($tab === 'mapper')
                 <div class="panel panel-default">

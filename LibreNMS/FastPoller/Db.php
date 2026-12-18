@@ -559,8 +559,17 @@ final class Db
             // Optional table; leave storage offload inactive
         }
 
-        // Load IPv4 global-context BGP peers for StorageBgpOffload (IPv6 or VRF-context devices stay on PHP)
+        // Load IPv4 global-context BGP peers for StorageBgpOffload (IPv6, VRF-context, or CBGP address-family devices stay on PHP)
         try {
+            $cbgpDevices = [];
+            try {
+                foreach ($this->pdo->query('SELECT DISTINCT device_id FROM bgpPeers_cbgp') ?: [] as $cr) {
+                    $cbgpDevices[(int) $cr['device_id']] = true;
+                }
+            } catch (\Throwable) {
+                // Optional table
+            }
+
             $bgpStmt = $this->pdo->prepare(
                 'SELECT t.bgpPeer_id, t.device_id, t.bgpPeerIdentifier, t.context_name, t.vrf_id '
                 . 'FROM bgpPeers t' . $filterSql
@@ -569,6 +578,10 @@ final class Db
             while ($r = $bgpStmt->fetch()) {
                 $did = (int) $r['device_id'];
                 if (! isset($devices[$did])) {
+                    continue;
+                }
+                if (isset($cbgpDevices[$did])) {
+                    $devices[$did]['bgp_complete'] = false;
                     continue;
                 }
                 $peerIp = trim((string) ($r['bgpPeerIdentifier'] ?? ''));
@@ -877,37 +890,88 @@ final class Db
         if ($bgpUpdates !== []) {
             usort($bgpUpdates, fn (array $a, array $b): int => $a['bgpPeer_id'] <=> $b['bgpPeer_id']);
             foreach (array_chunk($bgpUpdates, $safeBatch) as $chunk) {
-                $written += $this->withRetry(function () use ($chunk): int {
-                    $union = [];
-                    $params = [];
-                    foreach ($chunk as $i => $u) {
-                        $union[] = $i === 0
-                            ? 'SELECT CAST(? AS UNSIGNED) AS bgpPeer_id, CAST(? AS CHAR(32)) AS bgpPeerState, CAST(? AS CHAR(32)) AS bgpPeerAdminStatus, '
-                              . 'CAST(? AS UNSIGNED) AS bgpPeerInUpdates, CAST(? AS UNSIGNED) AS bgpPeerOutUpdates, '
-                              . 'CAST(? AS UNSIGNED) AS bgpPeerInTotalMessages, CAST(? AS UNSIGNED) AS bgpPeerOutTotalMessages, '
-                              . 'CAST(? AS UNSIGNED) AS bgpPeerFsmEstablishedTime'
-                            : 'SELECT ?, ?, ?, ?, ?, ?, ?, ?';
-                        array_push(
-                            $params,
-                            $u['bgpPeer_id'],
-                            $u['bgpPeerState'],
-                            $u['bgpPeerAdminStatus'],
-                            $u['bgpPeerInUpdates'],
-                            $u['bgpPeerOutUpdates'],
-                            $u['bgpPeerInTotalMessages'],
-                            $u['bgpPeerOutTotalMessages'],
-                            $u['bgpPeerFsmEstablishedTime'],
-                        );
-                    }
-                    $sql = 'UPDATE bgpPeers b INNER JOIN (' . implode(' UNION ALL ', $union) . ') v ON b.bgpPeer_id = v.bgpPeer_id '
-                         . 'SET b.bgpPeerState = v.bgpPeerState, b.bgpPeerAdminStatus = v.bgpPeerAdminStatus, '
-                         . 'b.bgpPeerInUpdates = v.bgpPeerInUpdates, b.bgpPeerOutUpdates = v.bgpPeerOutUpdates, '
-                         . 'b.bgpPeerInTotalMessages = v.bgpPeerInTotalMessages, b.bgpPeerOutTotalMessages = v.bgpPeerOutTotalMessages, '
-                         . 'b.bgpPeerFsmEstablishedTime = v.bgpPeerFsmEstablishedTime';
-                    $stmt = $this->pdo->prepare($sql);
-                    $stmt->execute($params);
+                $written += $this->withRetry(function () use ($chunk, $emitEventlog): int {
+                    $this->pdo->beginTransaction();
+                    try {
+                        $events = [];
+                        if ($emitEventlog) {
+                            $ids = array_map(static fn (array $u): int => (int) $u['bgpPeer_id'], $chunk);
+                            $ph = implode(',', array_fill(0, count($ids), '?'));
+                            $lockStmt = $this->pdo->prepare(
+                                "SELECT bgpPeer_id, device_id, bgpPeerIdentifier, bgpPeerState, bgpPeerFsmEstablishedTime FROM bgpPeers WHERE bgpPeer_id IN ({$ph}) FOR UPDATE"
+                            );
+                            $lockStmt->execute($ids);
+                            $curById = [];
+                            while ($row = $lockStmt->fetch()) {
+                                $curById[(int) $row['bgpPeer_id']] = $row;
+                            }
+                            foreach ($chunk as $u) {
+                                $cur = $curById[(int) $u['bgpPeer_id']] ?? null;
+                                if ($cur === null) {
+                                    continue;
+                                }
+                                $oldState = (string) ($cur['bgpPeerState'] ?? '');
+                                $newState = (string) $u['bgpPeerState'];
+                                $oldEst = (int) ($cur['bgpPeerFsmEstablishedTime'] ?? 0);
+                                $newEst = (int) $u['bgpPeerFsmEstablishedTime'];
+                                $peerIp = (string) ($cur['bgpPeerIdentifier'] ?? '');
+                                $did = (int) $cur['device_id'];
+                                if ($oldState !== '' && $oldState !== $newState) {
+                                    $sev = $newState === 'established' ? 1 : 4;
+                                    $events[] = [$did, "BGP Session {$peerIp}: {$oldState} -> {$newState}", 'bgpPeer', (string) $u['bgpPeer_id'], $sev];
+                                } elseif ($newState === 'established' && $oldEst > 0 && $newEst < $oldEst) {
+                                    $events[] = [$did, "BGP Session {$peerIp} flapped (established time reset {$oldEst}s -> {$newEst}s)", 'bgpPeer', (string) $u['bgpPeer_id'], 4];
+                                }
+                            }
+                        }
 
-                    return count($chunk);
+                        $union = [];
+                        $params = [];
+                        foreach ($chunk as $i => $u) {
+                            $union[] = $i === 0
+                                ? 'SELECT CAST(? AS UNSIGNED) AS bgpPeer_id, CAST(? AS CHAR(32)) AS bgpPeerState, CAST(? AS CHAR(32)) AS bgpPeerAdminStatus, '
+                                  . 'CAST(? AS UNSIGNED) AS bgpPeerInUpdates, CAST(? AS UNSIGNED) AS bgpPeerOutUpdates, '
+                                  . 'CAST(? AS UNSIGNED) AS bgpPeerInTotalMessages, CAST(? AS UNSIGNED) AS bgpPeerOutTotalMessages, '
+                                  . 'CAST(? AS UNSIGNED) AS bgpPeerFsmEstablishedTime'
+                                : 'SELECT ?, ?, ?, ?, ?, ?, ?, ?';
+                            array_push(
+                                $params,
+                                $u['bgpPeer_id'],
+                                $u['bgpPeerState'],
+                                $u['bgpPeerAdminStatus'],
+                                $u['bgpPeerInUpdates'],
+                                $u['bgpPeerOutUpdates'],
+                                $u['bgpPeerInTotalMessages'],
+                                $u['bgpPeerOutTotalMessages'],
+                                $u['bgpPeerFsmEstablishedTime'],
+                            );
+                        }
+                        $sql = 'UPDATE bgpPeers b INNER JOIN (' . implode(' UNION ALL ', $union) . ') v ON b.bgpPeer_id = v.bgpPeer_id '
+                             . 'SET b.bgpPeerState = v.bgpPeerState, b.bgpPeerAdminStatus = v.bgpPeerAdminStatus, '
+                             . 'b.bgpPeerInUpdates = v.bgpPeerInUpdates, b.bgpPeerOutUpdates = v.bgpPeerOutUpdates, '
+                             . 'b.bgpPeerInTotalMessages = v.bgpPeerInTotalMessages, b.bgpPeerOutTotalMessages = v.bgpPeerOutTotalMessages, '
+                             . 'b.bgpPeerFsmEstablishedTime = v.bgpPeerFsmEstablishedTime';
+                        $stmt = $this->pdo->prepare($sql);
+                        $stmt->execute($params);
+
+                        if ($events !== []) {
+                            $evStmt = $this->pdo->prepare(
+                                'INSERT INTO eventlog (device_id, datetime, message, type, reference, username, severity) VALUES (?, NOW(), ?, ?, ?, "", ?)'
+                            );
+                            foreach ($events as $ev) {
+                                $evStmt->execute($ev);
+                            }
+                        }
+
+                        $this->pdo->commit();
+
+                        return count($chunk);
+                    } catch (\Throwable $e) {
+                        if ($this->pdo->inTransaction()) {
+                            $this->pdo->rollBack();
+                        }
+                        throw $e;
+                    }
                 });
             }
         }

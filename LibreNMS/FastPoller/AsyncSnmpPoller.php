@@ -563,7 +563,7 @@ final class AsyncSnmpPoller
                         if ($rrdOnlyExisting && ! is_file("{$rrdDir}/{$rel}")) {
                             $missingBgpRrds++;
                         } else {
-                            $devBgpRrd[] = "UPDATE {$rel} {$devTs}:{$computed['bgpPeerOutUpdates']}:{$computed['bgpPeerInUpdates']}";
+                            $devBgpRrd[] = "UPDATE {$rel} {$devTs}:{$computed['bgpPeerOutUpdates']}:{$computed['bgpPeerInUpdates']}:{$computed['bgpPeerOutTotalMessages']}:{$computed['bgpPeerInTotalMessages']}:{$computed['bgpPeerFsmEstablishedTime']}";
                         }
                     }
                     if ($tsdbEnabled) {

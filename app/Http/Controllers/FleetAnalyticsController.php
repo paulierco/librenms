@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Http\Controllers;
 
+use App\Models\Device;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\View\View;
@@ -36,33 +37,67 @@ class FleetAnalyticsController extends Controller
         $zThreshold = max(0.5, min(20.0, (float) $request->query('z', '3.0')));
         $limit = max(1, min(200, (int) $request->query('limit', '50')));
 
+        // Scope results to devices the authenticated user has permission to view
+        $user = $request->user();
+        $allowedDeviceIds = null;
+        $allowedHostnames = null;
+        if ($user !== null && ! $user->hasGlobalRead()) {
+            $permitted = Device::hasAccess($user)->get(['device_id', 'hostname']);
+            $allowedDeviceIds = $permitted->pluck('device_id')->map(static fn (mixed $id): int => (int) $id)->values()->all();
+            $allowedHostnames = array_fill_keys(
+                $permitted->pluck('hostname')->map(static fn (mixed $h): string => (string) $h)->all(),
+                true
+            );
+        }
+
         $mapperResult = ['query_type' => 'empty', 'ports' => [], 'mac_history' => []];
         $unusedPorts = [];
         $reportRows = [];
         $anomalyRows = [];
+        $backendError = null;
 
         if ($tab === 'mapper' && $query !== '') {
-            $mapperResult = PortActivityTracker::searchSwitchPorts($query, $limit);
+            $mapperResult = PortActivityTracker::searchSwitchPorts($query, $limit, $allowedDeviceIds);
         } elseif ($tab === 'unused') {
-            $unusedPorts = PortActivityTracker::unusedPorts($days, null, $limit);
+            $unusedPorts = PortActivityTracker::unusedPorts($days, null, $limit, $allowedDeviceIds);
         } elseif ($tab === 'reports') {
+            $fetchLimit = $allowedHostnames !== null ? min(500, $limit * 4) : $limit;
             $reportRows = match ($reportType) {
-                'error-hotspots' => VictoriaMetricsAnalytics::errorHotspots($window, $limit),
-                'worst-latency' => VictoriaMetricsAnalytics::worstLatency($window, $limit),
-                'packet-loss' => VictoriaMetricsAnalytics::packetLossHotspots($window, $limit),
-                default => VictoriaMetricsAnalytics::topTraffic($window, $limit),
+                'error-hotspots' => VictoriaMetricsAnalytics::errorHotspots($window, $fetchLimit),
+                'worst-latency' => VictoriaMetricsAnalytics::worstLatency($window, $fetchLimit),
+                'packet-loss' => VictoriaMetricsAnalytics::packetLossHotspots($window, $fetchLimit),
+                default => VictoriaMetricsAnalytics::topTraffic($window, $fetchLimit),
             };
+            $backendError = VictoriaMetricsAnalytics::lastError();
+            if ($allowedHostnames !== null) {
+                $reportRows = array_slice(
+                    array_values(array_filter($reportRows, static fn (array $r): bool => isset($allowedHostnames[$r['hostname']]))),
+                    0,
+                    $limit
+                );
+            }
         } elseif ($tab === 'anomalies' && class_exists(VictoriaMetricsAnomalyDetector::class)) {
+            $fetchLimit = $allowedHostnames !== null ? min(500, $limit * 4) : $limit;
             $anomalyRows = match ($anomalyType) {
-                'latency' => VictoriaMetricsAnomalyDetector::detectLatencyAnomalies($baseline, $zThreshold, $limit),
-                'cpu' => VictoriaMetricsAnomalyDetector::detectCpuAnomalies($baseline, $zThreshold, $limit),
-                default => VictoriaMetricsAnomalyDetector::detectTrafficAnomalies($baseline, $zThreshold, $limit),
+                'latency' => VictoriaMetricsAnomalyDetector::detectLatencyAnomalies($baseline, $zThreshold, $fetchLimit),
+                'cpu' => VictoriaMetricsAnomalyDetector::detectCpuAnomalies($baseline, $zThreshold, $fetchLimit),
+                default => VictoriaMetricsAnomalyDetector::detectTrafficAnomalies($baseline, $zThreshold, $fetchLimit),
             };
+            $backendError = VictoriaMetricsAnomalyDetector::lastError();
+            if ($allowedHostnames !== null) {
+                $anomalyRows = array_slice(
+                    array_values(array_filter($anomalyRows, static fn (array $r): bool => isset($allowedHostnames[$r['hostname']]))),
+                    0,
+                    $limit
+                );
+            }
         }
 
         if ($request->query('format') === 'json') {
             return response()->json([
                 'tab' => $tab,
+                'status' => $backendError !== null ? 'error' : 'ok',
+                'error' => $backendError,
                 'mapper' => $mapperResult,
                 'unused' => $unusedPorts,
                 'reports' => $reportRows,
@@ -80,6 +115,7 @@ class FleetAnalyticsController extends Controller
             'baseline' => $baseline,
             'zThreshold' => $zThreshold,
             'limit' => $limit,
+            'backendError' => $backendError,
             'mapperResult' => $mapperResult,
             'unusedPorts' => $unusedPorts,
             'reportRows' => $reportRows,

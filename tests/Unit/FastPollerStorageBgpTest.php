@@ -44,6 +44,20 @@ final class FastPollerStorageBgpTest extends TestCase
         $this->assertSame(1_024_000, $row['storage_used']);
         $this->assertSame(3_072_000, $row['storage_free']);
         $this->assertSame(25, $row['storage_perc']);
+
+        // -1 sentinel must be treated as unknown (null), never as 100% capacity
+        $sentinel = StorageBgpOffload::computeStorageRow($storages[0], [
+            '.1.3.6.1.2.1.25.2.3.1.5.1' => 26_214_400, // 100 GiB in 4096-byte units
+            '.1.3.6.1.2.1.25.2.3.1.6.1' => -1,
+        ]);
+        $this->assertNull($sentinel);
+
+        // Impossible wrapped value (> capacity) must also be rejected
+        $impossibleWrap = StorageBgpOffload::computeStorageRow($storages[0], [
+            '.1.3.6.1.2.1.25.2.3.1.5.1' => 26_214_400,
+            '.1.3.6.1.2.1.25.2.3.1.6.1' => -10,
+        ]);
+        $this->assertNull($impossibleWrap);
     }
 
     public function test_bgp_peer_oids_decoding_and_tsdb_line(): void

@@ -240,8 +240,11 @@ final class FastPollerRunner
                     }
                 }
 
-                // 3. Publish Redis skip markers ONLY after all configured sinks succeed
-                if ($hasTimeSeriesSink && $rrdOk && $tsdbOk && $dbOk) {
+                // 3. Publish Redis skip markers ONLY when SQL write-back is enabled AND all configured sinks succeed
+                if ($rrdFailedModules !== []) {
+                    $cycleOk = false;
+                }
+                if ($writeBack && $hasTimeSeriesSink && $rrdOk && $tsdbOk && $dbOk) {
                     try {
                         $redisWritten = Sinks::writeRedis($cfg, $redisStates);
                     } catch (\Throwable $e) {
@@ -249,7 +252,9 @@ final class FastPollerRunner
                         fwrite(STDERR, 'WARN Redis heartbeat write failed: ' . $e->getMessage() . "\n");
                     }
                 } else {
-                    $cycleOk = false;
+                    if ($writeBack || ! $rrdOk || ! $tsdbOk || ! $dbOk) {
+                        $cycleOk = false;
+                    }
                     Sinks::invalidateRedis($cfg, $redisStates);
                 }
             }

@@ -76,6 +76,16 @@ final class PortActivityTrackerTest extends TestCase
         $this->assertCount(1, $res['insert']);
         $this->assertSame('aa:bb:cc:dd:ee:02', $res['insert'][0]['mac_address']);
         $this->assertSame(102, $res['insert'][0]['port_id']);
+
+        // Unresolved MAC in an incomplete bridge walk must NOT falsely close its active interval
+        $incomplete = PortActivityTracker::computeMacDelta(
+            [],
+            $active,
+            5000,
+            3600,
+            ['aabbccddeeff', 'aa:bb:cc:dd:ee:01']
+        );
+        $this->assertSame([2], $incomplete['close']);
     }
 
     public function test_activity_tracks_first_seen_at_and_mac_delta_deduplicates_observed(): void

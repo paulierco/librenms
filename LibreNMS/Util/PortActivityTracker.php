@@ -146,6 +146,7 @@ final class PortActivityTracker
      *
      * @param  list<array{device_id:int, port_id:int, mac_address:string, vlan_id:int}>  $observed
      * @param  list<array{id:int, device_id:int, port_id:int, mac_address:string, vlan_id:int, last_seen_at:int}>  $activeIntervals
+     * @param  list<string>  $unresolvedMacs  MACs present in an incomplete bridge walk whose port mapping was unresolved (suppresses false disconnect closures)
      * @return array{insert:list<array{device_id:int, port_id:int, mac_address:string, vlan_id:int, first_seen_at:int, last_seen_at:int, active:bool}>, close:list<int>, touch:list<int>}
      */
     public static function computeMacDelta(
@@ -153,6 +154,7 @@ final class PortActivityTracker
         array $activeIntervals,
         int $nowTs,
         int $touchIntervalSecs = 3600,
+        array $unresolvedMacs = [],
     ): array {
         $activeByKey = [];
         foreach ($activeIntervals as $row) {
@@ -194,9 +196,21 @@ final class PortActivityTracker
             }
         }
 
+        $unresolvedSet = [];
+        foreach ($unresolvedMacs as $um) {
+            $norm = self::normalizeMac($um);
+            if ($norm !== '') {
+                $unresolvedSet[$norm] = true;
+            }
+        }
+
         $close = [];
         foreach ($activeByKey as $key => $row) {
             if (! isset($seenKeys[$key])) {
+                $normActiveMac = self::normalizeMac($row['mac_address']);
+                if ($normActiveMac !== '' && isset($unresolvedSet[$normActiveMac])) {
+                    continue;
+                }
                 $close[] = $row['id'];
             }
         }
@@ -212,9 +226,15 @@ final class PortActivityTracker
      * Persist delta-only MAC-on-port intervals for a device's observed FDB table.
      *
      * @param  list<array{device_id:int, port_id:int, mac_address:string, vlan_id:int}>  $observed
+     * @param  list<string>  $unresolvedMacs
      */
-    public static function recordMacObservations(int $deviceId, array $observed, ?int $nowTs = null, int $touchIntervalSecs = 3600): void
-    {
+    public static function recordMacObservations(
+        int $deviceId,
+        array $observed,
+        ?int $nowTs = null,
+        int $touchIntervalSecs = 3600,
+        array $unresolvedMacs = [],
+    ): void {
         if ($deviceId <= 0 || ! self::hasMacHistoryTable()) {
             return;
         }
@@ -236,7 +256,7 @@ final class PortActivityTracker
                 ];
             }
 
-            $delta = self::computeMacDelta($observed, $active, $ts, $touchIntervalSecs);
+            $delta = self::computeMacDelta($observed, $active, $ts, $touchIntervalSecs, $unresolvedMacs);
 
             if ($delta['close'] !== []) {
                 foreach (array_chunk($delta['close'], 500) as $ids) {
@@ -261,11 +281,15 @@ final class PortActivityTracker
     /**
      * Query switch ports that have been operationally down with no traffic for at least `$days`.
      *
+     * @param  list<int>|null  $allowedDeviceIds
      * @return list<array{device_id:int, hostname:string, port_id:int, ifName:string, ifAlias:string, last_oper_status:string, last_up_at:?int, last_traffic_at:?int, unused_days:int}>
      */
-    public static function unusedPorts(int $days = 90, ?int $deviceId = null, int $limit = 200): array
+    public static function unusedPorts(int $days = 90, ?int $deviceId = null, int $limit = 200, ?array $allowedDeviceIds = null): array
     {
         if (! self::hasPortActivityTable()) {
+            return [];
+        }
+        if ($allowedDeviceIds !== null && $allowedDeviceIds === []) {
             return [];
         }
 
@@ -275,9 +299,12 @@ final class PortActivityTracker
         $query = DB::table('port_activity as pa')
             ->join('ports as p', 'p.port_id', '=', 'pa.port_id')
             ->join('devices as d', 'd.device_id', '=', 'pa.device_id')
+            ->where('d.disabled', 0)
             ->where('pa.last_oper_status', '!=', 'up')
+            ->where('p.ifOperStatus', '!=', 'up')
             ->where('p.deleted', 0)
             ->where('p.disabled', 0)
+            ->where('pa.first_seen_at', '>', 0)
             ->where('pa.first_seen_at', '<=', $cutoff)
             ->where(static function ($q) use ($cutoff): void {
                 $q->whereNull('pa.last_up_at')->orWhere('pa.last_up_at', '<=', $cutoff);
@@ -285,6 +312,10 @@ final class PortActivityTracker
             ->where(static function ($q) use ($cutoff): void {
                 $q->whereNull('pa.last_traffic_at')->orWhere('pa.last_traffic_at', '<=', $cutoff);
             });
+
+        if ($allowedDeviceIds !== null) {
+            $query->whereIn('pa.device_id', $allowedDeviceIds);
+        }
 
         if ($deviceId !== null && $deviceId > 0) {
             $query->where('pa.device_id', $deviceId);
@@ -331,19 +362,29 @@ final class PortActivityTracker
     /**
      * Look up historical switch-port intervals for a MAC address.
      *
+     * @param  list<int>|null  $allowedDeviceIds
      * @return list<array{hostname:string, ifName:string, vlan_id:int, mac_address:string, first_seen:string, last_seen:string, active:bool}>
      */
-    public static function findMacHistory(string $mac, int $limit = 50): array
+    public static function findMacHistory(string $mac, int $limit = 50, ?array $allowedDeviceIds = null): array
     {
         $normalized = self::normalizeMac($mac);
         if ($normalized === '' || ! self::hasMacHistoryTable()) {
             return [];
         }
+        if ($allowedDeviceIds !== null && $allowedDeviceIds === []) {
+            return [];
+        }
 
-        $rows = DB::table('mac_port_history as m')
+        $query = DB::table('mac_port_history as m')
             ->join('ports as p', 'p.port_id', '=', 'm.port_id')
             ->join('devices as d', 'd.device_id', '=', 'm.device_id')
-            ->where('m.mac_address', $normalized)
+            ->where('m.mac_address', $normalized);
+
+        if ($allowedDeviceIds !== null) {
+            $query->whereIn('m.device_id', $allowedDeviceIds);
+        }
+
+        $rows = $query
             ->select([
                 'd.hostname',
                 'p.ifName',
@@ -443,18 +484,19 @@ final class PortActivityTracker
     }
 
     /**
-     * Unified Switch Port Mapper search across IP, MAC, hostname, port name, and port alias.
+     * Unified Switch Port Mapper search across IPv4, IPv6, MAC, hostname, port name, and port alias.
      *
+     * @param  list<int>|null  $allowedDeviceIds
      * @return array{query_type:string, ports:list<array{device_id:int, hostname:string, port_id:int, ifName:string, ifAlias:string, oper_status:string, speed_mbps:int, vlan:string, mac_address:string, ip_address:string, last_active:string}>, mac_history:list<array{hostname:string, ifName:string, vlan_id:int, mac_address:string, first_seen:string, last_seen:string, active:bool}>}
      */
-    public static function searchSwitchPorts(string $query, int $limit = 100): array
+    public static function searchSwitchPorts(string $query, int $limit = 100, ?array $allowedDeviceIds = null): array
     {
         $q = trim($query);
         $type = self::classifySearchQuery($q);
         $limit = max(1, min(500, $limit));
 
-        if ($type === 'empty') {
-            return ['query_type' => 'empty', 'ports' => [], 'mac_history' => []];
+        if ($type === 'empty' || ($allowedDeviceIds !== null && $allowedDeviceIds === [])) {
+            return ['query_type' => $type, 'ports' => [], 'mac_history' => []];
         }
 
         $macHistory = [];
@@ -464,16 +506,52 @@ final class PortActivityTracker
         $portVlans = [];
 
         if ($type === 'ip') {
-            $arpRows = DB::table('ipv4_mac')
-                ->where('ipv4_address', $q)
-                ->limit($limit)
-                ->get(['port_id', 'mac_address', 'ipv4_address']);
-            foreach ($arpRows as $r) {
-                $pid = (int) $r->port_id;
-                $mac = self::normalizeMac((string) $r->mac_address);
+            $isV6 = filter_var($q, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
+            $neighborRows = [];
+
+            if ($isV6) {
+                $bin = @inet_pton($q);
+                $candidates = [$q];
+                if ($bin !== false) {
+                    $compressed = @inet_ntop($bin);
+                    $expanded = implode(':', str_split(bin2hex($bin), 4));
+                    if (is_string($compressed)) {
+                        $candidates[] = $compressed;
+                    }
+                    $candidates[] = $expanded;
+                }
+                $candidates = array_values(array_unique($candidates));
+                if (Schema::hasTable('ipv6_nd')) {
+                    foreach (DB::table('ipv6_nd')
+                        ->whereIn('ipv6_address', $candidates)
+                        ->limit($limit)
+                        ->get(['port_id', 'mac_address', 'ipv6_address']) as $r) {
+                        $neighborRows[] = [
+                            'port_id' => (int) $r->port_id,
+                            'mac_address' => (string) $r->mac_address,
+                            'ip_address' => (string) $r->ipv6_address,
+                        ];
+                    }
+                }
+            } else {
+                foreach (DB::table('ipv4_mac')
+                    ->where('ipv4_address', $q)
+                    ->limit($limit)
+                    ->get(['port_id', 'mac_address', 'ipv4_address']) as $r) {
+                    $neighborRows[] = [
+                        'port_id' => (int) $r->port_id,
+                        'mac_address' => (string) $r->mac_address,
+                        'ip_address' => (string) $r->ipv4_address,
+                    ];
+                }
+            }
+
+            foreach ($neighborRows as $r) {
+                $pid = $r['port_id'];
+                $mac = self::normalizeMac($r['mac_address']);
                 if ($pid > 0) {
                     $matchedPortIds[$pid] = true;
-                    $portIps[$pid] = (string) $r->ipv4_address;
+                    $portIps[$pid] = $r['ip_address'];
                     if ($mac !== '') {
                         $portMacs[$pid] = $mac;
                     }
@@ -486,17 +564,17 @@ final class PortActivityTracker
                         if ($fpid > 0) {
                             $matchedPortIds[$fpid] = true;
                             $portMacs[$fpid] = $mac;
-                            $portIps[$fpid] = $q;
+                            $portIps[$fpid] = $r['ip_address'];
                             $portVlans[$fpid] = (string) ($f->vlan ?? '');
                         }
                     }
-                    $macHistory = array_merge($macHistory, self::findMacHistory($mac, 20));
+                    $macHistory = array_merge($macHistory, self::findMacHistory($mac, 20, $allowedDeviceIds));
                 }
             }
         } elseif ($type === 'mac') {
             $normMac = self::normalizeMac($q);
             $rawMac = str_replace(':', '', $normMac);
-            $macHistory = self::findMacHistory($normMac, 50);
+            $macHistory = self::findMacHistory($normMac, 50, $allowedDeviceIds);
 
             $fdbRows = DB::table('ports_fdb')->where('mac_address', $rawMac)->limit($limit)->get(['port_id', 'vlan']);
             foreach ($fdbRows as $f) {
@@ -522,6 +600,10 @@ final class PortActivityTracker
         $portQuery = DB::table('ports as p')
             ->join('devices as d', 'd.device_id', '=', 'p.device_id')
             ->where('p.deleted', 0);
+
+        if ($allowedDeviceIds !== null) {
+            $portQuery->whereIn('d.device_id', $allowedDeviceIds);
+        }
 
         if (self::hasPortActivityTable()) {
             $portQuery->leftJoin('port_activity as pa', 'pa.port_id', '=', 'p.port_id');

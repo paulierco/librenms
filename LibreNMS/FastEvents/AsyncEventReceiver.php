@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace LibreNMS\FastEvents;
 
 use App\Models\Device;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Redis;
+use Illuminate\Support\Facades\Schema;
 use LibreNMS\Polling\ModuleThrottle;
 
 /**
@@ -52,7 +54,7 @@ final class AsyncEventReceiver
             throw new \RuntimeException('No UDP sockets opened (specify --syslog-port and/or --trap-port)');
         }
 
-        $this->refreshDeviceIpMap();
+        $this->refreshDeviceIpMap(true);
         $syslogBatch = [];
         $eventlogBatch = [];
         $pendingTriggers = [];
@@ -61,7 +63,7 @@ final class AsyncEventReceiver
 
         while (self::$running) {
             if ((microtime(true) - $this->lastDeviceMapRefresh) >= 60.0) {
-                $this->refreshDeviceIpMap();
+                $this->refreshDeviceIpMap(false);
             }
 
             $read = $sockets;
@@ -176,28 +178,59 @@ final class AsyncEventReceiver
         return $sock;
     }
 
-    private function refreshDeviceIpMap(): void
+    private function refreshDeviceIpMap(bool $isInitial = false): void
     {
         $map = [];
         $communities = [];
         try {
             $devices = Device::query()
                 ->where('disabled', 0)
-                ->select(['device_id', 'hostname', 'ip', 'overwrite_ip', 'community'])
+                ->select(['device_id', 'hostname', 'ip', 'overwrite_ip'])
                 ->get();
 
             foreach ($devices as $dev) {
                 $did = (int) $dev->device_id;
-                $comm = (string) ($dev->community ?? '');
-                if ($comm !== '') {
-                    $communities[$did] = $comm;
-                }
                 foreach ([(string) $dev->overwrite_ip, (string) $dev->ip, (string) $dev->hostname] as $candidate) {
                     $norm = self::normalizeIp($candidate);
                     if ($norm !== '') {
                         $map[$norm] = $did;
                     }
                 }
+            }
+
+            // Load SNMP trap communities safely across both migrated (device_polling_methods/secrets) and legacy schemas
+            try {
+                if (Schema::hasTable('device_polling_methods') && Schema::hasTable('secrets')) {
+                    $rows = DB::table('device_polling_methods as dpm')
+                        ->join('secrets as s', 's.id', '=', 'dpm.secret_id')
+                        ->where('dpm.method', 'snmp')
+                        ->select(['dpm.device_id', 's.secret'])
+                        ->get();
+                    foreach ($rows as $row) {
+                        $did = (int) $row->device_id;
+                        $rawSecret = (string) ($row->secret ?? '');
+                        if ($rawSecret === '') {
+                            continue;
+                        }
+                        try {
+                            $decoded = json_decode(Crypt::decryptString($rawSecret), true);
+                            if (is_array($decoded) && isset($decoded['community']) && is_string($decoded['community']) && $decoded['community'] !== '') {
+                                $communities[$did] = $decoded['community'];
+                            }
+                        } catch (\Throwable) {
+                            // Ignore undecryptable or non-v2c secret rows
+                        }
+                    }
+                } elseif (Schema::hasColumn('devices', 'community')) {
+                    foreach (DB::table('devices')->where('disabled', 0)->select(['device_id', 'community'])->cursor() as $row) {
+                        $comm = (string) ($row->community ?? '');
+                        if ($comm !== '') {
+                            $communities[(int) $row->device_id] = $comm;
+                        }
+                    }
+                }
+            } catch (\Throwable $commErr) {
+                fwrite(STDERR, 'WARN fast-events community credential load failed: ' . $commErr->getMessage() . "\n");
             }
 
             // Map secondary/loopback interface IPs (syslog/trap source IPs often differ from management IP)
@@ -229,6 +262,9 @@ final class AsyncEventReceiver
             $this->deviceCommunity = $communities;
         } catch (\Throwable $throwable) {
             fwrite(STDERR, 'WARN fast-events device IP map refresh failed: ' . $throwable->getMessage() . "\n");
+            if ($isInitial) {
+                throw new \RuntimeException('Failed to initialize fast-events device IP map: ' . $throwable->getMessage(), 0, $throwable);
+            }
         }
         $this->lastDeviceMapRefresh = microtime(true);
     }

@@ -137,11 +137,11 @@ class BgpPeers implements Module
             return;
         }
 
-        // Only skip PHP bgp-peers when all peers are global-context IPv4 RFC 4273 peers
+        // Only skip PHP bgp-peers when all peers are global-context IPv4 RFC 4273 peers with no CBGP address-family rows
         $allGlobalIpv4 = $peers->every(static fn (BgpPeer $p): bool => ($p->context_name === '' || $p->context_name === null)
             && $p->vrf_id === null
             && filter_var((string) $p->bgpPeerIdentifier, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false);
-        if ($allGlobalIpv4 && FastPoller::shouldSkipPhpBgpPeers($device->device_id)) {
+        if ($allGlobalIpv4 && ! $device->bgpPeersCbgp()->exists() && FastPoller::shouldSkipPhpBgpPeers($device->device_id)) {
             Log::info('FastPoller: skipping PHP bgp-peers poll (fresh Redis heartbeat)');
 
             return;

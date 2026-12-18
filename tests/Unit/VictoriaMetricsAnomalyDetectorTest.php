@@ -62,5 +62,16 @@ final class VictoriaMetricsAnomalyDetectorTest extends TestCase
         $this->assertSame('sw01', $rows[1]['hostname']);
         $this->assertSame('drop', $rows[1]['direction']);
         $this->assertSame(-4.0, $rows[1]['z_score']);
+        $this->assertNull(VictoriaMetricsAnomalyDetector::lastError());
+    }
+
+    public function test_disabled_backend_surfaces_error_instead_of_clean_zero(): void
+    {
+        VictoriaMetricsAnalytics::setQueryRunner(null);
+        \App\Facades\LibrenmsConfig::set('victoriametrics.enable', false);
+
+        $rows = VictoriaMetricsAnomalyDetector::detectTrafficAnomalies('7d', 3.0, 10);
+        $this->assertSame([], $rows);
+        $this->assertNotNull(VictoriaMetricsAnomalyDetector::lastError());
     }
 }

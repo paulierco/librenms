@@ -55,19 +55,24 @@ class FdbTable implements Module
         Log::info("FDB: {$counts['inserted']} added, {$counts['updated']} updated, {$counts['unchanged']} unchanged, {$counts['deleted']} duplicates removed");
 
         $macObservations = [];
+        $unresolvedMacs = [];
         foreach ($rows as $fdb) {
             $pid = (int) ($fdb->port_id ?? 0);
+            $macStr = (string) $fdb->mac_address;
             if ($pid <= 0) {
+                if ($macStr !== '') {
+                    $unresolvedMacs[] = $macStr;
+                }
                 continue;
             }
             $macObservations[] = [
                 'device_id' => (int) $device->device_id,
                 'port_id' => $pid,
-                'mac_address' => (string) $fdb->mac_address,
+                'mac_address' => $macStr,
                 'vlan_id' => max(0, min(65535, (int) ($fdb->vlan ?? 0))),
             ];
         }
-        PortActivityTracker::recordMacObservations((int) $device->device_id, $macObservations);
+        PortActivityTracker::recordMacObservations((int) $device->device_id, $macObservations, null, 3600, $unresolvedMacs);
     }
 
     /**

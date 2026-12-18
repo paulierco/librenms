@@ -76,32 +76,55 @@ final class StorageBgpOffload
             return array_key_exists($norm, $oidValues) ? (float) $oidValues[$norm] : null;
         };
 
-        $correctOverflow = static function (?float $val): ?float {
+        $correctOverflow = static function (?float $val, ?float $maxUnits = null): ?float {
             if ($val === null) {
                 return null;
             }
-            // RFC 2790 hrStorage uses signed 32-bit Integer32; wrap negative overflow back to unsigned 32-bit
-            if ($val < 0.0 && $val >= -2147483648.0) {
-                return $val + 4294967296.0;
+            // -1 is the standard HOST-RESOURCES-MIB unknown/unavailable sentinel
+            if ($val === -1.0) {
+                return null;
+            }
+            // RFC 2790 hrStorage uses signed 32-bit Integer32; wrap negative overflow ONLY when bounded by capacity
+            if ($val < -1.0 && $val >= -2147483648.0) {
+                $wrapped = $val + 4294967296.0;
+                if ($maxUnits !== null && $maxUnits > 0.0 && $wrapped > $maxUnits) {
+                    return null;
+                }
+
+                return $wrapped;
+            }
+            if ($val < 0.0) {
+                return null;
             }
 
             return $val;
         };
 
         $rawSize = $correctOverflow($lookup($storage['storage_size_oid'] ?? null));
-        $rawUsed = $correctOverflow($lookup($storage['storage_used_oid'] ?? null));
-        $rawFree = $correctOverflow($lookup($storage['storage_free_oid'] ?? null));
-        $rawPerc = $lookup($storage['storage_perc_oid'] ?? null);
-
         $size = $rawSize !== null ? (int) round($rawSize * $units) : (int) ($storage['storage_size'] ?? 0);
+        $maxUnits = $size > 0 ? ($size / $units) : null;
+
+        $rawUsed = $correctOverflow($lookup($storage['storage_used_oid'] ?? null), $maxUnits);
+        $rawFree = $correctOverflow($lookup($storage['storage_free_oid'] ?? null), $maxUnits);
+        $rawPerc = $lookup($storage['storage_perc_oid'] ?? null);
+        if ($rawPerc !== null && ($rawPerc < 0.0 || $rawPerc > 100.0)) {
+            $rawPerc = null;
+        }
+
         if ($size <= 0 && $rawPerc === null) {
             return null;
         }
 
         if ($rawUsed !== null) {
+            if ($size > 0 && ($rawUsed * $units) > ($size * 1.05)) {
+                return null;
+            }
             $used = max(0, (int) round($rawUsed * $units));
             $free = $rawFree !== null ? max(0, (int) round($rawFree * $units)) : max(0, $size - $used);
         } elseif ($rawFree !== null) {
+            if ($size > 0 && ($rawFree * $units) > ($size * 1.05)) {
+                return null;
+            }
             $free = max(0, (int) round($rawFree * $units));
             $used = max(0, $size - $free);
         } elseif ($rawPerc !== null && $size > 0) {

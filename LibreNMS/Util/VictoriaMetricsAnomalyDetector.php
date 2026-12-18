@@ -13,6 +13,13 @@ namespace LibreNMS\Util;
  */
 final class VictoriaMetricsAnomalyDetector
 {
+    private static ?string $lastError = null;
+
+    public static function lastError(): ?string
+    {
+        return self::$lastError;
+    }
+
     public static function computeZScore(float $current, float $mean, float $stddev): float
     {
         if ($stddev <= 0.000001) {
@@ -87,16 +94,36 @@ final class VictoriaMetricsAnomalyDetector
         array $entityKeys,
         float $minStddevFloor,
     ): array {
+        self::$lastError = null;
         $z = max(0.5, $zThreshold);
         $k = max(1, min(500, $limit));
 
         $currentRows = VictoriaMetricsAnalytics::runInstantQuery($currentExpr);
+        $err1 = VictoriaMetricsAnalytics::lastError();
+        if ($err1 !== null) {
+            self::$lastError = $err1;
+
+            return [];
+        }
         if ($currentRows === []) {
             return [];
         }
 
         $meanRows = VictoriaMetricsAnalytics::runInstantQuery(sprintf('avg_over_time((%s)[%s:5m])', $currentExpr, $window));
+        $err2 = VictoriaMetricsAnalytics::lastError();
+        if ($err2 !== null) {
+            self::$lastError = $err2;
+
+            return [];
+        }
+
         $stdRows = VictoriaMetricsAnalytics::runInstantQuery(sprintf('stddev_over_time((%s)[%s:5m])', $currentExpr, $window));
+        $err3 = VictoriaMetricsAnalytics::lastError();
+        if ($err3 !== null) {
+            self::$lastError = $err3;
+
+            return [];
+        }
 
         $meanMap = self::indexBySeriesKey($meanRows, $entityKeys);
         $stdMap = self::indexBySeriesKey($stdRows, $entityKeys);
