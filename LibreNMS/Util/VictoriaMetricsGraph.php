@@ -715,6 +715,9 @@ class VictoriaMetricsGraph
             $minV = ($limitLow !== null && $limitLow >= 0.0 && ($minV - $pad) < 0.0) ? 0.0 : ($minV - $pad);
             $maxV += $pad;
         }
+        if ($limitLow === null && $limitHigh === null && $minV < 0.0 && $maxV < 0.0 && in_array($unit, ['bps', 'pps', 'err/s'], true)) {
+            $maxV = 0.0;
+        }
         if ($maxV <= $minV) {
             $pad = max(1.0, abs($minV) * 0.1);
             $maxV = $minV + $pad;
@@ -791,11 +794,11 @@ class VictoriaMetricsGraph
             }
         }
 
-        $zeroYVal = ($minV < 0.0 && $maxV > 0.0)
+        $zeroYVal = ($minV < 0.0 && $maxV >= 0.0)
             ? $padT + (1.0 - ((0.0 - $minV) / $spanV)) * $plotH
             : ($padT + $plotH);
         $baseY = sprintf('%.1f', $zeroYVal);
-        if ($minV < 0.0 && $maxV > 0.0) {
+        if ($minV < 0.0 && $maxV >= 0.0) {
             $svg .= sprintf('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="%s" stroke-width="1"/>', $padL, $zeroYVal, $w - $padR, $zeroYVal, $fg);
         }
         if ($limitHigh !== null && is_finite($limitHigh)) {
