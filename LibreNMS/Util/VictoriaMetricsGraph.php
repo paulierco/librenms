@@ -421,7 +421,7 @@ class VictoriaMetricsGraph
                 'auth_model' => $device,
                 'queries' => [
                     ['label' => 'RTT', 'color' => '#333b42', 'promql' => "avg({__name__=~\"icmp[-_]perf_avg\",hostname=\"{$host}\"}) or avg(icmp_sla_rtt_avg{hostname=\"{$host}\"})"],
-                    ['label' => 'Loss', 'color' => '#cc2200', 'promql' => "avg({__name__=~\"icmp[-_]perf_loss\",hostname=\"{$host}\"}) or avg(icmp_sla_loss_pct{hostname=\"{$host}\"})"],
+                    ['label' => 'Loss', 'color' => '#cc2200', 'promql' => "avg({__name__=~\"icmp[-_]perf_loss\",hostname=\"{$host}\"}) or avg(icmp_sla_loss_pct{hostname=\"{$host}\"}) or vector(0)"],
                 ],
             ];
         }
