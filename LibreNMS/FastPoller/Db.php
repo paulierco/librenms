@@ -966,11 +966,11 @@ final class Db
                         $this->pdo->commit();
 
                         return count($chunk);
-                    } catch (\Throwable $e) {
+                    } catch (\Throwable $throwable) {
                         if ($this->pdo->inTransaction()) {
                             $this->pdo->rollBack();
                         }
-                        throw $e;
+                        throw $throwable;
                     }
                 });
             }

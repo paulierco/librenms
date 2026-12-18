@@ -41,7 +41,7 @@ class FleetAnalyticsController extends Controller
         $user = $request->user();
         $allowedDeviceIds = null;
         $allowedHostnames = null;
-        if ($user !== null && ! $user->hasGlobalRead()) {
+        if ($user !== null && ! $user->can('global-read')) {
             $permitted = Device::hasAccess($user)->get(['device_id', 'hostname']);
             $allowedDeviceIds = $permitted->pluck('device_id')->map(static fn (mixed $id): int => (int) $id)->values()->all();
             $allowedHostnames = array_fill_keys(
