@@ -427,6 +427,55 @@ class VictoriaMetricsGraph
             ];
         }
 
+        if ($fullType === 'global_poller_perf') {
+            return [
+                'title' => 'Global Poller Performance (VictoriaMetrics)',
+                'unit' => 's',
+                'auth_model' => new Device(),
+                'queries' => [
+                    ['label' => 'Total Poll Time', 'color' => '#663399', 'promql' => 'sum({__name__=~"poller[-_]perf_poller",module="ALL"}) or sum({__name__=~"poller[-_]perf_poller",module=""})'],
+                ],
+            ];
+        }
+
+        if ($fullType === 'global_poller_modules_perf') {
+            return [
+                'title' => 'Global Poller Modules Performance (VictoriaMetrics)',
+                'unit' => 's',
+                'auth_model' => new Device(),
+                'queries' => [
+                    ['label' => 'Module', 'color' => '#8b5cf6', 'promql' => 'sum by (module) ({__name__=~"poller[-_]perf_poller",module!="",module!="ALL"})'],
+                ],
+            ];
+        }
+
+        if (($fullType === 'device_toner' || $fullType === 'toner') && $device instanceof Device && $host !== null) {
+            return [
+                'title' => 'Printer Supplies (VictoriaMetrics)',
+                'unit' => '%',
+                'auth_model' => $device,
+                'queries' => [
+                    ['label' => 'Supply', 'color' => '#3b82f6', 'promql' => "toner_toner{hostname=\"{$host}\"} or printer_supply_level{hostname=\"{$host}\"}"],
+                ],
+            ];
+        }
+
+        if (($fullType === 'device_diskio' || $fullType === 'diskio_ops' || $fullType === 'diskio_bits') && $device instanceof Device && $host !== null) {
+            $isBits = $fullType === 'diskio_bits';
+            $inM = $isBits ? "rate(ucd_diskio_read{hostname=\"{$host}\"}[{$rateWindow}]) * 8" : "rate(ucd_diskio_reads{hostname=\"{$host}\"}[{$rateWindow}])";
+            $outM = $isBits ? "rate(ucd_diskio_written{hostname=\"{$host}\"}[{$rateWindow}]) * -8" : "rate(ucd_diskio_writes{hostname=\"{$host}\"}[{$rateWindow}]) * -1";
+
+            return [
+                'title' => ($isBits ? 'Disk I/O Throughput' : 'Disk I/O Operations') . ' (VictoriaMetrics)',
+                'unit' => $isBits ? 'bps' : 'ops/s',
+                'auth_model' => $device,
+                'queries' => [
+                    ['label' => 'Read', 'color' => '#669900', 'promql' => "sum({$inM})"],
+                    ['label' => 'Write', 'color' => '#5c5ca8', 'promql' => "sum({$outM})"],
+                ],
+            ];
+        }
+
         if ($fullType === 'device_poller_perf' && $device instanceof Device && $host !== null) {
             return [
                 'title' => 'Poller Performance (VictoriaMetrics)',
