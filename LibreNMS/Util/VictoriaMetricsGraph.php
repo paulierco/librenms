@@ -197,8 +197,8 @@ class VictoriaMetricsGraph
                 : ["port_id=\"{$portId}\""];
 
             if ($fullType === 'port_bits') {
-                $inParts = array_map(static fn (string $s): string => "rate(ports_INOCTETS{{$s}}[{$rateWindow}]) or rate(ports_ifInOctets{{$s}}[{$rateWindow}]) or ports_ifInOctets_rate{{$s}}", $portSel);
-                $outParts = array_map(static fn (string $s): string => "rate(ports_OUTOCTETS{{$s}}[{$rateWindow}]) or rate(ports_ifOutOctets{{$s}}[{$rateWindow}]) or ports_ifOutOctets_rate{{$s}}", $portSel);
+                $inParts = array_map(static fn (string $s): string => "rate(ports_ifInOctets{{$s}}[{$rateWindow}]) or rate(ports_INOCTETS{{$s}}[{$rateWindow}]) or ports_ifInOctets_rate{{$s}}", $portSel);
+                $outParts = array_map(static fn (string $s): string => "rate(ports_ifOutOctets{{$s}}[{$rateWindow}]) or rate(ports_OUTOCTETS{{$s}}[{$rateWindow}]) or ports_ifOutOctets_rate{{$s}}", $portSel);
 
                 return [
                     'title' => 'Port Traffic (VictoriaMetrics)',
@@ -212,8 +212,8 @@ class VictoriaMetricsGraph
             }
 
             if ($fullType === 'port_upkts') {
-                $inParts = array_map(static fn (string $s): string => "rate(ports_INUCASTPKTS{{$s}}[{$rateWindow}]) or ports_ifInUcastPkts_rate{{$s}}", $portSel);
-                $outParts = array_map(static fn (string $s): string => "rate(ports_OUTUCASTPKTS{{$s}}[{$rateWindow}]) or ports_ifOutUcastPkts_rate{{$s}}", $portSel);
+                $inParts = array_map(static fn (string $s): string => "rate(ports_ifInUcastPkts{{$s}}[{$rateWindow}]) or rate(ports_INUCASTPKTS{{$s}}[{$rateWindow}]) or ports_ifInUcastPkts_rate{{$s}}", $portSel);
+                $outParts = array_map(static fn (string $s): string => "rate(ports_ifOutUcastPkts{{$s}}[{$rateWindow}]) or rate(ports_OUTUCASTPKTS{{$s}}[{$rateWindow}]) or ports_ifOutUcastPkts_rate{{$s}}", $portSel);
 
                 return [
                     'title' => 'Unicast Packets (VictoriaMetrics)',
@@ -227,8 +227,8 @@ class VictoriaMetricsGraph
             }
 
             if ($fullType === 'port_nupkts') {
-                $inParts = array_map(static fn (string $s): string => "rate(ports_INNUCASTPKTS{{$s}}[{$rateWindow}]) or rate(ports_INBROADCASTPKTS{{$s}}[{$rateWindow}]) or rate(ports_INMULTICASTPKTS{{$s}}[{$rateWindow}])", $portSel);
-                $outParts = array_map(static fn (string $s): string => "rate(ports_OUTNUCASTPKTS{{$s}}[{$rateWindow}]) or rate(ports_OUTBROADCASTPKTS{{$s}}[{$rateWindow}]) or rate(ports_OUTMULTICASTPKTS{{$s}}[{$rateWindow}])", $portSel);
+                $inParts = array_map(static fn (string $s): string => "rate(ports_ifInNUcastPkts{{$s}}[{$rateWindow}]) or rate(ports_ifInBroadcastPkts{{$s}}[{$rateWindow}]) or rate(ports_ifInMulticastPkts{{$s}}[{$rateWindow}]) or rate(ports_INNUCASTPKTS{{$s}}[{$rateWindow}]) or rate(ports_INBROADCASTPKTS{{$s}}[{$rateWindow}]) or rate(ports_INMULTICASTPKTS{{$s}}[{$rateWindow}])", $portSel);
+                $outParts = array_map(static fn (string $s): string => "rate(ports_ifOutNUcastPkts{{$s}}[{$rateWindow}]) or rate(ports_ifOutBroadcastPkts{{$s}}[{$rateWindow}]) or rate(ports_ifOutMulticastPkts{{$s}}[{$rateWindow}]) or rate(ports_OUTNUCASTPKTS{{$s}}[{$rateWindow}]) or rate(ports_OUTBROADCASTPKTS{{$s}}[{$rateWindow}]) or rate(ports_OUTMULTICASTPKTS{{$s}}[{$rateWindow}])", $portSel);
 
                 return [
                     'title' => 'Non-Unicast Packets (VictoriaMetrics)',
@@ -280,8 +280,8 @@ class VictoriaMetricsGraph
             // Apply `or` across scalar sums (try port_id-filtered FastPoller series first, then hostname-level core DataStore series)
             $selId = "hostname=\"{$host}\"{$portFilter}";
             $selHost = "hostname=\"{$host}\"";
-            $inExpr = "(sum(rate(ports_INOCTETS{{$selId}}[{$rateWindow}])) or sum(rate(ports_INOCTETS{{$selHost}}[{$rateWindow}])) or sum(rate(ports_ifInOctets{{$selHost}}[{$rateWindow}])) or sum(ports_ifInOctets_rate{{$selHost}})) * 8";
-            $outExpr = "(sum(rate(ports_OUTOCTETS{{$selId}}[{$rateWindow}])) or sum(rate(ports_OUTOCTETS{{$selHost}}[{$rateWindow}])) or sum(rate(ports_ifOutOctets{{$selHost}}[{$rateWindow}])) or sum(ports_ifOutOctets_rate{{$selHost}})) * -8";
+            $inExpr = "(sum(rate(ports_ifInOctets{{$selId}}[{$rateWindow}])) or sum(rate(ports_ifInOctets{{$selHost}}[{$rateWindow}])) or sum(rate(ports_INOCTETS{{$selId}}[{$rateWindow}])) or sum(rate(ports_INOCTETS{{$selHost}}[{$rateWindow}])) or sum(ports_ifInOctets_rate{{$selHost}})) * 8";
+            $outExpr = "(sum(rate(ports_ifOutOctets{{$selId}}[{$rateWindow}])) or sum(rate(ports_ifOutOctets{{$selHost}}[{$rateWindow}])) or sum(rate(ports_OUTOCTETS{{$selId}}[{$rateWindow}])) or sum(rate(ports_OUTOCTETS{{$selHost}}[{$rateWindow}])) or sum(ports_ifOutOctets_rate{{$selHost}})) * -8";
 
             return [
                 'title' => 'Total Traffic (VictoriaMetrics)',
@@ -427,17 +427,31 @@ class VictoriaMetricsGraph
         }
 
         if ($fullType === 'device_storage' && $device instanceof Device && $host !== null) {
+            $mounts = $device->storage()->orderByDesc('storage_perc')->orderBy('storage_id')->limit(8)->get();
+            $queries = [];
+            foreach ($mounts as $idx => $st) {
+                $sType = self::escapePromLabel((string) $st->type);
+                $sDescr = self::escapePromLabel((string) $st->storage_descr);
+                $sel = "hostname=\"{$host}\",type=\"{$sType}\",descr=\"{$sDescr}\"";
+                $queries[] = [
+                    'label' => $st->storage_descr ?: 'Storage',
+                    'color' => self::paletteColor($idx),
+                    'promql' => "max(storage_perc{{$sel}}) or (max(storage_used{{$sel}}) / clamp_min(max(storage_used{{$sel}}) + max(storage_free{{$sel}}), 1) * 100)",
+                ];
+            }
+            if ($queries === []) {
+                $queries[] = [
+                    'label' => 'Storage %',
+                    'color' => '#0ea5e9',
+                    'promql' => "avg(storage_perc{hostname=\"{$host}\"}) or (sum(storage_used{hostname=\"{$host}\"}) / clamp_min(sum(storage_used{hostname=\"{$host}\"}) + sum(storage_free{hostname=\"{$host}\"}), 1) * 100)",
+                ];
+            }
+
             return [
                 'title' => 'Storage Usage (VictoriaMetrics)',
                 'unit' => '%',
                 'auth_model' => $device,
-                'queries' => [
-                    [
-                        'label' => 'Storage %',
-                        'color' => '#0ea5e9',
-                        'promql' => "avg(storage_perc{hostname=\"{$host}\"}) or (sum(storage_used{hostname=\"{$host}\"}) / clamp_min(sum(storage_used{hostname=\"{$host}\"}) + sum(storage_free{hostname=\"{$host}\"}), 1) * 100)",
-                    ],
-                ],
+                'queries' => $queries,
             ];
         }
 
@@ -721,6 +735,10 @@ class VictoriaMetricsGraph
         }
         if ($limitLow === null && $limitHigh === null && $minV < 0.0 && $maxV < 0.0 && in_array($unit, ['bps', 'pps', 'err/s'], true)) {
             $maxV = 0.0;
+        } elseif ($limitLow === null && $limitHigh === null && $minV < 0.0 && $maxV > 0.0 && in_array($unit, ['bps', 'pps'], true)) {
+            $absMax = max(abs($minV), abs($maxV));
+            $minV = -$absMax;
+            $maxV = $absMax;
         }
         if ($maxV <= $minV) {
             $pad = max(1.0, abs($minV) * 0.1);
@@ -995,7 +1013,7 @@ class VictoriaMetricsGraph
             return $fallback;
         }
 
-        foreach (['module', 'descr', 'storage_descr', 'ifName'] as $key) {
+        foreach (['module', 'sensor_descr', 'descr', 'storage_descr', 'ifName'] as $key) {
             if (isset($metric[$key]) && $metric[$key] !== '') {
                 return $metric[$key];
             }
