@@ -5997,6 +5997,73 @@
             "type": "boolean",
             "default": false
         },
+        "fast_ping.enable": {
+            "default": false,
+            "group": "poller",
+            "section": "ping",
+            "order": 10,
+            "type": "boolean"
+        },
+        "fast_ping.skip_snmp_when_down": {
+            "default": true,
+            "group": "poller",
+            "section": "ping",
+            "order": 11,
+            "type": "boolean"
+        },
+        "fast_ping.stale_seconds": {
+            "default": 45,
+            "units": "seconds",
+            "group": "poller",
+            "section": "ping",
+            "order": 12,
+            "type": "integer"
+        },
+        "fast_ping.redis_prefix": {
+            "default": "librenms:fastping",
+            "group": "poller",
+            "section": "ping",
+            "order": 13,
+            "type": "text"
+        },
+        "fast_ping.interval_secs": {
+            "group": "poller",
+            "section": "ping",
+            "type": "integer",
+            "default": 15,
+            "units": "seconds",
+            "order": 23
+        },
+        "fast_ping.count": {
+            "group": "poller",
+            "section": "ping",
+            "type": "integer",
+            "default": 3,
+            "order": 33
+        },
+        "fast_ping.timeout_ms": {
+            "group": "poller",
+            "section": "ping",
+            "type": "integer",
+            "default": 1000,
+            "units": "ms",
+            "order": 43
+        },
+        "fast_ping.inter_round_delay_ms": {
+            "group": "poller",
+            "section": "ping",
+            "type": "integer",
+            "default": 50,
+            "units": "ms",
+            "order": 44
+        },
+        "fast_ping.write_victoriametrics": {
+            "group": "poller",
+            "section": "ping",
+            "type": "boolean",
+            "default": false,
+            "order": 45
+        },
         "poller_modules.unix-agent": {
             "order": 420,
             "group": "poller",
