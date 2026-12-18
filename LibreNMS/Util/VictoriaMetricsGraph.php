@@ -322,7 +322,8 @@ class VictoriaMetricsGraph
                 'unit' => '%',
                 'auth_model' => $device,
                 'queries' => [
-                    ['label' => 'CPU', 'color' => '#cc0000', 'promql' => "processors_usage{hostname=\"{$host}\"} or processor_usage{hostname=\"{$host}\"}"],
+                    ['label' => 'CPU Avg', 'color' => '#ea580c', 'promql' => "avg(processors_usage{hostname=\"{$host}\"}) or avg(processor_usage{hostname=\"{$host}\"})"],
+                    ['label' => 'CPU Max', 'color' => '#cc0000', 'promql' => "max(processors_usage{hostname=\"{$host}\"}) or max(processor_usage{hostname=\"{$host}\"})"],
                 ],
             ];
         }
@@ -353,17 +354,48 @@ class VictoriaMetricsGraph
         }
 
         if ($fullType === 'device_mempool' && $device instanceof Device && $host !== null) {
+            $classColors = [
+                'system' => '#cc0000',
+                'virtual' => '#2563eb',
+                'buffers' => '#16a34a',
+                'cached' => '#f59e0b',
+                'shared' => '#06b6d4',
+                'swap' => '#64748b',
+            ];
+            $pools = $device->mempools()
+                ->orderByRaw("CASE WHEN mempool_class = 'system' THEN 0 ELSE 1 END")
+                ->orderBy('mempool_id')
+                ->limit(8)
+                ->get();
+
+            $queries = [];
+            foreach ($pools as $idx => $mp) {
+                $mType = self::escapePromLabel((string) $mp->mempool_type);
+                $mClass = self::escapePromLabel((string) $mp->mempool_class);
+                $mIdx = self::escapePromLabel((string) $mp->mempool_index);
+                $sel = "hostname=\"{$host}\",type=\"{$mType}\",class=\"{$mClass}\",index=\"{$mIdx}\"";
+                $legacySel = "hostname=\"{$host}\",mempool_type=\"{$mType}\",mempool_class=\"{$mClass}\",mempool_index=\"{$mIdx}\"";
+                $color = $classColors[strtolower((string) $mp->mempool_class)] ?? self::paletteColor($idx);
+                $queries[] = [
+                    'label' => $mp->mempool_descr ?: ucfirst((string) $mp->mempool_class),
+                    'color' => $color,
+                    'promql' => "max(mempool_perc{mempool_id=\"{$mp->mempool_id}\"} or mempools_perc{mempool_id=\"{$mp->mempool_id}\"}) or (max(mempool_used{{$sel}}) / clamp_min(max(mempool_used{{$sel}}) + max(mempool_free{{$sel}}), 1) * 100) or (max(mempool_used{{$legacySel}}) / clamp_min(max(mempool_used{{$legacySel}}) + max(mempool_free{{$legacySel}}), 1) * 100)",
+                ];
+            }
+
+            if ($queries === []) {
+                $queries[] = [
+                    'label' => 'Mem %',
+                    'color' => '#cc0000',
+                    'promql' => "avg(mempool_perc{hostname=\"{$host}\"}) or avg(mempools_perc{hostname=\"{$host}\"}) or (sum(mempool_used{hostname=\"{$host}\"}) / clamp_min(sum(mempool_used{hostname=\"{$host}\"}) + sum(mempool_free{hostname=\"{$host}\"}), 1) * 100)",
+                ];
+            }
+
             return [
                 'title' => 'Memory Usage (VictoriaMetrics)',
                 'unit' => '%',
                 'auth_model' => $device,
-                'queries' => [
-                    [
-                        'label' => 'Mem %',
-                        'color' => '#a855f7',
-                        'promql' => "avg(mempool_perc{hostname=\"{$host}\"}) or avg(mempools_perc{hostname=\"{$host}\"}) or (sum(mempool_used{hostname=\"{$host}\"}) / clamp_min(sum(mempool_used{hostname=\"{$host}\"}) + sum(mempool_free{hostname=\"{$host}\"}), 1) * 100)",
-                    ],
-                ],
+                'queries' => $queries,
             ];
         }
 
@@ -693,7 +725,8 @@ class VictoriaMetricsGraph
         }
         $spanV = $maxV - $minV;
         $spanT = ($maxT > $minT) ? ($maxT - $minT) : 1.0;
-        $fillArea = in_array($unit, ['%', 'bps', 'pps', 'err/s', 's', 'ms', 'days'], true);
+        $fillArea = in_array($unit, ['%', 'bps', 'pps', 'err/s', 's', 'ms', 'days'], true)
+            && ($unit === 'bps' || count($seriesList) <= 2);
 
         $compact = $w < 224 || $h < 90;
         $hasLimits = $limitHigh !== null || $limitLow !== null;
@@ -773,7 +806,7 @@ class VictoriaMetricsGraph
             $ly = $padT + (1.0 - (($limitLow - $minV) / $spanV)) * $plotH;
             $svg .= sprintf('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="#1d4ed8" stroke-width="1.2" stroke-dasharray="4 3"/>', $padL, $ly, $w - $padR, $ly);
         }
-        foreach ($seriesList as $s) {
+        foreach ($seriesList as $sIdx => $s) {
             $rawColor = ($dark && $s['color'] === '#111827') ? '#e6ecff' : $s['color'];
             $escColor = htmlspecialchars($rawColor, ENT_XML1 | ENT_QUOTES, 'UTF-8');
             $coords = [];
@@ -789,11 +822,12 @@ class VictoriaMetricsGraph
                 $svg .= "<circle cx=\"{$coords[0][0]}\" cy=\"{$coords[0][1]}\" r=\"2.5\" fill=\"{$escColor}\"/>";
             } elseif ($coords !== []) {
                 $poly = implode(' ', array_map(static fn (array $p): string => $p[0] . ',' . $p[1], $coords));
-                if ($fillArea) {
+                $shouldFill = $fillArea && ($unit === 'bps' || $sIdx === 0);
+                if ($shouldFill) {
                     $firstX = $coords[0][0];
                     $lastX = $coords[count($coords) - 1][0];
                     $areaPoly = "{$firstX},{$baseY} {$poly} {$lastX},{$baseY}";
-                    $fillOp = $unit === 'bps' ? '0.60' : '0.22';
+                    $fillOp = $unit === 'bps' ? '0.60' : ($unit === '%' ? '0.32' : '0.22');
                     $svg .= "<polygon fill=\"{$escColor}\" fill-opacity=\"{$fillOp}\" points=\"{$areaPoly}\"/>";
                 }
                 $svg .= "<polyline fill=\"none\" stroke=\"{$escColor}\" stroke-width=\"" . ($compact ? '1.4' : '1.8') . "\" points=\"{$poly}\"/>";
