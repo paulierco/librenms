@@ -755,14 +755,11 @@ class VictoriaMetricsGraph
 
         $compact = $w < 224 || $h < 90;
         $hasLimits = $limitHigh !== null || $limitLow !== null;
+        $maxLegendItems = 32;
+        $legendSeriesCount = min($maxLegendItems, count($seriesList));
         $legendRows = 0;
         if ($showLegend && ! $compact) {
-            if (count($seriesList) <= 3) {
-                $legendRows = 1 + count($seriesList);
-            } else {
-                $perRow = max(3, (int) floor(($w - 74) / 130));
-                $legendRows = min(4, (int) ceil(min(24, count($seriesList)) / $perRow));
-            }
+            $legendRows = $legendSeriesCount > 0 ? (1 + $legendSeriesCount) : 0;
             if ($showPercentiles) {
                 $legendRows += 3;
             }
@@ -773,12 +770,15 @@ class VictoriaMetricsGraph
         $padL = $compact ? 4 : 58;
         $padR = $compact ? 4 : 16;
         $padT = $compact ? 4 : ($showTitle ? 24 : 10);
-        $padB = $compact ? 4 : ($showLegend ? (20 + $legendRows * 12) : 20);
+        $axisPadB = $compact ? 4 : 20;
+        $legendH = (! $compact && $showLegend && $legendRows > 0) ? ($legendRows * 13 + 8) : 0;
+        // Keep plot area full height and expand SVG height for multi-row tabular legends (matching RRDtool)
+        $plotH = max(12, $h - $padT - $axisPadB - ($legendSeriesCount <= 3 ? $legendH : 0));
+        $svgH = $padT + $plotH + $axisPadB + $legendH;
         $plotW = max(16, $w - $padL - $padR);
-        $plotH = max(12, $h - $padT - $padB);
 
         $escTitle = htmlspecialchars($title, ENT_XML1 | ENT_QUOTES, 'UTF-8');
-        $svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{$w}\" height=\"{$h}\" viewBox=\"0 0 {$w} {$h}\">"
+        $svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{$w}\" height=\"{$svgH}\" viewBox=\"0 0 {$w} {$svgH}\">"
              . "<rect width=\"100%\" height=\"100%\" fill=\"{$bg}\" rx=\"3\"/>";
 
         if (! $compact && $showTitle) {
@@ -880,20 +880,45 @@ class VictoriaMetricsGraph
         }
 
         if (! $compact && $showLegend) {
-            // Monospace tabular legend matching LibreNMS RRDtool (Now / Min / Max / Avg + Percentiles / Limits)
+            // Vertical monospace tabular legend matching LibreNMS RRDtool (Now / Min / Max / Avg)
             $uSuf = $unit !== '' ? ' ' . $unit : '';
-            $colNow = min($w - $padR - 145, $padL + 155);
-            $colMin = $colNow + 48;
-            $colMax = $colMin + 48;
-            $colAvg = $colMax + 48;
+            $colStep = $w >= 480 ? 58 : 46;
+            $colNow = min($w - $padR - ($colStep * 3), $padL + ($w >= 480 ? 175 : 135));
+            $colMin = $colNow + $colStep;
+            $colMax = $colMin + $colStep;
+            $colAvg = $colMax + $colStep;
             $curY = $padT + $plotH + 24;
 
-            if (count($seriesList) <= 3) {
+            $rows = [];
+            foreach ($seriesList as $s) {
+                if ($s['points'] === []) {
+                    continue;
+                }
+                $vals = array_map(static fn (array $p): float => abs($p[1]), $s['points']);
+                $rows[] = [
+                    's' => $s,
+                    'now' => (float) end($vals),
+                    'min' => min($vals),
+                    'max' => max($vals),
+                    'avg' => array_sum($vals) / count($vals),
+                ];
+            }
+            if (count($rows) > 3) {
+                usort($rows, static fn (array $a, array $b): int => $b['avg'] <=> $a['avg']);
+            }
+
+            if ($rows !== []) {
+                $unitHdr = htmlspecialchars($unit !== '' ? $unit : '', ENT_XML1 | ENT_QUOTES, 'UTF-8');
                 $svg .= sprintf(
-                    '<text x="%d" y="%d" text-anchor="end" font-family="monospace" font-size="8.5" fill="%s">Now</text>'
+                    '<text x="%d" y="%d" font-family="monospace" font-size="8.5" fill="%s">%s</text>'
+                    . '<text x="%d" y="%d" text-anchor="end" font-family="monospace" font-size="8.5" fill="%s">Now</text>'
                     . '<text x="%d" y="%d" text-anchor="end" font-family="monospace" font-size="8.5" fill="%s">Min</text>'
                     . '<text x="%d" y="%d" text-anchor="end" font-family="monospace" font-size="8.5" fill="%s">Max</text>'
                     . '<text x="%d" y="%d" text-anchor="end" font-family="monospace" font-size="8.5" fill="%s">Avg</text>',
+                    $padL,
+                    $curY,
+                    $fg,
+                    $unitHdr,
                     $colNow,
                     $curY,
                     $fg,
@@ -907,20 +932,14 @@ class VictoriaMetricsGraph
                     $curY,
                     $fg,
                 );
-                $curY += 12;
+                $curY += 13;
 
-                foreach ($seriesList as $s) {
-                    if ($s['points'] === []) {
-                        continue;
-                    }
-                    $vals = array_map(static fn (array $p): float => abs($p[1]), $s['points']);
-                    $nowV = end($vals);
-                    $minS = min($vals);
-                    $maxS = max($vals);
-                    $avgS = array_sum($vals) / count($vals);
+                $maxLblChars = $w >= 480 ? 22 : 16;
+                foreach (array_slice($rows, 0, $maxLegendItems) as $item) {
+                    $s = $item['s'];
                     $rawColor = ($dark && $s['color'] === '#111827') ? '#e6ecff' : $s['color'];
                     $escColor = htmlspecialchars($rawColor, ENT_XML1 | ENT_QUOTES, 'UTF-8');
-                    $escLbl = htmlspecialchars(mb_substr($s['label'], 0, 16), ENT_XML1 | ENT_QUOTES, 'UTF-8');
+                    $escLbl = htmlspecialchars(mb_substr($s['label'], 0, $maxLblChars), ENT_XML1 | ENT_QUOTES, 'UTF-8');
                     $svg .= "<rect x=\"{$padL}\" y=\"" . ($curY - 7) . "\" width=\"8\" height=\"8\" rx=\"1\" fill=\"{$escColor}\"/>";
                     $svg .= '<text x="' . ($padL + 11) . "\" y=\"{$curY}\" font-family=\"monospace\" font-size=\"8.5\" fill=\"{$fg}\">{$escLbl}</text>";
                     $svg .= sprintf(
@@ -931,49 +950,22 @@ class VictoriaMetricsGraph
                         $colNow,
                         $curY,
                         $fg,
-                        htmlspecialchars(self::formatCompact($nowV), ENT_XML1 | ENT_QUOTES, 'UTF-8'),
+                        htmlspecialchars(self::formatCompact($item['now']), ENT_XML1 | ENT_QUOTES, 'UTF-8'),
                         $colMin,
                         $curY,
                         $fg,
-                        htmlspecialchars(self::formatCompact($minS), ENT_XML1 | ENT_QUOTES, 'UTF-8'),
+                        htmlspecialchars(self::formatCompact($item['min']), ENT_XML1 | ENT_QUOTES, 'UTF-8'),
                         $colMax,
                         $curY,
                         $fg,
-                        htmlspecialchars(self::formatCompact($maxS), ENT_XML1 | ENT_QUOTES, 'UTF-8'),
+                        htmlspecialchars(self::formatCompact($item['max']), ENT_XML1 | ENT_QUOTES, 'UTF-8'),
                         $colAvg,
                         $curY,
                         $fg,
-                        htmlspecialchars(self::formatCompact($avgS), ENT_XML1 | ENT_QUOTES, 'UTF-8'),
+                        htmlspecialchars(self::formatCompact($item['avg']), ENT_XML1 | ENT_QUOTES, 'UTF-8'),
                     );
-                    $curY += 12;
+                    $curY += 13;
                 }
-            } else {
-                // Sort multi-series legend by highest average value so active modules appear first
-                $ranked = [];
-                foreach ($seriesList as $s) {
-                    $vals = array_map(static fn (array $p): float => abs($p[1]), $s['points']);
-                    $avgS = $vals !== [] ? (array_sum($vals) / count($vals)) : 0.0;
-                    $ranked[] = ['s' => $s, 'avg' => $avgS];
-                }
-                usort($ranked, static fn (array $a, array $b): int => $b['avg'] <=> $a['avg']);
-
-                $colW = 130;
-                $perRow = max(3, (int) floor(($w - $padL - $padR) / $colW));
-                $maxItems = min(24, $perRow * 4);
-                foreach (array_slice($ranked, 0, $maxItems) as $idx => $item) {
-                    $s = $item['s'];
-                    $row = intdiv($idx, $perRow);
-                    $col = $idx % $perRow;
-                    $lx = $padL + ($col * $colW);
-                    $ly = $curY + ($row * 12);
-                    $rawColor = ($dark && $s['color'] === '#111827') ? '#e6ecff' : $s['color'];
-                    $escColor = htmlspecialchars($rawColor, ENT_XML1 | ENT_QUOTES, 'UTF-8');
-                    $lblTxt = mb_substr($s['label'], 0, 14) . ' ' . self::formatCompact($item['avg']) . $uSuf;
-                    $escLbl = htmlspecialchars($lblTxt, ENT_XML1 | ENT_QUOTES, 'UTF-8');
-                    $svg .= "<rect x=\"{$lx}\" y=\"" . ($ly - 7) . "\" width=\"8\" height=\"8\" rx=\"1\" fill=\"{$escColor}\"/>";
-                    $svg .= '<text x="' . ($lx + 11) . "\" y=\"{$ly}\" font-family=\"monospace\" font-size=\"8.5\" fill=\"{$fg}\">{$escLbl}</text>";
-                }
-                $curY += ((int) ceil(min($maxItems, count($ranked)) / $perRow)) * 12;
             }
 
             foreach ($pctValues as [$pName, $pCol, $pVal]) {
