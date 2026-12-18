@@ -550,10 +550,13 @@ class VictoriaMetricsGraph
 
         $compact = $w < 224 || $h < 90;
         $hasLimits = $limitHigh !== null || $limitLow !== null;
+        $legendRows = ($showLegend && ! $compact)
+            ? (min(2, count($seriesList)) + ($hasLimits ? 1 : 0))
+            : 0;
         $padL = $compact ? 4 : 58;
         $padR = $compact ? 4 : 16;
         $padT = $compact ? 4 : ($showTitle ? 24 : 10);
-        $padB = $compact ? 4 : ($showLegend ? ($hasLimits ? 46 : 36) : 20);
+        $padB = $compact ? 4 : ($showLegend ? (22 + $legendRows * 12) : 20);
         $plotW = max(16, $w - $padL - $padR);
         $plotH = max(12, $h - $padT - $padB);
 
@@ -638,31 +641,39 @@ class VictoriaMetricsGraph
         }
 
         if (! $compact && $showLegend) {
-            // Bottom legend with Now / Avg / Max stats (matching LibreNMS RRDtool style)
-            $legY = $hasLimits ? ($h - 18) : ($h - 7);
-            if (count($seriesList) === 1 && $seriesList[0]['points'] !== []) {
-                $s = $seriesList[0];
-                $vals = array_column($s['points'], 1);
-                $nowV = end($vals);
-                $maxS = max($vals);
-                $avgS = array_sum($vals) / count($vals);
-                $rawColor = ($dark && $s['color'] === '#111827') ? '#e6ecff' : $s['color'];
-                $escColor = htmlspecialchars($rawColor, ENT_XML1 | ENT_QUOTES, 'UTF-8');
-                $uSuf = $unit !== '' ? ' ' . $unit : '';
-                $statsTxt = sprintf(
-                    '%s   Now %s%s   Avg %s%s   Max %s%s',
-                    mb_substr($s['label'], 0, 18),
-                    self::formatCompact((float) $nowV),
-                    $uSuf,
-                    self::formatCompact((float) $avgS),
-                    $uSuf,
-                    self::formatCompact((float) $maxS),
-                    $uSuf
-                );
-                $escStats = htmlspecialchars($statsTxt, ENT_XML1 | ENT_QUOTES, 'UTF-8');
-                $svg .= "<rect x=\"{$padL}\" y=\"" . ($legY - 7) . "\" width=\"8\" height=\"8\" rx=\"1\" fill=\"{$escColor}\"/>";
-                $svg .= '<text x="' . ($padL + 11) . "\" y=\"{$legY}\" font-family=\"sans-serif\" font-size=\"9\" fill=\"{$fg}\">{$escStats}</text>";
+            // Bottom legend with Now / Min / Max / Avg stats (matching LibreNMS RRDtool style)
+            $uSuf = $unit !== '' ? ' ' . $unit : '';
+            if (count($seriesList) <= 2) {
+                foreach ($seriesList as $sIdx => $s) {
+                    if ($s['points'] === []) {
+                        continue;
+                    }
+                    $legY = $padT + $plotH + 26 + ($sIdx * 12);
+                    $vals = array_map(static fn (array $p): float => abs($p[1]), $s['points']);
+                    $nowV = end($vals);
+                    $minS = min($vals);
+                    $maxS = max($vals);
+                    $avgS = array_sum($vals) / count($vals);
+                    $rawColor = ($dark && $s['color'] === '#111827') ? '#e6ecff' : $s['color'];
+                    $escColor = htmlspecialchars($rawColor, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+                    $statsTxt = sprintf(
+                        '%s  Now %s%s  Min %s%s  Max %s%s  Avg %s%s',
+                        mb_substr($s['label'], 0, 14),
+                        self::formatCompact((float) $nowV),
+                        $uSuf,
+                        self::formatCompact((float) $minS),
+                        $uSuf,
+                        self::formatCompact((float) $maxS),
+                        $uSuf,
+                        self::formatCompact((float) $avgS),
+                        $uSuf
+                    );
+                    $escStats = htmlspecialchars($statsTxt, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+                    $svg .= "<rect x=\"{$padL}\" y=\"" . ($legY - 7) . "\" width=\"8\" height=\"8\" rx=\"1\" fill=\"{$escColor}\"/>";
+                    $svg .= '<text x="' . ($padL + 11) . "\" y=\"{$legY}\" font-family=\"sans-serif\" font-size=\"8.5\" fill=\"{$fg}\">{$escStats}</text>";
+                }
             } else {
+                $legY = $padT + $plotH + 26;
                 $legX = $padL;
                 foreach (array_slice($seriesList, 0, 6) as $s) {
                     $rawColor = ($dark && $s['color'] === '#111827') ? '#e6ecff' : $s['color'];
@@ -677,19 +688,18 @@ class VictoriaMetricsGraph
                 }
             }
             if ($hasLimits) {
-                $limY = $h - 6;
+                $limY = $h - 5;
                 $limX = $padL;
-                $uSuf = $unit !== '' ? ' ' . $unit : '';
                 if ($limitLow !== null) {
                     $txt = htmlspecialchars('low = ' . self::formatCompact($limitLow) . $uSuf, ENT_XML1 | ENT_QUOTES, 'UTF-8');
                     $svg .= "<rect x=\"{$limX}\" y=\"" . ($limY - 7) . '" width="8" height="8" rx="1" fill="#1d4ed8"/>';
-                    $svg .= '<text x="' . ($limX + 11) . "\" y=\"{$limY}\" font-family=\"sans-serif\" font-size=\"9\" fill=\"{$fg}\">{$txt}</text>";
+                    $svg .= '<text x="' . ($limX + 11) . "\" y=\"{$limY}\" font-family=\"sans-serif\" font-size=\"8.5\" fill=\"{$fg}\">{$txt}</text>";
                     $limX += 110;
                 }
                 if ($limitHigh !== null) {
                     $txt = htmlspecialchars('high = ' . self::formatCompact($limitHigh) . $uSuf, ENT_XML1 | ENT_QUOTES, 'UTF-8');
                     $svg .= "<rect x=\"{$limX}\" y=\"" . ($limY - 7) . '" width="8" height="8" rx="1" fill="#dc2626"/>';
-                    $svg .= '<text x="' . ($limX + 11) . "\" y=\"{$limY}\" font-family=\"sans-serif\" font-size=\"9\" fill=\"{$fg}\">{$txt}</text>";
+                    $svg .= '<text x="' . ($limX + 11) . "\" y=\"{$limY}\" font-family=\"sans-serif\" font-size=\"8.5\" fill=\"{$fg}\">{$txt}</text>";
                 }
             }
         }
@@ -745,6 +755,10 @@ class VictoriaMetricsGraph
         }
         if ($abs >= 1_000) {
             return sprintf('%s%.1fK', $sign, $abs / 1_000);
+        }
+
+        if ($abs > 0.0 && $abs < 1.0) {
+            return sprintf('%s%.2f', $sign, $abs);
         }
 
         return sprintf('%s%.1f', $sign, $abs);
