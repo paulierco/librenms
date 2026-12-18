@@ -801,9 +801,9 @@ class VictoriaMetricsGraph
                         continue;
                     }
                     $vals = array_map(static fn (array $p): float => abs($p[1]), $s['points']);
-                    $nowV = (float) end($vals);
-                    $minS = (float) min($vals);
-                    $maxS = (float) max($vals);
+                    $nowV = end($vals);
+                    $minS = min($vals);
+                    $maxS = max($vals);
                     $avgS = array_sum($vals) / count($vals);
                     $rawColor = ($dark && $s['color'] === '#111827') ? '#e6ecff' : $s['color'];
                     $escColor = htmlspecialchars($rawColor, ENT_XML1 | ENT_QUOTES, 'UTF-8');
