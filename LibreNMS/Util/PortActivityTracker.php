@@ -373,6 +373,168 @@ final class PortActivityTracker
         return $out;
     }
 
+    /**
+     * Classify a unified Switch Port Mapper search query as `ip`, `mac`, or `text`.
+     */
+    public static function classifySearchQuery(string $query): string
+    {
+        $q = trim($query);
+        if ($q === '') {
+            return 'empty';
+        }
+        if (filter_var($q, FILTER_VALIDATE_IP) !== false) {
+            return 'ip';
+        }
+        if (self::normalizeMac($q) !== '') {
+            return 'mac';
+        }
+
+        return 'text';
+    }
+
+    /**
+     * Unified Switch Port Mapper search across IP, MAC, hostname, port name, and port alias.
+     *
+     * @return array{query_type:string, ports:list<array{device_id:int, hostname:string, port_id:int, ifName:string, ifAlias:string, oper_status:string, speed_mbps:int, vlan:string, mac_address:string, ip_address:string, last_active:string}>, mac_history:list<array{hostname:string, ifName:string, vlan_id:int, mac_address:string, first_seen:string, last_seen:string, active:bool}>}
+     */
+    public static function searchSwitchPorts(string $query, int $limit = 100): array
+    {
+        $q = trim($query);
+        $type = self::classifySearchQuery($q);
+        $limit = max(1, min(500, $limit));
+
+        if ($type === 'empty') {
+            return ['query_type' => 'empty', 'ports' => [], 'mac_history' => []];
+        }
+
+        $macHistory = [];
+        $matchedPortIds = [];
+        $portMacs = [];
+        $portIps = [];
+        $portVlans = [];
+
+        if ($type === 'ip') {
+            $arpRows = DB::table('ipv4_mac')
+                ->where('ipv4_address', $q)
+                ->limit($limit)
+                ->get(['port_id', 'mac_address', 'ipv4_address']);
+            foreach ($arpRows as $r) {
+                $pid = (int) $r->port_id;
+                $mac = self::normalizeMac((string) $r->mac_address);
+                if ($pid > 0) {
+                    $matchedPortIds[$pid] = true;
+                    $portIps[$pid] = (string) $r->ipv4_address;
+                    if ($mac !== '') {
+                        $portMacs[$pid] = $mac;
+                    }
+                }
+                if ($mac !== '') {
+                    $rawMac = str_replace(':', '', $mac);
+                    $fdbRows = DB::table('ports_fdb')->where('mac_address', $rawMac)->limit(20)->get(['port_id', 'vlan']);
+                    foreach ($fdbRows as $f) {
+                        $fpid = (int) $f->port_id;
+                        if ($fpid > 0) {
+                            $matchedPortIds[$fpid] = true;
+                            $portMacs[$fpid] = $mac;
+                            $portIps[$fpid] = $q;
+                            $portVlans[$fpid] = (string) ($f->vlan ?? '');
+                        }
+                    }
+                    $macHistory = array_merge($macHistory, self::findMacHistory($mac, 20));
+                }
+            }
+        } elseif ($type === 'mac') {
+            $normMac = self::normalizeMac($q);
+            $rawMac = str_replace(':', '', $normMac);
+            $macHistory = self::findMacHistory($normMac, 50);
+
+            $fdbRows = DB::table('ports_fdb')->where('mac_address', $rawMac)->limit($limit)->get(['port_id', 'vlan']);
+            foreach ($fdbRows as $f) {
+                $pid = (int) $f->port_id;
+                if ($pid > 0) {
+                    $matchedPortIds[$pid] = true;
+                    $portMacs[$pid] = $normMac;
+                    $portVlans[$pid] = (string) ($f->vlan ?? '');
+                }
+            }
+
+            $arpRows = DB::table('ipv4_mac')->where('mac_address', $rawMac)->limit($limit)->get(['port_id', 'ipv4_address']);
+            foreach ($arpRows as $a) {
+                $pid = (int) $a->port_id;
+                if ($pid > 0) {
+                    $matchedPortIds[$pid] = true;
+                    $portMacs[$pid] = $normMac;
+                    $portIps[$pid] = (string) $a->ipv4_address;
+                }
+            }
+        }
+
+        $portQuery = DB::table('ports as p')
+            ->join('devices as d', 'd.device_id', '=', 'p.device_id')
+            ->where('p.deleted', 0);
+
+        if (self::hasPortActivityTable()) {
+            $portQuery->leftJoin('port_activity as pa', 'pa.port_id', '=', 'p.port_id');
+        }
+
+        if ($type === 'ip' || $type === 'mac') {
+            if ($matchedPortIds === []) {
+                return ['query_type' => $type, 'ports' => [], 'mac_history' => $macHistory];
+            }
+            $portQuery->whereIn('p.port_id', array_keys($matchedPortIds));
+        } else {
+            $like = '%' . $q . '%';
+            $portQuery->where(static function ($sub) use ($like): void {
+                $sub->where('d.hostname', 'like', $like)
+                    ->orWhere('p.ifName', 'like', $like)
+                    ->orWhere('p.ifAlias', 'like', $like)
+                    ->orWhere('p.ifDescr', 'like', $like);
+            });
+        }
+
+        $selectCols = [
+            'd.device_id',
+            'd.hostname',
+            'p.port_id',
+            'p.ifName',
+            'p.ifAlias',
+            'p.ifOperStatus',
+            'p.ifSpeed',
+            'p.ifVlan',
+        ];
+        if (self::hasPortActivityTable()) {
+            $selectCols[] = 'pa.last_up_at';
+            $selectCols[] = 'pa.last_traffic_at';
+        }
+
+        $rows = $portQuery->select($selectCols)->orderBy('d.hostname')->orderBy('p.ifName')->limit($limit)->get();
+
+        $ports = [];
+        foreach ($rows as $r) {
+            $pid = (int) $r->port_id;
+            $lastTs = max((int) ($r->last_up_at ?? 0), (int) ($r->last_traffic_at ?? 0));
+            $ports[] = [
+                'device_id' => (int) $r->device_id,
+                'hostname' => (string) $r->hostname,
+                'port_id' => $pid,
+                'ifName' => (string) ($r->ifName ?? ''),
+                'ifAlias' => (string) ($r->ifAlias ?? ''),
+                'oper_status' => (string) ($r->ifOperStatus ?? 'unknown'),
+                'speed_mbps' => (int) round(((int) ($r->ifSpeed ?? 0)) / 1_000_000),
+                'vlan' => $portVlans[$pid] ?? (string) ($r->ifVlan ?? ''),
+                'mac_address' => $portMacs[$pid] ?? '',
+                'ip_address' => $portIps[$pid] ?? '',
+                'last_active' => $lastTs > 0 ? gmdate('Y-m-d H:i', $lastTs) : '—',
+            ];
+        }
+
+        return [
+            'query_type' => $type,
+            'ports' => $ports,
+            'mac_history' => $macHistory,
+        ];
+    }
+
     private static function hasPortActivityTable(): bool
     {
         if (self::$hasPortActivityTable !== null) {
