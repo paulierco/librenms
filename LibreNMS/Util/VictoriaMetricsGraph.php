@@ -147,7 +147,7 @@ class VictoriaMetricsGraph
 
         $isSparkline = $params->is_small || $params->height < 90;
         $showLegend = ! $isSparkline && $params->visible('legend');
-        $showTitle = $showLegend && ($params->visible('title') || $params->width >= 380);
+        $showTitle = $showLegend && $params->visible('title');
         $svg = self::renderSvg(
             $spec['title'],
             $spec['unit'],
@@ -195,8 +195,8 @@ class VictoriaMetricsGraph
                     'unit' => 'bps',
                     'auth_model' => $port,
                     'queries' => [
-                        ['label' => 'Inbound', 'color' => '#22c55e', 'promql' => 'max(' . implode(' or ', $inParts) . ') * 8'],
-                        ['label' => 'Outbound', 'color' => '#3b82f6', 'promql' => 'max(' . implode(' or ', $outParts) . ') * 8'],
+                        ['label' => 'Inbound', 'color' => '#008c00', 'promql' => 'max(' . implode(' or ', $inParts) . ') * 8'],
+                        ['label' => 'Outbound', 'color' => '#4096ee', 'promql' => 'max(' . implode(' or ', $outParts) . ') * 8'],
                     ],
                 ];
             }
@@ -267,7 +267,7 @@ class VictoriaMetricsGraph
                     'queries' => [
                         [
                             'label' => 'CPU %',
-                            'color' => '#f97316',
+                            'color' => '#cc0000',
                             'promql' => "max(processors_usage{processor_id=\"{$proc->processor_id}\"} or processors_usage{hostname=\"{$pHost}\",processor_type=\"{$pType}\",processor_index=\"{$pIdx}\"} or processor_usage{hostname=\"{$pHost}\",type=\"{$pType}\",index=\"{$pIdx}\"})",
                         ],
                     ],
@@ -370,7 +370,7 @@ class VictoriaMetricsGraph
                 'unit' => 'days',
                 'auth_model' => $device,
                 'queries' => [
-                    ['label' => 'Uptime', 'color' => '#14b8a6', 'promql' => "uptime_uptime{hostname=\"{$host}\"} / 86400"],
+                    ['label' => 'Uptime', 'color' => '#a3d944', 'promql' => "uptime_uptime{hostname=\"{$host}\"} / 86400"],
                 ],
             ];
         }
@@ -407,8 +407,8 @@ class VictoriaMetricsGraph
                 'unit' => 'ms',
                 'auth_model' => $device,
                 'queries' => [
-                    ['label' => 'Avg RTT', 'color' => '#38bdf8', 'promql' => "max({__name__=~\"icmp[-_]perf_avg\",hostname=\"{$host}\"}) or max(icmp_sla_rtt_avg{hostname=\"{$host}\"})"],
-                    ['label' => 'Max RTT', 'color' => '#f59e0b', 'promql' => "max({__name__=~\"icmp[-_]perf_max\",hostname=\"{$host}\"}) or max(icmp_sla_rtt_max{hostname=\"{$host}\"})"],
+                    ['label' => 'Avg RTT', 'color' => '#36399a', 'promql' => "max({__name__=~\"icmp[-_]perf_avg\",hostname=\"{$host}\"}) or max(icmp_sla_rtt_avg{hostname=\"{$host}\"})"],
+                    ['label' => 'Max RTT', 'color' => '#4db6ac', 'promql' => "max({__name__=~\"icmp[-_]perf_max\",hostname=\"{$host}\"}) or max(icmp_sla_rtt_max{hostname=\"{$host}\"})"],
                 ],
             ];
         }
@@ -537,7 +537,7 @@ class VictoriaMetricsGraph
             }
         } elseif ($limitLow !== null || $limitHigh !== null) {
             $pad = max(1e-6, ($maxV - $minV) * 0.02);
-            $minV -= $pad;
+            $minV = ($limitLow !== null && $limitLow >= 0.0 && ($minV - $pad) < 0.0) ? 0.0 : ($minV - $pad);
             $maxV += $pad;
         }
         if ($maxV <= $minV) {
@@ -546,13 +546,14 @@ class VictoriaMetricsGraph
         }
         $spanV = $maxV - $minV;
         $spanT = ($maxT > $minT) ? ($maxT - $minT) : 1.0;
-        $fillArea = in_array($unit, ['%', 'bps', 'err/s', 's', 'ms'], true);
+        $fillArea = in_array($unit, ['%', 'bps', 'err/s', 's', 'ms', 'days'], true);
 
         $compact = $w < 224 || $h < 90;
+        $hasLimits = $limitHigh !== null || $limitLow !== null;
         $padL = $compact ? 4 : 58;
         $padR = $compact ? 4 : 16;
         $padT = $compact ? 4 : ($showTitle ? 24 : 10);
-        $padB = $compact ? 4 : ($showLegend ? 36 : 20);
+        $padB = $compact ? 4 : ($showLegend ? ($hasLimits ? 46 : 36) : 20);
         $plotW = max(16, $w - $padL - $padR);
         $plotH = max(12, $h - $padT - $padB);
 
@@ -631,17 +632,58 @@ class VictoriaMetricsGraph
         }
 
         if (! $compact && $showLegend) {
-            // Compact bottom legend
-            $legX = $padL;
-            $legY = $h - 7;
-            foreach (array_slice($seriesList, 0, 6) as $s) {
-                $escColor = htmlspecialchars($s['color'], ENT_XML1 | ENT_QUOTES, 'UTF-8');
-                $escLbl = htmlspecialchars(mb_substr($s['label'], 0, 20), ENT_XML1 | ENT_QUOTES, 'UTF-8');
-                $svg .= "<rect x=\"{$legX}\" y=\"" . ($legY - 7) . "\" width=\"8\" height=\"8\" rx=\"1\" fill=\"{$escColor}\"/>";
-                $svg .= '<text x="' . ($legX + 11) . "\" y=\"{$legY}\" font-family=\"sans-serif\" font-size=\"9\" fill=\"{$fg}\">{$escLbl}</text>";
-                $legX += max(56, min(120, (strlen($s['label']) * 6) + 22));
-                if ($legX > $w - $padR - 40) {
-                    break;
+            // Bottom legend with Now / Avg / Max stats (matching LibreNMS RRDtool style)
+            $legY = $hasLimits ? ($h - 18) : ($h - 7);
+            if (count($seriesList) === 1 && $seriesList[0]['points'] !== []) {
+                $s = $seriesList[0];
+                $vals = array_column($s['points'], 1);
+                $nowV = end($vals);
+                $maxS = max($vals);
+                $avgS = array_sum($vals) / count($vals);
+                $rawColor = ($dark && $s['color'] === '#111827') ? '#e6ecff' : $s['color'];
+                $escColor = htmlspecialchars($rawColor, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+                $uSuf = $unit !== '' ? ' ' . $unit : '';
+                $statsTxt = sprintf(
+                    '%s   Now %s%s   Avg %s%s   Max %s%s',
+                    mb_substr($s['label'], 0, 18),
+                    self::formatCompact((float) $nowV),
+                    $uSuf,
+                    self::formatCompact((float) $avgS),
+                    $uSuf,
+                    self::formatCompact((float) $maxS),
+                    $uSuf
+                );
+                $escStats = htmlspecialchars($statsTxt, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+                $svg .= "<rect x=\"{$padL}\" y=\"" . ($legY - 7) . "\" width=\"8\" height=\"8\" rx=\"1\" fill=\"{$escColor}\"/>";
+                $svg .= '<text x="' . ($padL + 11) . "\" y=\"{$legY}\" font-family=\"sans-serif\" font-size=\"9\" fill=\"{$fg}\">{$escStats}</text>";
+            } else {
+                $legX = $padL;
+                foreach (array_slice($seriesList, 0, 6) as $s) {
+                    $rawColor = ($dark && $s['color'] === '#111827') ? '#e6ecff' : $s['color'];
+                    $escColor = htmlspecialchars($rawColor, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+                    $escLbl = htmlspecialchars(mb_substr($s['label'], 0, 20), ENT_XML1 | ENT_QUOTES, 'UTF-8');
+                    $svg .= "<rect x=\"{$legX}\" y=\"" . ($legY - 7) . "\" width=\"8\" height=\"8\" rx=\"1\" fill=\"{$escColor}\"/>";
+                    $svg .= '<text x="' . ($legX + 11) . "\" y=\"{$legY}\" font-family=\"sans-serif\" font-size=\"9\" fill=\"{$fg}\">{$escLbl}</text>";
+                    $legX += max(56, min(120, (strlen($s['label']) * 6) + 22));
+                    if ($legX > $w - $padR - 40) {
+                        break;
+                    }
+                }
+            }
+            if ($hasLimits) {
+                $limY = $h - 6;
+                $limX = $padL;
+                $uSuf = $unit !== '' ? ' ' . $unit : '';
+                if ($limitLow !== null) {
+                    $txt = htmlspecialchars('low = ' . self::formatCompact($limitLow) . $uSuf, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+                    $svg .= "<rect x=\"{$limX}\" y=\"" . ($limY - 7) . '" width="8" height="8" rx="1" fill="#1d4ed8"/>';
+                    $svg .= '<text x="' . ($limX + 11) . "\" y=\"{$limY}\" font-family=\"sans-serif\" font-size=\"9\" fill=\"{$fg}\">{$txt}</text>";
+                    $limX += 110;
+                }
+                if ($limitHigh !== null) {
+                    $txt = htmlspecialchars('high = ' . self::formatCompact($limitHigh) . $uSuf, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+                    $svg .= "<rect x=\"{$limX}\" y=\"" . ($limY - 7) . '" width="8" height="8" rx="1" fill="#dc2626"/>';
+                    $svg .= '<text x="' . ($limX + 11) . "\" y=\"{$limY}\" font-family=\"sans-serif\" font-size=\"9\" fill=\"{$fg}\">{$txt}</text>";
                 }
             }
         }
