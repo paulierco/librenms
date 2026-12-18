@@ -157,6 +157,8 @@ class VictoriaMetricsGraph
             $params->isDark(),
             $showLegend,
             $showTitle,
+            $spec['limit_high'] ?? null,
+            $spec['limit_low'] ?? null,
         );
 
         return new GraphImage(ImageFormat::Svg, $spec['title'], $svg);
@@ -165,7 +167,7 @@ class VictoriaMetricsGraph
     /**
      * Map core LibreNMS graph types to PromQL queries against VictoriaMetrics.
      *
-     * @return array{title:string, unit:string, auth_model:Model, queries:array<int, array{label:string, color:string, promql:string}>}|null
+     * @return array{title:string, unit:string, auth_model:Model, limit_high?:float|null, limit_low?:float|null, queries:array<int, array{label:string, color:string, promql:string}>}|null
      */
     public static function buildQuerySpec(string $fullType, GraphParameters $params, string $rateWindow = '5m'): ?array
     {
@@ -455,8 +457,10 @@ class VictoriaMetricsGraph
                     'title' => $title,
                     'unit' => $unit,
                     'auth_model' => $sensor,
+                    'limit_high' => is_numeric($sensor->sensor_limit) ? (float) $sensor->sensor_limit : null,
+                    'limit_low' => is_numeric($sensor->sensor_limit_low) ? (float) $sensor->sensor_limit_low : null,
                     'queries' => [
-                        ['label' => ucfirst($clsRaw), 'color' => '#10b981', 'promql' => 'max(' . implode(' or ', $parts) . ')'],
+                        ['label' => ucfirst($clsRaw), 'color' => '#111827', 'promql' => 'max(' . implode(' or ', $parts) . ')'],
                     ],
                 ];
             }
@@ -480,6 +484,8 @@ class VictoriaMetricsGraph
         bool $dark = false,
         bool $showLegend = true,
         bool $showTitle = true,
+        ?float $limitHigh = null,
+        ?float $limitLow = null,
     ): string {
         $bg = $dark ? '#121933' : '#ffffff';
         $fg = $dark ? '#e6ecff' : '#1e293b';
@@ -512,15 +518,27 @@ class VictoriaMetricsGraph
             $minV = 0.0;
             $maxV = 1.0;
         }
-        // Keep zero baseline for non-negative metrics, and 0-100% scale for percentage metrics (CPU/Mem/Storage)
+        if ($limitHigh !== null && is_finite($limitHigh)) {
+            $maxV = max($maxV, $limitHigh);
+            $minV = min($minV, $limitHigh);
+        }
+        if ($limitLow !== null && is_finite($limitLow)) {
+            $minV = min($minV, $limitLow);
+            $maxV = max($maxV, $limitLow);
+        }
+        // Keep zero baseline for non-negative non-threshold metrics, and 0-100% scale for percentage metrics
         if ($unit === '%' && $minV >= 0.0 && $maxV <= 100.0) {
             $minV = 0.0;
             $maxV = 100.0;
-        } elseif ($minV >= 0.0) {
+        } elseif ($limitLow === null && $limitHigh === null && $minV >= 0.0) {
             $minV = 0.0;
             if ($maxV > 0.0) {
                 $maxV *= 1.15;
             }
+        } elseif ($limitLow !== null || $limitHigh !== null) {
+            $pad = max(0.5, ($maxV - $minV) * 0.08);
+            $minV -= $pad;
+            $maxV += $pad;
         }
         if ($maxV <= $minV) {
             $pad = max(1.0, abs($minV) * 0.1);
@@ -578,8 +596,17 @@ class VictoriaMetricsGraph
         }
 
         $baseY = sprintf('%.1f', $padT + $plotH);
+        if ($limitHigh !== null && is_finite($limitHigh)) {
+            $hy = $padT + (1.0 - (($limitHigh - $minV) / $spanV)) * $plotH;
+            $svg .= sprintf('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="#dc2626" stroke-width="1.2" stroke-dasharray="4 3"/>', $padL, $hy, $w - $padR, $hy);
+        }
+        if ($limitLow !== null && is_finite($limitLow)) {
+            $ly = $padT + (1.0 - (($limitLow - $minV) / $spanV)) * $plotH;
+            $svg .= sprintf('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="#1d4ed8" stroke-width="1.2" stroke-dasharray="4 3"/>', $padL, $ly, $w - $padR, $ly);
+        }
         foreach ($seriesList as $s) {
-            $escColor = htmlspecialchars($s['color'], ENT_XML1 | ENT_QUOTES, 'UTF-8');
+            $rawColor = ($dark && $s['color'] === '#111827') ? '#e6ecff' : $s['color'];
+            $escColor = htmlspecialchars($rawColor, ENT_XML1 | ENT_QUOTES, 'UTF-8');
             $coords = [];
             foreach ($s['points'] as [$t, $v]) {
                 if (! is_finite($t) || ! is_finite($v)) {
