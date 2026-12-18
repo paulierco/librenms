@@ -215,7 +215,7 @@ final class FastPollerRunner
                         // Change-only port_activity tracking (zero steady-state SQL writes)
                         $trafficPids = [];
                         foreach ($rateUpdates as $ru) {
-                            if (($ru['in_oct_rate'] ?? 0) > 0 || ($ru['out_oct_rate'] ?? 0) > 0) {
+                            if ($ru['in_oct_rate'] > 0 || $ru['out_oct_rate'] > 0) {
                                 $trafficPids[$ru['port_id']] = true;
                             }
                         }
