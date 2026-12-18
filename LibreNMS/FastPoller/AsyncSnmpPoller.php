@@ -149,7 +149,7 @@ final class AsyncSnmpPoller
         $redisStates = [];
 
         $rrdEnabled = (bool) $cfg->get('rrdcached', 'enabled', false);
-        // Local RRD storage can be active even when rrdcached is disabled (e.g. VictoriaMetrics pilot with rrd.enable=true)
+        // Local RRD storage can be active even when rrdcached is disabled (e.g. rrd.enable=true without rrdcached)
         $rrdActive = $rrdEnabled || (bool) $cfg->get('rrdcached', 'rrd_enabled', false);
         $rrdDir = rtrim((string) $cfg->get('rrdcached', 'rrd_dir', '/opt/librenms/rrd'), '/');
         $rrdOnlyExisting = (bool) $cfg->get('rrdcached', 'only_existing_files', true);
@@ -1305,7 +1305,7 @@ final class AsyncSnmpPoller
     }
 
     /**
-     * Format polled SNMP port columns into SQL updates, counter baselines, RRD lines, and VictoriaMetrics lines.
+     * Format polled SNMP port columns into SQL updates, counter baselines, RRD lines, and TSDB lines.
      *
      * Requires BOTH multicast and broadcast counters per direction before publishing combined
      * `INNUCASTPKTS`/`OUTNUCASTPKTS` totals (preventing false counter spikes when one OID is absent),

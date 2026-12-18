@@ -31,12 +31,12 @@ final class FastPoller
         }
 
         // When local RRD storage is enabled without rrdcached, FastPoller cannot update RRD files;
-        // never skip PHP polling or local RRDs will go stale/blank even if VictoriaMetrics is enabled.
+        // never skip PHP polling or local RRDs will go stale/blank.
         if ((bool) LibrenmsConfig::get('rrd.enable', true) && trim((string) LibrenmsConfig::get('rrdcached', '')) === '') {
             return false;
         }
 
-        // Never skip PHP polling when a non-RRD/VictoriaMetrics datastore (InfluxDB, Graphite, OpenTSDB, Prometheus, Kafka) is enabled
+        // Never skip PHP polling when a non-RRD datastore (InfluxDB, Graphite, OpenTSDB, Prometheus, Kafka) is enabled
         return ! (LibrenmsConfig::get('influxdb.enable', false) || LibrenmsConfig::get('influxdbv2.enable', false) || LibrenmsConfig::get('graphite.enable', false) || LibrenmsConfig::get('opentsdb.enable', false) || LibrenmsConfig::get('prometheus.enable', false) || LibrenmsConfig::get('kafka.enable', false));
     }
 

@@ -234,7 +234,7 @@ final class StorageBgpOffload
     }
 
     /**
-     * Decode polled BGP4-MIB numeric OID values into a DB update row + VictoriaMetrics line.
+     * Decode polled BGP4-MIB numeric OID values into a DB update row + TSDB line.
      *
      * @param  array{bgpPeer_id:int, bgpPeerIdentifier:string}  $peer
      * @param  array<string, int|float>  $oidValues

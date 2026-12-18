@@ -221,21 +221,15 @@ class FastPollerRun extends LnmsCommand
             : ($rrdcachedRaw !== '' ? 'tcp:' . $rrdcachedRaw : 'unix:/run/rrdcached/rrdcached.sock');
         $rrdDir = (string) LibrenmsConfig::get('rrd_dir', base_path('rrd'));
 
-        $vmEnabled = (bool) LibrenmsConfig::get('victoriametrics.enable', false);
-        $vmUrl = rtrim((string) LibrenmsConfig::get('victoriametrics.url', 'http://127.0.0.1:8428'), '/') . '/api/v2/write?precision=s';
-        $vmToken = $redactSecrets && (string) LibrenmsConfig::get('victoriametrics.token', '') !== ''
-            ? '***'
-            : (string) LibrenmsConfig::get('victoriametrics.token', '');
-
         $hasAltDatastore = LibrenmsConfig::get('influxdb.enable', false)
         || LibrenmsConfig::get('influxdbv2.enable', false)
         || LibrenmsConfig::get('graphite.enable', false)
         || LibrenmsConfig::get('opentsdb.enable', false)
         || LibrenmsConfig::get('prometheus.enable', false)
         || LibrenmsConfig::get('kafka.enable', false);
-        // Do not publish Redis skip markers when no time-series sink is active, local RRD is enabled without rrdcached,
+        // Do not publish Redis skip markers when rrdcached is not active
         // or an alternate datastore (matching FastPoller::isEnabled()) is enabled.
-        if ((! $rrdcachedEnabled && ! $vmEnabled) || ($rrdEnabled && ! $rrdcachedEnabled) || $hasAltDatastore) {
+        if (! $rrdcachedEnabled || $hasAltDatastore) {
             $redisEnabled = false;
         }
 
@@ -293,9 +287,9 @@ class FastPollerRun extends LnmsCommand
             'rrd_dir = ' . $q($rrdDir),
             '',
             '[tsdb]',
-            'enabled = ' . $b($vmEnabled),
-            'write_url = ' . $q($vmUrl),
-            'token = ' . $q($vmToken),
+            'enabled = false',
+            'write_url = ""',
+            'token = ""',
             'batch_lines = 2000',
             'timeout_ms = 10000',
             'gzip = true',

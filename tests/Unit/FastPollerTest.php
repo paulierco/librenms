@@ -197,18 +197,17 @@ final class FastPollerTest extends TestCase
         $this->assertFalse(FastPoller::shouldSkipPhpPorts(42, $now + 60, ['device_id' => 42, 'os' => 'generic', 'hardware' => 'badswitch1000']));
     }
 
-    public function testLocalRrdWithoutRrdcachedDisablesSkipGateEvenWhenVictoriaMetricsEnabled(): void
+    public function testLocalRrdWithoutRrdcachedDisablesSkipGate(): void
     {
         LibrenmsConfig::set('fast_poller.enable', true);
         LibrenmsConfig::set('fast_poller.skip_php_ports', true);
         LibrenmsConfig::set('rrd.enable', true);
         LibrenmsConfig::set('rrdcached', '');
-        LibrenmsConfig::set('victoriametrics.enable', true);
 
         $this->assertFalse(FastPoller::isEnabled());
         $this->assertFalse(FastPoller::shouldSkipPhpPorts(42, 1_750_000_000));
 
-        // Disabling RRD allows VictoriaMetrics-only FastPoller skip gate
+        // Disabling RRD allows FastPoller skip gate
         LibrenmsConfig::set('rrd.enable', false);
         $this->assertTrue(FastPoller::isEnabled());
     }
@@ -217,8 +216,6 @@ final class FastPollerTest extends TestCase
     {
         LibrenmsConfig::set('rrd.enable', true);
         LibrenmsConfig::set('rrdcached', '');
-        LibrenmsConfig::set('victoriametrics.enable', true);
-        LibrenmsConfig::set('victoriametrics.url', 'http://127.0.0.1:8428');
 
         $tomlPilot = FastPollerRun::renderRuntimeToml([0], 60, 128, false, true);
         $cfgPilot = Config::fromToml($tomlPilot);
@@ -227,10 +224,10 @@ final class FastPollerTest extends TestCase
         $this->assertFalse($cfgPilot->get('redis', 'enabled'));
 
         LibrenmsConfig::set('rrd.enable', false);
-        $tomlVmOnly = FastPollerRun::renderRuntimeToml([0], 60, 128, false, true);
-        $cfgVmOnly = Config::fromToml($tomlVmOnly);
-        $this->assertFalse($cfgVmOnly->get('rrdcached', 'enabled'));
-        $this->assertFalse($cfgVmOnly->get('rrdcached', 'rrd_enabled'));
+        $tomlNoRrd = FastPollerRun::renderRuntimeToml([0], 60, 128, false, true);
+        $cfgNoRrd = Config::fromToml($tomlNoRrd);
+        $this->assertFalse($cfgNoRrd->get('rrdcached', 'enabled'));
+        $this->assertFalse($cfgNoRrd->get('rrdcached', 'rrd_enabled'));
     }
 
     public function testParseRedisUrlHandlesUnixSocketsAuthIpv6AndRejectsInvalidUrls(): void
