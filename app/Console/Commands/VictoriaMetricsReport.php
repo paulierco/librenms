@@ -6,6 +6,7 @@ namespace App\Console\Commands;
 
 use App\Console\LnmsCommand;
 use LibreNMS\Util\VictoriaMetricsAnalytics;
+use LibreNMS\Util\VictoriaMetricsAnomalyDetector;
 use Symfony\Component\Console\Input\InputArgument;
 use Symfony\Component\Console\Input\InputOption;
 
@@ -13,13 +14,14 @@ class VictoriaMetricsReport extends LnmsCommand
 {
     protected $name = 'victoriametrics:report';
 
-    protected $description = 'Run sub-second fleet-wide PromQL analytics reports (top-traffic, error-hotspots, worst-latency, packet-loss)';
+    protected $description = 'Run sub-second fleet-wide PromQL analytics & anomaly reports';
 
     public function __construct()
     {
         parent::__construct();
-        $this->addArgument('type', InputArgument::REQUIRED, 'Report type: top-traffic, error-hotspots, worst-latency, or packet-loss');
-        $this->addOption('window', 'w', InputOption::VALUE_REQUIRED, 'Lookback window (e.g. 1h, 24h, 7d, 30d)', '24h');
+        $this->addArgument('type', InputArgument::REQUIRED, 'Report type: top-traffic, error-hotspots, worst-latency, packet-loss, anomalies-traffic, anomalies-latency, or anomalies-cpu');
+        $this->addOption('window', 'w', InputOption::VALUE_REQUIRED, 'Lookback/baseline window (e.g. 1h, 24h, 7d, 30d)', '24h');
+        $this->addOption('z', null, InputOption::VALUE_REQUIRED, 'Z-score threshold for anomaly reports', '3.0');
         $this->addOption('limit', 'l', InputOption::VALUE_REQUIRED, 'Maximum rows to return', '25');
         $this->addOption('json', null, InputOption::VALUE_NONE, 'Output results as JSON');
     }
@@ -28,6 +30,7 @@ class VictoriaMetricsReport extends LnmsCommand
     {
         $type = strtolower(trim((string) $this->argument('type')));
         $window = VictoriaMetricsAnalytics::sanitizeWindow((string) $this->option('window'));
+        $z = max(0.5, (float) $this->option('z'));
         $limit = max(1, min(500, (int) $this->option('limit')));
 
         $rows = match ($type) {
@@ -35,11 +38,14 @@ class VictoriaMetricsReport extends LnmsCommand
             'error-hotspots' => VictoriaMetricsAnalytics::errorHotspots($window, $limit),
             'worst-latency' => VictoriaMetricsAnalytics::worstLatency($window, $limit),
             'packet-loss' => VictoriaMetricsAnalytics::packetLossHotspots($window, $limit),
+            'anomalies-traffic' => VictoriaMetricsAnomalyDetector::detectTrafficAnomalies($window, $z, $limit),
+            'anomalies-latency' => VictoriaMetricsAnomalyDetector::detectLatencyAnomalies($window, $z, $limit),
+            'anomalies-cpu' => VictoriaMetricsAnomalyDetector::detectCpuAnomalies($window, $z, $limit),
             default => null,
         };
 
         if ($rows === null) {
-            $this->error("Unknown report type '{$type}'. Expected: top-traffic, error-hotspots, worst-latency, or packet-loss.");
+            $this->error("Unknown report type '{$type}'. Expected: top-traffic, error-hotspots, worst-latency, packet-loss, anomalies-traffic, anomalies-latency, or anomalies-cpu.");
 
             return self::INVALID;
         }
