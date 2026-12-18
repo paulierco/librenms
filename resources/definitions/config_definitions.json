@@ -7308,6 +7308,7 @@
             "default": 161
         },
         "snmp.zero_mib_numeric": {
+            "order": 40,
             "group": "poller",
             "section": "snmp",
             "default": false,
