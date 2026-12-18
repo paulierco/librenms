@@ -461,7 +461,7 @@ class VictoriaMetricsGraph
                     'limit_high' => is_numeric($sensor->sensor_limit) ? (float) $sensor->sensor_limit : null,
                     'limit_low' => is_numeric($sensor->sensor_limit_low) ? (float) $sensor->sensor_limit_low : null,
                     'queries' => [
-                        ['label' => ucfirst($clsRaw), 'color' => '#111827', 'promql' => 'max(' . implode(' or ', $parts) . ')'],
+                        ['label' => trim((string) $sensor->sensor_descr) !== '' ? (string) $sensor->sensor_descr : ucfirst($clsRaw), 'color' => '#111827', 'promql' => 'max(' . implode(' or ', $parts) . ')'],
                     ],
                 ];
             }
@@ -643,7 +643,8 @@ class VictoriaMetricsGraph
                     $firstX = $coords[0][0];
                     $lastX = $coords[count($coords) - 1][0];
                     $areaPoly = "{$firstX},{$baseY} {$poly} {$lastX},{$baseY}";
-                    $svg .= "<polygon fill=\"{$escColor}\" fill-opacity=\"0.22\" points=\"{$areaPoly}\"/>";
+                    $fillOp = $unit === 'bps' ? '0.60' : '0.22';
+                    $svg .= "<polygon fill=\"{$escColor}\" fill-opacity=\"{$fillOp}\" points=\"{$areaPoly}\"/>";
                 }
                 $svg .= "<polyline fill=\"none\" stroke=\"{$escColor}\" stroke-width=\"" . ($compact ? '1.4' : '1.8') . "\" points=\"{$poly}\"/>";
             }
