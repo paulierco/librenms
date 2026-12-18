@@ -536,7 +536,7 @@ class VictoriaMetricsGraph
                 $maxV *= 1.15;
             }
         } elseif ($limitLow !== null || $limitHigh !== null) {
-            $pad = max(0.5, ($maxV - $minV) * 0.08);
+            $pad = max(1e-6, ($maxV - $minV) * 0.02);
             $minV -= $pad;
             $maxV += $pad;
         }
