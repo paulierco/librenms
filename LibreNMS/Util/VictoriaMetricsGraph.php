@@ -552,13 +552,20 @@ class VictoriaMetricsGraph
 
         $compact = $w < 224 || $h < 90;
         $hasLimits = $limitHigh !== null || $limitLow !== null;
-        $legendRows = ($showLegend && ! $compact)
-            ? (min(2, count($seriesList)) + ($hasLimits ? 1 : 0))
-            : 0;
+        $legendRows = 0;
+        if ($showLegend && ! $compact) {
+            $legendRows = 1 + min(3, count($seriesList)); // header + series rows
+            if ($showPercentiles) {
+                $legendRows += 3;
+            }
+            if ($hasLimits) {
+                $legendRows += 1;
+            }
+        }
         $padL = $compact ? 4 : 58;
         $padR = $compact ? 4 : 16;
         $padT = $compact ? 4 : ($showTitle ? 24 : 10);
-        $padB = $compact ? 4 : ($showLegend ? (22 + $legendRows * 12) : 20);
+        $padB = $compact ? 4 : ($showLegend ? (20 + $legendRows * 12) : 20);
         $plotW = max(16, $w - $padL - $padR);
         $plotH = max(12, $h - $padT - $padB);
 
@@ -642,77 +649,129 @@ class VictoriaMetricsGraph
             }
         }
 
+        $pctValues = [];
         if ($showPercentiles && isset($seriesList[0]['points']) && count($seriesList[0]['points']) >= 4) {
             $sortedVals = array_map(static fn (array $p): float => (float) $p[1], $seriesList[0]['points']);
             sort($sortedVals);
             $cnt = count($sortedVals);
-            foreach ([[0.25, '#22ccbb'], [0.50, '#00bbcc'], [0.75, '#0099cc']] as [$pct, $pCol]) {
+            foreach ([[0.25, '#22ccbb', '25th_Percentile'], [0.50, '#00bbcc', '50th_Percentile'], [0.75, '#0099cc', '75th_Percentile']] as [$pct, $pCol, $pName]) {
                 $pVal = $sortedVals[min($cnt - 1, (int) floor($pct * ($cnt - 1)))];
+                $pctValues[] = [$pName, $pCol, $pVal];
                 $py = $padT + (1.0 - (($pVal - $minV) / $spanV)) * $plotH;
                 $svg .= sprintf('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="%s" stroke-width="1"/>', $padL, $py, $w - $padR, $py, $pCol);
             }
         }
 
+        if (! $compact) {
+            // Solid RRDtool-style X and Y axis borders
+            $axisCol = $dark ? '#64748b' : '#555555';
+            $svg .= sprintf('<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="%s" stroke-width="1"/>', $padL, $padT, $padL, $padT + $plotH, $axisCol);
+            $svg .= sprintf('<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="%s" stroke-width="1"/>', $padL, $padT + $plotH, $w - $padR, $padT + $plotH, $axisCol);
+        }
+
         if (! $compact && $showLegend) {
-            // Bottom legend with Now / Min / Max / Avg stats (matching LibreNMS RRDtool style)
+            // Monospace tabular legend matching LibreNMS RRDtool (Now / Min / Max / Avg + Percentiles / Limits)
             $uSuf = $unit !== '' ? ' ' . $unit : '';
-            if (count($seriesList) <= 2) {
-                foreach ($seriesList as $sIdx => $s) {
+            $colNow = min($w - $padR - 145, $padL + 155);
+            $colMin = $colNow + 48;
+            $colMax = $colMin + 48;
+            $colAvg = $colMax + 48;
+            $curY = $padT + $plotH + 24;
+
+            if (count($seriesList) <= 3) {
+                $svg .= sprintf(
+                    '<text x="%d" y="%d" text-anchor="end" font-family="monospace" font-size="8.5" fill="%s">Now</text>'
+                    . '<text x="%d" y="%d" text-anchor="end" font-family="monospace" font-size="8.5" fill="%s">Min</text>'
+                    . '<text x="%d" y="%d" text-anchor="end" font-family="monospace" font-size="8.5" fill="%s">Max</text>'
+                    . '<text x="%d" y="%d" text-anchor="end" font-family="monospace" font-size="8.5" fill="%s">Avg</text>',
+                    $colNow,
+                    $curY,
+                    $fg,
+                    $colMin,
+                    $curY,
+                    $fg,
+                    $colMax,
+                    $curY,
+                    $fg,
+                    $colAvg,
+                    $curY,
+                    $fg,
+                );
+                $curY += 12;
+
+                foreach ($seriesList as $s) {
                     if ($s['points'] === []) {
                         continue;
                     }
-                    $legY = $padT + $plotH + 26 + ($sIdx * 12);
                     $vals = array_map(static fn (array $p): float => abs($p[1]), $s['points']);
-                    $nowV = end($vals);
-                    $minS = min($vals);
-                    $maxS = max($vals);
+                    $nowV = (float) end($vals);
+                    $minS = (float) min($vals);
+                    $maxS = (float) max($vals);
                     $avgS = array_sum($vals) / count($vals);
                     $rawColor = ($dark && $s['color'] === '#111827') ? '#e6ecff' : $s['color'];
                     $escColor = htmlspecialchars($rawColor, ENT_XML1 | ENT_QUOTES, 'UTF-8');
-                    $statsTxt = sprintf(
-                        '%s  Now %s%s  Min %s%s  Max %s%s  Avg %s%s',
-                        mb_substr($s['label'], 0, 14),
-                        self::formatCompact((float) $nowV),
-                        $uSuf,
-                        self::formatCompact((float) $minS),
-                        $uSuf,
-                        self::formatCompact((float) $maxS),
-                        $uSuf,
-                        self::formatCompact((float) $avgS),
-                        $uSuf
+                    $escLbl = htmlspecialchars(mb_substr($s['label'], 0, 16), ENT_XML1 | ENT_QUOTES, 'UTF-8');
+                    $svg .= "<rect x=\"{$padL}\" y=\"" . ($curY - 7) . "\" width=\"8\" height=\"8\" rx=\"1\" fill=\"{$escColor}\"/>";
+                    $svg .= '<text x="' . ($padL + 11) . "\" y=\"{$curY}\" font-family=\"monospace\" font-size=\"8.5\" fill=\"{$fg}\">{$escLbl}</text>";
+                    $svg .= sprintf(
+                        '<text x="%d" y="%d" text-anchor="end" font-family="monospace" font-size="8.5" fill="%s">%s</text>'
+                        . '<text x="%d" y="%d" text-anchor="end" font-family="monospace" font-size="8.5" fill="%s">%s</text>'
+                        . '<text x="%d" y="%d" text-anchor="end" font-family="monospace" font-size="8.5" fill="%s">%s</text>'
+                        . '<text x="%d" y="%d" text-anchor="end" font-family="monospace" font-size="8.5" fill="%s">%s</text>',
+                        $colNow,
+                        $curY,
+                        $fg,
+                        htmlspecialchars(self::formatCompact($nowV), ENT_XML1 | ENT_QUOTES, 'UTF-8'),
+                        $colMin,
+                        $curY,
+                        $fg,
+                        htmlspecialchars(self::formatCompact($minS), ENT_XML1 | ENT_QUOTES, 'UTF-8'),
+                        $colMax,
+                        $curY,
+                        $fg,
+                        htmlspecialchars(self::formatCompact($maxS), ENT_XML1 | ENT_QUOTES, 'UTF-8'),
+                        $colAvg,
+                        $curY,
+                        $fg,
+                        htmlspecialchars(self::formatCompact($avgS), ENT_XML1 | ENT_QUOTES, 'UTF-8'),
                     );
-                    $escStats = htmlspecialchars($statsTxt, ENT_XML1 | ENT_QUOTES, 'UTF-8');
-                    $svg .= "<rect x=\"{$padL}\" y=\"" . ($legY - 7) . "\" width=\"8\" height=\"8\" rx=\"1\" fill=\"{$escColor}\"/>";
-                    $svg .= '<text x="' . ($padL + 11) . "\" y=\"{$legY}\" font-family=\"sans-serif\" font-size=\"8.5\" fill=\"{$fg}\">{$escStats}</text>";
+                    $curY += 12;
                 }
             } else {
-                $legY = $padT + $plotH + 26;
                 $legX = $padL;
                 foreach (array_slice($seriesList, 0, 6) as $s) {
                     $rawColor = ($dark && $s['color'] === '#111827') ? '#e6ecff' : $s['color'];
                     $escColor = htmlspecialchars($rawColor, ENT_XML1 | ENT_QUOTES, 'UTF-8');
                     $escLbl = htmlspecialchars(mb_substr($s['label'], 0, 20), ENT_XML1 | ENT_QUOTES, 'UTF-8');
-                    $svg .= "<rect x=\"{$legX}\" y=\"" . ($legY - 7) . "\" width=\"8\" height=\"8\" rx=\"1\" fill=\"{$escColor}\"/>";
-                    $svg .= '<text x="' . ($legX + 11) . "\" y=\"{$legY}\" font-family=\"sans-serif\" font-size=\"9\" fill=\"{$fg}\">{$escLbl}</text>";
+                    $svg .= "<rect x=\"{$legX}\" y=\"" . ($curY - 7) . "\" width=\"8\" height=\"8\" rx=\"1\" fill=\"{$escColor}\"/>";
+                    $svg .= '<text x="' . ($legX + 11) . "\" y=\"{$curY}\" font-family=\"monospace\" font-size=\"8.5\" fill=\"{$fg}\">{$escLbl}</text>";
                     $legX += max(56, min(120, (strlen($s['label']) * 6) + 22));
                     if ($legX > $w - $padR - 40) {
                         break;
                     }
                 }
+                $curY += 12;
             }
+
+            foreach ($pctValues as [$pName, $pCol, $pVal]) {
+                $escP = htmlspecialchars(sprintf('%-16s %s%s', $pName, self::formatCompact($pVal), $uSuf), ENT_XML1 | ENT_QUOTES, 'UTF-8');
+                $svg .= "<rect x=\"{$padL}\" y=\"" . ($curY - 7) . "\" width=\"8\" height=\"8\" rx=\"1\" fill=\"{$pCol}\"/>";
+                $svg .= '<text x="' . ($padL + 11) . "\" y=\"{$curY}\" font-family=\"monospace\" font-size=\"8.5\" fill=\"{$fg}\">{$escP}</text>";
+                $curY += 12;
+            }
+
             if ($hasLimits) {
-                $limY = $h - 5;
                 $limX = $padL;
                 if ($limitLow !== null) {
                     $txt = htmlspecialchars('low = ' . self::formatCompact($limitLow) . $uSuf, ENT_XML1 | ENT_QUOTES, 'UTF-8');
-                    $svg .= "<rect x=\"{$limX}\" y=\"" . ($limY - 7) . '" width="8" height="8" rx="1" fill="#1d4ed8"/>';
-                    $svg .= '<text x="' . ($limX + 11) . "\" y=\"{$limY}\" font-family=\"sans-serif\" font-size=\"8.5\" fill=\"{$fg}\">{$txt}</text>";
-                    $limX += 110;
+                    $svg .= "<rect x=\"{$limX}\" y=\"" . ($curY - 7) . '" width="8" height="8" rx="1" fill="#1d4ed8"/>';
+                    $svg .= '<text x="' . ($limX + 11) . "\" y=\"{$curY}\" font-family=\"monospace\" font-size=\"8.5\" fill=\"{$fg}\">{$txt}</text>";
+                    $limX += 115;
                 }
                 if ($limitHigh !== null) {
                     $txt = htmlspecialchars('high = ' . self::formatCompact($limitHigh) . $uSuf, ENT_XML1 | ENT_QUOTES, 'UTF-8');
-                    $svg .= "<rect x=\"{$limX}\" y=\"" . ($limY - 7) . '" width="8" height="8" rx="1" fill="#dc2626"/>';
-                    $svg .= '<text x="' . ($limX + 11) . "\" y=\"{$limY}\" font-family=\"sans-serif\" font-size=\"8.5\" fill=\"{$fg}\">{$txt}</text>";
+                    $svg .= "<rect x=\"{$limX}\" y=\"" . ($curY - 7) . '" width="8" height="8" rx="1" fill="#dc2626"/>';
+                    $svg .= '<text x="' . ($limX + 11) . "\" y=\"{$curY}\" font-family=\"monospace\" font-size=\"8.5\" fill=\"{$fg}\">{$txt}</text>";
                 }
             }
         }
