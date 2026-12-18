@@ -136,7 +136,14 @@ class VictoriaMetricsGraph
         }
 
         if ($seriesList === [] || $worstEarliestTs === null || $worstLatestTs === null) {
-            return null;
+            if ($backend !== 'victoriametrics') {
+                return null;
+            }
+            $seriesList = [[
+                'label' => $spec['queries'][0]['label'] ?? 'Value',
+                'color' => $spec['queries'][0]['color'] ?? '#111827',
+                'points' => [],
+            ]];
         }
 
         // In auto mode, fall back to RRD if VictoriaMetrics lacks coverage across the requested window
