@@ -195,8 +195,8 @@ class VictoriaMetricsGraph
                     'unit' => 'bps',
                     'auth_model' => $port,
                     'queries' => [
-                        ['label' => 'Inbound', 'color' => '#008c00', 'promql' => 'max(' . implode(' or ', $inParts) . ') * 8'],
-                        ['label' => 'Outbound', 'color' => '#4096ee', 'promql' => 'max(' . implode(' or ', $outParts) . ') * 8'],
+                        ['label' => 'Inbound', 'color' => '#669900', 'promql' => 'max(' . implode(' or ', $inParts) . ') * 8'],
+                        ['label' => 'Outbound', 'color' => '#5c5ca8', 'promql' => 'max(' . implode(' or ', $outParts) . ') * -8'],
                     ],
                 ];
             }
@@ -596,7 +596,13 @@ class VictoriaMetricsGraph
             }
         }
 
-        $baseY = sprintf('%.1f', $padT + $plotH);
+        $zeroYVal = ($minV < 0.0 && $maxV > 0.0)
+            ? $padT + (1.0 - ((0.0 - $minV) / $spanV)) * $plotH
+            : ($padT + $plotH);
+        $baseY = sprintf('%.1f', $zeroYVal);
+        if ($minV < 0.0 && $maxV > 0.0) {
+            $svg .= sprintf('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="%s" stroke-width="1"/>', $padL, $zeroYVal, $w - $padR, $zeroYVal, $fg);
+        }
         if ($limitHigh !== null && is_finite($limitHigh)) {
             $hy = $padT + (1.0 - (($limitHigh - $minV) / $spanV)) * $plotH;
             $svg .= sprintf('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="#dc2626" stroke-width="1.2" stroke-dasharray="4 3"/>', $padL, $hy, $w - $padR, $hy);
