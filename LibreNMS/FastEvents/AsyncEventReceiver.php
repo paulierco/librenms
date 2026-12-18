@@ -7,17 +7,23 @@ namespace LibreNMS\FastEvents;
 use App\Models\Device;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Redis;
+use LibreNMS\Polling\ModuleThrottle;
 
 /**
  * Non-blocking pure-PHP UDP syslog + SNMPv2c trap receiver with batched DB inserts
- * and immediate Redis targeted-poll triggers.
+ * and immediate targeted-poll triggers (both Redis metadata and ModuleThrottle refresh).
  */
 final class AsyncEventReceiver
 {
+    private const int MAX_PACKETS_PER_TICK = 512;
+
     private static bool $running = true;
 
     /** @var array<string, int> */
     private array $ipToDeviceId = [];
+
+    /** @var array<int, string> */
+    private array $deviceCommunity = [];
 
     private float $lastDeviceMapRefresh = 0.0;
 
@@ -48,6 +54,7 @@ final class AsyncEventReceiver
 
         $this->refreshDeviceIpMap();
         $syslogBatch = [];
+        $eventlogBatch = [];
         $pendingTriggers = [];
         $lastFlush = microtime(true);
         $flushSec = max(0.1, $flushIntervalMs / 1000.0);
@@ -63,8 +70,9 @@ final class AsyncEventReceiver
             $ready = @socket_select($read, $w, $e, 0, 50_000);
 
             if ($ready !== false && $ready > 0) {
+                $tickPackets = 0;
                 foreach ($read as $sock) {
-                    while (true) {
+                    while (self::$running && $tickPackets < self::MAX_PACKETS_PER_TICK) {
                         $buf = '';
                         $fromIp = '';
                         $fromPort = 0;
@@ -72,20 +80,22 @@ final class AsyncEventReceiver
                         if ($n === false || $n <= 0) {
                             break;
                         }
+                        $tickPackets++;
 
-                        $deviceId = $this->ipToDeviceId[$fromIp] ?? null;
+                        $normalizedIp = self::normalizeIp($fromIp);
+                        $deviceId = $this->ipToDeviceId[$normalizedIp] ?? null;
                         if ($deviceId === null) {
                             continue;
                         }
 
                         if ($sock === $syslogSock) {
-                            $parsed = EventParser::parseSyslog($buf, $fromIp);
+                            $parsed = EventParser::parseSyslog($buf, $normalizedIp);
                             $syslogBatch[] = [
                                 'device_id' => $deviceId,
-                                'facility' => (string) $parsed['facility'],
-                                'priority' => (string) $parsed['severity'],
-                                'level' => (string) $parsed['severity'],
-                                'tag' => $parsed['program'],
+                                'facility' => $parsed['facility_name'],
+                                'priority' => $parsed['severity_name'],
+                                'level' => $parsed['severity_name'],
+                                'tag' => $parsed['tag'],
                                 'timestamp' => date('Y-m-d H:i:s'),
                                 'program' => $parsed['program'],
                                 'msg' => $parsed['message'],
@@ -94,26 +104,48 @@ final class AsyncEventReceiver
                                 $pendingTriggers[$deviceId][$mod] = true;
                             }
                         } elseif ($sock === $trapSock) {
-                            $parsed = EventParser::parseSnmpTrap($buf, $fromIp);
+                            $parsed = EventParser::parseSnmpTrap($buf, $normalizedIp);
                             if ($parsed !== null) {
+                                $expectedCommunity = $this->deviceCommunity[$deviceId] ?? '';
+                                if ($expectedCommunity !== '' && ! hash_equals($expectedCommunity, $parsed['community'])) {
+                                    continue;
+                                }
+                                $eventlogBatch[] = [
+                                    'device_id' => $deviceId,
+                                    'datetime' => date('Y-m-d H:i:s'),
+                                    'message' => substr('SNMPv2c trap ' . $parsed['trap_oid'] . ' from ' . $normalizedIp, 0, 255),
+                                    'type' => 'trap',
+                                    'reference' => null,
+                                    'username' => '',
+                                    'severity' => 3,
+                                ];
                                 foreach ($parsed['trigger_modules'] as $mod) {
                                     $pendingTriggers[$deviceId][$mod] = true;
                                 }
                             }
                         }
+
+                        if (count($syslogBatch) >= 500 || count($eventlogBatch) >= 500) {
+                            $this->flush($syslogBatch, $eventlogBatch, $pendingTriggers, $redisPrefix);
+                            $syslogBatch = [];
+                            $eventlogBatch = [];
+                            $pendingTriggers = [];
+                            $lastFlush = microtime(true);
+                        }
                     }
                 }
             }
 
-            if ((microtime(true) - $lastFlush) >= $flushSec || count($syslogBatch) >= 500) {
-                $this->flush($syslogBatch, $pendingTriggers, $redisPrefix);
+            if ((microtime(true) - $lastFlush) >= $flushSec || count($syslogBatch) >= 500 || count($eventlogBatch) >= 500) {
+                $this->flush($syslogBatch, $eventlogBatch, $pendingTriggers, $redisPrefix);
                 $syslogBatch = [];
+                $eventlogBatch = [];
                 $pendingTriggers = [];
                 $lastFlush = microtime(true);
             }
         }
 
-        $this->flush($syslogBatch, $pendingTriggers, $redisPrefix);
+        $this->flush($syslogBatch, $eventlogBatch, $pendingTriggers, $redisPrefix);
 
         foreach ($sockets as $sock) {
             socket_close($sock);
@@ -124,12 +156,17 @@ final class AsyncEventReceiver
 
     private function openUdpSocket(string $bindAddr, int $port): \Socket
     {
-        $sock = @socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+        $isV6 = filter_var($bindAddr, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
+        $domain = ($isV6 && defined('AF_INET6')) ? AF_INET6 : AF_INET;
+        $sock = @socket_create($domain, SOCK_DGRAM, SOL_UDP);
         if ($sock === false) {
             throw new \RuntimeException("Unable to create UDP socket for {$bindAddr}:{$port}");
         }
         @socket_set_option($sock, SOL_SOCKET, SO_REUSEADDR, 1);
         @socket_set_option($sock, SOL_SOCKET, SO_RCVBUF, 8_388_608);
+        if ($isV6 && $bindAddr === '::' && defined('IPPROTO_IPV6') && defined('IPV6_V6ONLY')) {
+            @socket_set_option($sock, IPPROTO_IPV6, IPV6_V6ONLY, 0);
+        }
         if (! @socket_bind($sock, $bindAddr, $port)) {
             socket_close($sock);
             throw new \RuntimeException("Unable to bind UDP socket {$bindAddr}:{$port}");
@@ -142,29 +179,66 @@ final class AsyncEventReceiver
     private function refreshDeviceIpMap(): void
     {
         $map = [];
+        $communities = [];
         try {
-            $devices = Device::query()->where('disabled', 0)->select(['device_id', 'hostname', 'ip', 'overwrite_ip'])->get();
+            $devices = Device::query()
+                ->where('disabled', 0)
+                ->select(['device_id', 'hostname', 'ip', 'overwrite_ip', 'community'])
+                ->get();
+
             foreach ($devices as $dev) {
                 $did = (int) $dev->device_id;
+                $comm = (string) ($dev->community ?? '');
+                if ($comm !== '') {
+                    $communities[$did] = $comm;
+                }
                 foreach ([(string) $dev->overwrite_ip, (string) $dev->ip, (string) $dev->hostname] as $candidate) {
-                    $c = trim($candidate);
-                    if ($c !== '' && filter_var($c, FILTER_VALIDATE_IP) !== false) {
-                        $map[$c] = $did;
+                    $norm = self::normalizeIp($candidate);
+                    if ($norm !== '') {
+                        $map[$norm] = $did;
                     }
                 }
             }
+
+            // Map secondary/loopback interface IPs (syslog/trap source IPs often differ from management IP)
+            foreach (DB::table('ipv4_addresses')
+                ->join('ports', 'ipv4_addresses.port_id', '=', 'ports.port_id')
+                ->join('devices', 'ports.device_id', '=', 'devices.device_id')
+                ->where('devices.disabled', 0)
+                ->select(['devices.device_id', 'ipv4_addresses.ipv4_address'])
+                ->cursor() as $row) {
+                $norm = self::normalizeIp((string) $row->ipv4_address);
+                if ($norm !== '' && ! isset($map[$norm])) {
+                    $map[$norm] = (int) $row->device_id;
+                }
+            }
+
+            foreach (DB::table('ipv6_addresses')
+                ->join('ports', 'ipv6_addresses.port_id', '=', 'ports.port_id')
+                ->join('devices', 'ports.device_id', '=', 'devices.device_id')
+                ->where('devices.disabled', 0)
+                ->select(['devices.device_id', 'ipv6_addresses.ipv6_address'])
+                ->cursor() as $row) {
+                $norm = self::normalizeIp((string) $row->ipv6_address);
+                if ($norm !== '' && ! isset($map[$norm])) {
+                    $map[$norm] = (int) $row->device_id;
+                }
+            }
+
             $this->ipToDeviceId = $map;
-        } catch (\Throwable) {
-            // Keep previous device map on transient DB error
+            $this->deviceCommunity = $communities;
+        } catch (\Throwable $e) {
+            fwrite(STDERR, 'WARN fast-events device IP map refresh failed: ' . $e->getMessage() . "\n");
         }
         $this->lastDeviceMapRefresh = microtime(true);
     }
 
     /**
      * @param  list<array<string, mixed>>  $syslogBatch
+     * @param  list<array<string, mixed>>  $eventlogBatch
      * @param  array<int, array<string, bool>>  $pendingTriggers
      */
-    private function flush(array $syslogBatch, array $pendingTriggers, string $redisPrefix): void
+    private function flush(array $syslogBatch, array $eventlogBatch, array $pendingTriggers, string $redisPrefix): void
     {
         if ($syslogBatch !== []) {
             try {
@@ -176,20 +250,127 @@ final class AsyncEventReceiver
             }
         }
 
+        if ($eventlogBatch !== []) {
+            try {
+                foreach (array_chunk($eventlogBatch, 250) as $chunk) {
+                    DB::table('eventlog')->insert($chunk);
+                }
+            } catch (\Throwable $e) {
+                fwrite(STDERR, 'WARN fast-events eventlog batch insert failed: ' . $e->getMessage() . "\n");
+            }
+        }
+
         if ($pendingTriggers !== []) {
             $nowTs = (string) time();
-            $prefix = rtrim($redisPrefix, ':');
+            $prefix = trim($redisPrefix, ':');
+            if ($prefix === '') {
+                $prefix = 'librenms:fastevents';
+            }
+            $throttleEnabled = ModuleThrottle::isEnabled();
             try {
                 $redis = Redis::connection();
+                $rawClient = method_exists($redis, 'client') ? $redis->client() : null;
+
                 foreach ($pendingTriggers as $deviceId => $mods) {
                     $key = "{$prefix}:trigger:{$deviceId}";
-                    $redis->hSet($key, 'ts', $nowTs);
-                    $redis->hSet($key, 'modules', implode(',', array_keys($mods)));
-                    $redis->expire($key, 300);
+                    $mergedMods = array_keys($mods);
+
+                    // Merge with any unexpired pending modules so bursts don't overwrite prior triggers
+                    $existingRaw = self::rawHget($redis, $rawClient, $key, 'modules');
+                    if (is_string($existingRaw) && $existingRaw !== '') {
+                        $mergedMods = array_values(array_unique(array_merge(
+                            array_filter(explode(',', $existingRaw), static fn (string $m): bool => $m !== ''),
+                            $mergedMods
+                        )));
+                    }
+
+                    self::rawHsetAndExpire($redis, $rawClient, $key, [
+                        'ts' => $nowTs,
+                        'modules' => implode(',', $mergedMods),
+                    ], 300);
+
+                    if ($throttleEnabled) {
+                        ModuleThrottle::triggerDeviceRefresh($deviceId);
+                    }
                 }
             } catch (\Throwable $e) {
                 fwrite(STDERR, 'WARN fast-events Redis trigger publish failed: ' . $e->getMessage() . "\n");
             }
         }
+    }
+
+    private static function normalizeIp(string $raw): string
+    {
+        $clean = trim($raw, " \t\n\r\0\x0B[]");
+        if ($clean === '') {
+            return '';
+        }
+        if (str_starts_with(strtolower($clean), '::ffff:')) {
+            $v4 = substr($clean, 7);
+            if (filter_var($v4, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
+                return $v4;
+            }
+        }
+        $bin = @inet_pton($clean);
+        if ($bin === false) {
+            return '';
+        }
+
+        return inet_ntop($bin) ?: '';
+    }
+
+    private static function rawHget(mixed $redis, mixed $rawClient, string $key, string $field): ?string
+    {
+        if (is_object($rawClient) && method_exists($rawClient, 'executeRaw')) {
+            $val = $rawClient->executeRaw(['HGET', $key, $field]);
+
+            return is_string($val) ? $val : null;
+        }
+        if (is_object($rawClient) && method_exists($rawClient, 'rawCommand')) {
+            $val = is_a($rawClient, 'RedisCluster')
+                ? $rawClient->rawcommand($key, 'HGET', $key, $field)
+                : $rawClient->rawCommand('HGET', $key, $field);
+
+            return is_string($val) ? $val : null;
+        }
+        $val = $redis->hGet($key, $field);
+
+        return is_string($val) ? $val : null;
+    }
+
+    /**
+     * @param  array<string, string>  $fields
+     */
+    private static function rawHsetAndExpire(mixed $redis, mixed $rawClient, string $key, array $fields, int $ttl): void
+    {
+        if (is_object($rawClient) && method_exists($rawClient, 'executeRaw')) {
+            $args = ['HSET', $key];
+            foreach ($fields as $f => $v) {
+                $args[] = $f;
+                $args[] = $v;
+            }
+            $rawClient->executeRaw($args);
+            $rawClient->executeRaw(['EXPIRE', $key, (string) $ttl]);
+
+            return;
+        }
+        if (is_object($rawClient) && method_exists($rawClient, 'rawCommand')) {
+            $args = is_a($rawClient, 'RedisCluster') ? [$key, 'HSET', $key] : ['HSET', $key];
+            foreach ($fields as $f => $v) {
+                $args[] = $f;
+                $args[] = $v;
+            }
+            $rawClient->rawCommand(...$args);
+            if (is_a($rawClient, 'RedisCluster')) {
+                $rawClient->rawcommand($key, 'EXPIRE', $key, (string) $ttl);
+            } else {
+                $rawClient->rawCommand('EXPIRE', $key, (string) $ttl);
+            }
+
+            return;
+        }
+
+        $redis->hMset($key, $fields);
+        $redis->expire($key, $ttl);
     }
 }

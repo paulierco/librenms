@@ -79,7 +79,7 @@ class Storage implements Module
      */
     public function poll(OS $os, WriteInterface $datastore): void
     {
-        if (FastPoller::shouldSkipPhpStorage($os->getDeviceId())) {
+        if (! $os instanceof StoragePolling && FastPoller::shouldSkipPhpStorage($os->getDeviceId())) {
             Log::info('FastPoller: skipping PHP storage poll (fresh Redis heartbeat)');
 
             return;

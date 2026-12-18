@@ -34,67 +34,90 @@ end
 return 0
 LUA;
 
-    /** @param array<int, array{device_id:int, ts:int, ports_ok:?bool, procs_ok:?bool, mems_ok:?bool, sensors_ok?:?bool}> $deviceStates */
+    /** @var array<string, string> */
+    private const array MODULE_FLAGS = [
+        'ports_ok' => 'ports',
+        'procs_ok' => 'processors',
+        'mems_ok' => 'mempools',
+        'sensors_ok' => 'sensors',
+        'storage_ok' => 'storage',
+        'bgp_ok' => 'bgp-peers',
+    ];
+
+    /** @param array<int, array{device_id:int, ts:int, ports_ok:?bool, procs_ok:?bool, mems_ok:?bool, sensors_ok?:?bool, storage_ok?:?bool, bgp_ok?:?bool}> $deviceStates */
     public static function writeRedis(Config $cfg, array $deviceStates): int
     {
         if (! $cfg->get('redis', 'enabled', false) || $deviceStates === []) {
             return 0;
         }
         $u = parse_url((string) $cfg->get('redis', 'url', 'redis://127.0.0.1:6379/0'));
-        $host = $u['host'] ?? '127.0.0.1';
+        $host = trim((string) ($u['host'] ?? '127.0.0.1'), '[]');
         $port = (int) ($u['port'] ?? 6379);
+        $user = ! empty($u['user']) ? urldecode((string) $u['user']) : null;
         $pass = ! empty($u['pass']) ? urldecode((string) $u['pass']) : null;
+        $scheme = strtolower((string) ($u['scheme'] ?? 'redis'));
         $db = isset($u['path']) ? (int) ltrim($u['path'], '/') : 0;
         $prefix = rtrim((string) $cfg->get('redis', 'key_prefix', 'librenms:fastpoller'), ':');
-        $ttlStr = (string) max(30, (int) $cfg->get('redis', 'ttl_secs', 120));
-        $ttl = (int) $cfg->get('redis', 'ttl_secs', 120);
+        $ttl = max(30, (int) $cfg->get('redis', 'ttl_secs', 120));
+        $ttlStr = (string) $ttl;
 
         if (! class_exists(\Redis::class)) {
-            return self::writeRedisResp($host, $port, $pass, $db, $prefix, $ttl, $deviceStates);
+            return self::writeRedisResp($host, $port, $user, $pass, $scheme, $db, $prefix, $ttl, $deviceStates);
         }
 
         $redis = new \Redis();
-        $redis->connect($host, $port, 2.0);
-        if ($pass !== null && $pass !== '') {
-            $redis->auth($pass);
+        $connectHost = ($scheme === 'rediss' || $scheme === 'tls') ? 'tls://' . self::bracketIpv6($host) : self::bracketIpv6($host);
+        if (! $redis->connect($connectHost, $port, 2.0)) {
+            throw new \RuntimeException("Redis connect failed ({$connectHost}:{$port})");
         }
-        if ($db > 0) {
-            $redis->select($db);
+        if ($pass !== null && $pass !== '') {
+            $authArg = ($user !== null && $user !== '') ? [$user, $pass] : $pass;
+            if (! $redis->auth($authArg)) {
+                $redis->close();
+                throw new \RuntimeException('Redis AUTH failed');
+            }
+        }
+        if ($db > 0 && ! $redis->select($db)) {
+            $redis->close();
+            throw new \RuntimeException("Redis SELECT {$db} failed");
         }
 
         $written = 0;
-        foreach (array_chunk($deviceStates, 500) as $chunk) {
-            $pipe = $redis->multi(\Redis::PIPELINE);
-            $isSuccessOp = [];
-            foreach ($chunk as $st) {
-                $did = $st['device_id'];
-                $ts = (string) $st['ts'];
-                foreach (['ports_ok' => 'ports', 'procs_ok' => 'processors', 'mems_ok' => 'mempools', 'sensors_ok' => 'sensors'] as $flag => $mod) {
-                    if (! array_key_exists($flag, $st) || $st[$flag] === null) {
-                        // Module was not attempted by this sidecar; leave untouched
-                        continue;
+        try {
+            foreach (array_chunk($deviceStates, 500) as $chunk) {
+                $pipe = $redis->multi(\Redis::PIPELINE);
+                $isSuccessOp = [];
+                foreach ($chunk as $st) {
+                    $did = $st['device_id'];
+                    $ts = (string) $st['ts'];
+                    foreach (self::MODULE_FLAGS as $flag => $mod) {
+                        if (! array_key_exists($flag, $st) || $st[$flag] === null) {
+                            // Module was not attempted by this sidecar; leave untouched
+                            continue;
+                        }
+                        $k = "{$prefix}:device:{$did}:{$mod}";
+                        if ($st[$flag]) {
+                            $pipe->eval(self::LUA_SET_IF_NEWER, [$k, $ts, $ttlStr], 1);
+                            $isSuccessOp[] = true;
+                        } else {
+                            // Record timestamped failure and remove ts so delayed older successes cannot override it
+                            $pipe->eval(self::LUA_DEL_IF_NOT_NEWER, [$k, $ts, $ttlStr], 1);
+                            $isSuccessOp[] = false;
+                        }
                     }
-                    $k = "{$prefix}:device:{$did}:{$mod}";
-                    if ($st[$flag]) {
-                        $pipe->eval(self::LUA_SET_IF_NEWER, [$k, $ts, (string) $ttl], 1);
-                        $isSuccessOp[] = true;
-                    } else {
-                        // Record timestamped failure and remove ts so delayed older successes cannot override it
-                        $pipe->eval(self::LUA_DEL_IF_NOT_NEWER, [$k, $ts, (string) $ttl], 1);
-                        $isSuccessOp[] = false;
+                }
+                $results = $pipe->exec();
+                if (is_array($results)) {
+                    foreach ($results as $idx => $val) {
+                        if (($isSuccessOp[$idx] ?? false) && (int) $val === 1) {
+                            $written++;
+                        }
                     }
                 }
             }
-            $results = $pipe->exec();
-            if (is_array($results)) {
-                foreach ($results as $idx => $val) {
-                    if (($isSuccessOp[$idx] ?? false) && (int) $val === 1) {
-                        $written++;
-                    }
-                }
-            }
+        } finally {
+            $redis->close();
         }
-        $redis->close();
 
         return $written;
     }
@@ -103,7 +126,7 @@ LUA;
      * Invalidate Redis skip markers for ALL attempted devices/modules when a required sink write fails,
      * comparing timestamps atomically so an older attempt can never erase a newer success.
      *
-     * @param  array<int, array{device_id:int, ts:int, ports_ok:?bool, procs_ok:?bool, mems_ok:?bool, sensors_ok?:?bool}>  $deviceStates
+     * @param  array<int, array{device_id:int, ts:int, ports_ok:?bool, procs_ok:?bool, mems_ok:?bool, sensors_ok?:?bool, storage_ok?:?bool, bgp_ok?:?bool}>  $deviceStates
      */
     public static function invalidateRedis(Config $cfg, array $deviceStates): int
     {
@@ -111,9 +134,11 @@ LUA;
             return 0;
         }
         $u = parse_url((string) $cfg->get('redis', 'url', 'redis://127.0.0.1:6379/0'));
-        $host = $u['host'] ?? '127.0.0.1';
+        $host = trim((string) ($u['host'] ?? '127.0.0.1'), '[]');
         $port = (int) ($u['port'] ?? 6379);
+        $user = ! empty($u['user']) ? urldecode((string) $u['user']) : null;
         $pass = ! empty($u['pass']) ? urldecode((string) $u['pass']) : null;
+        $scheme = strtolower((string) ($u['scheme'] ?? 'redis'));
         $db = isset($u['path']) ? (int) ltrim($u['path'], '/') : 0;
         $prefix = rtrim((string) $cfg->get('redis', 'key_prefix', 'librenms:fastpoller'), ':');
         $ttlStr = (string) max(30, (int) $cfg->get('redis', 'ttl_secs', 120));
@@ -122,7 +147,7 @@ LUA;
         foreach ($deviceStates as $st) {
             $did = $st['device_id'];
             $ts = (string) $st['ts'];
-            foreach (['ports_ok' => 'ports', 'procs_ok' => 'processors', 'mems_ok' => 'mempools', 'sensors_ok' => 'sensors'] as $flag => $mod) {
+            foreach (self::MODULE_FLAGS as $flag => $mod) {
                 if (! array_key_exists($flag, $st) || $st[$flag] === null) {
                     continue;
                 }
@@ -136,68 +161,72 @@ LUA;
         try {
             if (class_exists(\Redis::class)) {
                 $redis = new \Redis();
-                $redis->connect($host, $port, 2.0);
-                if ($pass !== null && $pass !== '') {
-                    $redis->auth($pass);
+                $connectHost = ($scheme === 'rediss' || $scheme === 'tls') ? 'tls://' . self::bracketIpv6($host) : self::bracketIpv6($host);
+                if (! $redis->connect($connectHost, $port, 2.0)) {
+                    return 0;
                 }
-                if ($db > 0) {
-                    $redis->select($db);
-                }
-                $deleted = 0;
-                foreach (array_chunk($entries, 500) as $chunk) {
-                    $pipe = $redis->multi(\Redis::PIPELINE);
-                    foreach ($chunk as [$k, $ts]) {
-                        $pipe->eval(self::LUA_DEL_IF_NOT_NEWER, [$k, $ts, $ttlStr], 1);
+                try {
+                    if ($pass !== null && $pass !== '') {
+                        $authArg = ($user !== null && $user !== '') ? [$user, $pass] : $pass;
+                        if (! $redis->auth($authArg)) {
+                            return 0;
+                        }
                     }
-                    $res = $pipe->exec();
-                    if (is_array($res)) {
-                        foreach ($res as $r) {
-                            $deleted += (int) $r;
+                    if ($db > 0 && ! $redis->select($db)) {
+                        return 0;
+                    }
+                    $deleted = 0;
+                    foreach (array_chunk($entries, 500) as $chunk) {
+                        $pipe = $redis->multi(\Redis::PIPELINE);
+                        foreach ($chunk as [$k, $ts]) {
+                            $pipe->eval(self::LUA_DEL_IF_NOT_NEWER, [$k, $ts, $ttlStr], 1);
+                        }
+                        $res = $pipe->exec();
+                        if (is_array($res)) {
+                            foreach ($res as $r) {
+                                $deleted += (int) $r;
+                            }
+                        }
+                    }
+
+                    return $deleted;
+                } finally {
+                    $redis->close();
+                }
+            }
+
+            $sock = self::openRespSocket($host, $port, $scheme, $user, $pass, $db);
+            if ($sock === null) {
+                return 0;
+            }
+            $deleted = 0;
+            try {
+                $shaDel = self::respScriptLoad($sock, self::LUA_DEL_IF_NOT_NEWER);
+                foreach (array_chunk($entries, 250) as $chunk) {
+                    $buf = '';
+                    foreach ($chunk as [$k, $ts]) {
+                        $buf .= $shaDel !== null
+                            ? self::respEncode(['EVALSHA', $shaDel, '1', $k, $ts, $ttlStr])
+                            : self::respEncode(['EVAL', self::LUA_DEL_IF_NOT_NEWER, '1', $k, $ts, $ttlStr]);
+                    }
+                    if (! self::writeAllStream($sock, $buf)) {
+                        break;
+                    }
+                    for ($i = 0; $i < count($chunk); $i++) {
+                        $reply = fgets($sock);
+                        if ($reply === false) {
+                            break 2;
+                        }
+                        if (trim($reply) === ':1') {
+                            $deleted++;
                         }
                     }
                 }
-                $redis->close();
-
-                return $deleted;
+            } finally {
+                fclose($sock);
             }
 
-            $sock = @stream_socket_client("tcp://{$host}:{$port}", $errno, $errstr, 2.0);
-            if (! is_resource($sock)) {
-                return 0;
-            }
-            stream_set_timeout($sock, 2);
-            $encode = static function (array $parts): string {
-                $out = '*' . count($parts) . "\r\n";
-                foreach ($parts as $p) {
-                    $s = (string) $p;
-                    $out .= '$' . strlen($s) . "\r\n" . $s . "\r\n";
-                }
-
-                return $out;
-            };
-            if ($pass !== null && $pass !== '') {
-                fwrite($sock, $encode(['AUTH', $pass]));
-                fgets($sock);
-            }
-            if ($db > 0) {
-                fwrite($sock, $encode(['SELECT', (string) $db]));
-                fgets($sock);
-            }
-            foreach (array_chunk($entries, 250) as $chunk) {
-                $buf = '';
-                foreach ($chunk as [$k, $ts]) {
-                    $buf .= $encode(['EVAL', self::LUA_DEL_IF_NOT_NEWER, '1', $k, $ts, $ttlStr]);
-                }
-                fwrite($sock, $buf);
-                for ($i = 0; $i < count($chunk); $i++) {
-                    if (fgets($sock) === false) {
-                        break;
-                    }
-                }
-            }
-            fclose($sock);
-
-            return count($entries);
+            return $deleted;
         } catch (\Throwable) {
             return 0;
         }
@@ -206,90 +235,172 @@ LUA;
     /**
      * Zero-dependency pure-PHP TCP RESP pipelined fallback when ext-redis (php-redis) is not installed.
      *
-     * @param  array<int, array{device_id:int, ts:int, ports_ok:?bool, procs_ok:?bool, mems_ok:?bool, sensors_ok?:?bool}>  $deviceStates
+     * @param  array<int, array{device_id:int, ts:int, ports_ok:?bool, procs_ok:?bool, mems_ok:?bool, sensors_ok?:?bool, storage_ok?:?bool, bgp_ok?:?bool}>  $deviceStates
      */
     private static function writeRedisResp(
         string $host,
         int $port,
+        ?string $user,
         ?string $pass,
+        string $scheme,
         int $db,
         string $prefix,
         int $ttl,
         array $deviceStates,
     ): int {
-        $sock = @stream_socket_client("tcp://{$host}:{$port}", $errno, $errstr, 2.0);
-        if (! is_resource($sock)) {
-            return 0;
-        }
-        stream_set_timeout($sock, 2);
-
-        $encode = static function (array $parts): string {
-            $out = '*' . count($parts) . "\r\n";
-            foreach ($parts as $p) {
-                $s = (string) $p;
-                $out .= '$' . strlen($s) . "\r\n" . $s . "\r\n";
-            }
-
-            return $out;
-        };
-
-        $readReplies = static function ($fp, int $count): void {
-            for ($i = 0; $i < $count; $i++) {
-                $line = fgets($fp);
-                if ($line === false) {
-                    break;
-                }
-            }
-        };
-
-        if ($pass !== null && $pass !== '') {
-            fwrite($sock, $encode(['AUTH', $pass]));
-            $readReplies($sock, 1);
-        }
-        if ($db > 0) {
-            fwrite($sock, $encode(['SELECT', (string) $db]));
-            $readReplies($sock, 1);
+        $sock = self::openRespSocket($host, $port, $scheme, $user, $pass, $db);
+        if ($sock === null) {
+            throw new \RuntimeException("Redis RESP connect/auth failed ({$host}:{$port})");
         }
 
         $written = 0;
         $ttlStr = (string) $ttl;
-        foreach (array_chunk($deviceStates, 250) as $chunk) {
-            $buf = '';
-            $isSuccessOp = [];
-            foreach ($chunk as $st) {
-                $did = $st['device_id'];
-                $ts = (string) $st['ts'];
-                foreach (['ports_ok' => 'ports', 'procs_ok' => 'processors', 'mems_ok' => 'mempools', 'sensors_ok' => 'sensors'] as $flag => $mod) {
-                    if (! array_key_exists($flag, $st) || $st[$flag] === null) {
-                        continue;
+        try {
+            $shaSet = self::respScriptLoad($sock, self::LUA_SET_IF_NEWER);
+            $shaDel = self::respScriptLoad($sock, self::LUA_DEL_IF_NOT_NEWER);
+
+            foreach (array_chunk($deviceStates, 250) as $chunk) {
+                $buf = '';
+                $isSuccessOp = [];
+                foreach ($chunk as $st) {
+                    $did = $st['device_id'];
+                    $ts = (string) $st['ts'];
+                    foreach (self::MODULE_FLAGS as $flag => $mod) {
+                        if (! array_key_exists($flag, $st) || $st[$flag] === null) {
+                            continue;
+                        }
+                        $k = "{$prefix}:device:{$did}:{$mod}";
+                        if ($st[$flag]) {
+                            $buf .= $shaSet !== null
+                                ? self::respEncode(['EVALSHA', $shaSet, '1', $k, $ts, $ttlStr])
+                                : self::respEncode(['EVAL', self::LUA_SET_IF_NEWER, '1', $k, $ts, $ttlStr]);
+                            $isSuccessOp[] = true;
+                        } else {
+                            $buf .= $shaDel !== null
+                                ? self::respEncode(['EVALSHA', $shaDel, '1', $k, $ts, $ttlStr])
+                                : self::respEncode(['EVAL', self::LUA_DEL_IF_NOT_NEWER, '1', $k, $ts, $ttlStr]);
+                            $isSuccessOp[] = false;
+                        }
                     }
-                    $k = "{$prefix}:device:{$did}:{$mod}";
-                    if ($st[$flag]) {
-                        $buf .= $encode(['EVAL', self::LUA_SET_IF_NEWER, '1', $k, $ts, $ttlStr]);
-                        $isSuccessOp[] = true;
-                    } else {
-                        $buf .= $encode(['EVAL', self::LUA_DEL_IF_NOT_NEWER, '1', $k, $ts, $ttlStr]);
-                        $isSuccessOp[] = false;
+                }
+                if ($isSuccessOp !== []) {
+                    if (! self::writeAllStream($sock, $buf)) {
+                        throw new \RuntimeException('Redis RESP short write');
+                    }
+                    foreach ($isSuccessOp as $isOk) {
+                        $line = fgets($sock);
+                        if ($line === false) {
+                            throw new \RuntimeException('Redis RESP read failed');
+                        }
+                        if ($isOk && trim($line) === ':1') {
+                            $written++;
+                        }
                     }
                 }
             }
-            if ($isSuccessOp !== []) {
-                fwrite($sock, $buf);
-                foreach ($isSuccessOp as $isOk) {
-                    $line = fgets($sock);
-                    if ($line === false) {
-                        break;
-                    }
-                    if ($isOk && trim($line) === ':1') {
-                        $written++;
-                    }
-                }
+        } finally {
+            fclose($sock);
+        }
+
+        return $written;
+    }
+
+    /** @return resource|null */
+    private static function openRespSocket(string $host, int $port, string $scheme, ?string $user, ?string $pass, int $db)
+    {
+        $proto = ($scheme === 'rediss' || $scheme === 'tls') ? 'tls' : 'tcp';
+        $target = "{$proto}://" . self::bracketIpv6($host) . ":{$port}";
+        $sock = @stream_socket_client($target, $errno, $errstr, 2.0);
+        if (! is_resource($sock)) {
+            return null;
+        }
+        stream_set_timeout($sock, 5);
+
+        if ($pass !== null && $pass !== '') {
+            $authCmd = ($user !== null && $user !== '') ? ['AUTH', $user, $pass] : ['AUTH', $pass];
+            if (! self::writeAllStream($sock, self::respEncode($authCmd))) {
+                fclose($sock);
+
+                return null;
+            }
+            $reply = fgets($sock);
+            if ($reply === false || ! str_starts_with($reply, '+')) {
+                fclose($sock);
+
+                return null;
+            }
+        }
+        if ($db > 0) {
+            if (! self::writeAllStream($sock, self::respEncode(['SELECT', (string) $db]))) {
+                fclose($sock);
+
+                return null;
+            }
+            $reply = fgets($sock);
+            if ($reply === false || ! str_starts_with($reply, '+')) {
+                fclose($sock);
+
+                return null;
             }
         }
 
-        fclose($sock);
+        return $sock;
+    }
 
-        return $written;
+    /** @param resource $sock */
+    private static function respScriptLoad($sock, string $lua): ?string
+    {
+        if (! self::writeAllStream($sock, self::respEncode(['SCRIPT', 'LOAD', $lua]))) {
+            return null;
+        }
+        $hdr = fgets($sock);
+        if ($hdr === false || ! str_starts_with($hdr, '$')) {
+            return null;
+        }
+        $len = (int) substr(trim($hdr), 1);
+        if ($len <= 0) {
+            return null;
+        }
+        $sha = fread($sock, $len + 2);
+        if ($sha === false || strlen($sha) < $len) {
+            return null;
+        }
+
+        return substr($sha, 0, $len);
+    }
+
+    /** @param list<string> $parts */
+    private static function respEncode(array $parts): string
+    {
+        $out = '*' . count($parts) . "\r\n";
+        foreach ($parts as $p) {
+            $out .= '$' . strlen($p) . "\r\n" . $p . "\r\n";
+        }
+
+        return $out;
+    }
+
+    /** @param resource $stream */
+    private static function writeAllStream($stream, string $data): bool
+    {
+        $len = strlen($data);
+        $off = 0;
+        while ($off < $len) {
+            $n = @fwrite($stream, $off === 0 ? $data : substr($data, $off));
+            if ($n === false || $n === 0) {
+                return false;
+            }
+            $off += $n;
+        }
+
+        return true;
+    }
+
+    private static function bracketIpv6(string $host): string
+    {
+        $clean = trim($host, '[]');
+
+        return str_contains($clean, ':') ? "[{$clean}]" : $clean;
     }
 
     /** @param string[] $updateLines */
@@ -313,7 +424,12 @@ LUA;
             return ['written' => 0, 'failed_modules' => [], 'unattributed_errors' => 0];
         }
         $addr = (string) $cfg->get('rrdcached', 'address', 'unix:/run/rrdcached/rrdcached.sock');
-        $target = str_starts_with($addr, 'unix:') ? 'unix://' . substr($addr, 5) : 'tcp://' . ltrim(str_replace('tcp:', '', $addr), '/');
+        if (str_starts_with($addr, 'unix:')) {
+            $target = 'unix://' . substr($addr, 5);
+        } else {
+            $tcpAddr = preg_replace('/^tcp:\/{0,2}/i', '', $addr) ?? $addr;
+            $target = 'tcp://' . $tcpAddr;
+        }
         $sock = @stream_socket_client($target, $errno, $errstr, 5.0);
         if ($sock === false) {
             throw new \RuntimeException("rrdcached connect failed ({$target}): {$errstr}");
@@ -336,35 +452,45 @@ LUA;
         $failedModules = [];
         $unattributedErrors = 0;
 
-        foreach (array_chunk($items, $batchSize) as $chunk) {
-            $writeAll($sock, "BATCH\n");
-            $goAhead = fgets($sock);
-            if ($goAhead === false || ! str_starts_with($goAhead, '0')) {
-                throw new \RuntimeException('rrdcached BATCH rejected: ' . trim((string) $goAhead));
-            }
-            $lines = array_column($chunk, 'line');
-            $writeAll($sock, implode("\n", $lines) . "\n.\n");
-            $header = fgets($sock);
-            if ($header === false || ! preg_match("/^(\d+)/", $header, $m)) {
-                throw new \RuntimeException('rrdcached unexpected BATCH response: ' . trim((string) $header));
-            }
-            $errs = (int) $m[1];
-            for ($i = 0; $i < $errs; $i++) {
-                $errLine = (string) fgets($sock);
-                if (preg_match("/^(\d+)\s+/", $errLine, $em)) {
-                    $idx = (int) $em[1] - 1;
-                    $item = $chunk[$idx] ?? null;
-                    if ($item !== null && $item['device_id'] > 0 && $item['module'] !== '') {
-                        $failedModules[$item['device_id'] . ':' . $item['module']] = true;
-                        continue;
-                    }
+        try {
+            foreach (array_chunk($items, $batchSize) as $chunk) {
+                $writeAll($sock, "BATCH\n");
+                $goAhead = fgets($sock);
+                if ($goAhead === false || ! str_starts_with($goAhead, '0')) {
+                    throw new \RuntimeException('rrdcached BATCH rejected: ' . trim((string) $goAhead));
                 }
-                $unattributedErrors++;
+                // Strip any embedded newlines to prevent BATCH protocol framing injection
+                $lines = array_map(
+                    static fn (array $item): string => str_replace(["\r", "\n"], '', $item['line']),
+                    $chunk
+                );
+                $writeAll($sock, implode("\n", $lines) . "\n.\n");
+                $header = fgets($sock);
+                if ($header === false || ! preg_match('/^(\d+)/', $header, $m)) {
+                    throw new \RuntimeException('rrdcached unexpected BATCH response: ' . trim((string) $header));
+                }
+                $errs = (int) $m[1];
+                for ($i = 0; $i < $errs; $i++) {
+                    $errLine = fgets($sock);
+                    if ($errLine === false) {
+                        throw new \RuntimeException('rrdcached connection dropped mid-error list');
+                    }
+                    if (preg_match('/^(\d+)\s+/', $errLine, $em)) {
+                        $idx = (int) $em[1] - 1;
+                        $item = $chunk[$idx] ?? null;
+                        if ($item !== null && $item['device_id'] > 0 && $item['module'] !== '') {
+                            $failedModules[$item['device_id'] . ':' . $item['module']] = true;
+                            continue;
+                        }
+                    }
+                    $unattributedErrors++;
+                }
+                $written += max(0, count($chunk) - $errs);
             }
-            $written += max(0, count($chunk) - $errs);
+            $writeAll($sock, "QUIT\n");
+        } finally {
+            fclose($sock);
         }
-        $writeAll($sock, "QUIT\n");
-        fclose($sock);
 
         return ['written' => $written, 'failed_modules' => $failedModules, 'unattributed_errors' => $unattributedErrors];
     }
@@ -390,11 +516,14 @@ LUA;
             $body = implode("\n", $chunk) . "\n";
             $headers = ['Content-Type: text/plain; charset=utf-8'];
             if ($token !== '') {
-                $headers[] = "Authorization: Token {$token}";
+                $headers[] = "Authorization: Bearer {$token}";
             }
-            if ($useGzip) {
-                $body = gzencode($body, 1);
-                $headers[] = 'Content-Encoding: gzip';
+            if ($useGzip && function_exists('gzencode')) {
+                $encoded = gzencode($body, 1);
+                if ($encoded !== false) {
+                    $body = $encoded;
+                    $headers[] = 'Content-Encoding: gzip';
+                }
             }
             curl_setopt_array($ch, [
                 CURLOPT_URL => $url,
@@ -404,10 +533,13 @@ LUA;
                 CURLOPT_RETURNTRANSFER => true,
                 CURLOPT_TIMEOUT => $timeoutSec,
             ]);
-            curl_exec($ch);
-            $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            if ($code >= 200 && $code < 300) {
+            $respBody = curl_exec($ch);
+            $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            if ($respBody !== false && $code >= 200 && $code < 300) {
                 $written += count($chunk);
+            } else {
+                $err = curl_error($ch);
+                fwrite(STDERR, "WARN tsdb batch write failed (HTTP {$code}" . ($err !== '' ? ", {$err}" : '') . ")\n");
             }
         }
 
@@ -416,10 +548,11 @@ LUA;
 
     public static function escapeTag(string $v): string
     {
-        if ($v === '') {
+        $clean = str_replace(["\r", "\n"], ' ', $v);
+        if ($clean === '') {
             return '_blank_';
         }
 
-        return str_replace(['\\', ',', ' ', '='], ['\\\\', '\\,', '\\ ', '\\='], $v);
+        return str_replace(['\\', ',', ' ', '='], ['\\\\', '\\,', '\\ ', '\\='], $clean);
     }
 }

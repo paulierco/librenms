@@ -12,9 +12,10 @@ return new class extends Migration
     {
         if (! Schema::hasTable('port_activity')) {
             Schema::create('port_activity', function (Blueprint $table): void {
-                $table->unsignedBigInteger('port_id')->primary();
+                $table->unsignedInteger('port_id')->primary();
                 $table->unsignedInteger('device_id')->index();
                 $table->string('last_oper_status', 16)->default('down');
+                $table->unsignedInteger('first_seen_at')->index();
                 $table->unsignedInteger('last_up_at')->nullable()->index();
                 $table->unsignedInteger('last_traffic_at')->nullable()->index();
                 $table->unsignedInteger('state_changes')->default(0);
@@ -26,8 +27,8 @@ return new class extends Migration
             Schema::create('mac_port_history', function (Blueprint $table): void {
                 $table->bigIncrements('id');
                 $table->unsignedInteger('device_id')->index();
-                $table->unsignedBigInteger('port_id');
-                $table->string('mac_address', 17)->index();
+                $table->unsignedInteger('port_id');
+                $table->string('mac_address', 17);
                 $table->unsignedSmallInteger('vlan_id')->default(0);
                 $table->unsignedInteger('first_seen_at');
                 $table->unsignedInteger('last_seen_at')->index();

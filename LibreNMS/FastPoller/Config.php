@@ -85,7 +85,8 @@ final class Config
         for ($i = 0; $i < $len; $i++) {
             $ch = $val[$i];
             if ($inStr) {
-                if ($ch === '\\' && $i + 1 < $len) {
+                // Only double-quoted TOML basic strings interpret backslash escapes; single-quoted literal strings do not
+                if ($quote === '"' && $ch === '\\' && $i + 1 < $len) {
                     $i++;
                     continue;
                 }
@@ -113,8 +114,11 @@ final class Config
         if ($v === 'false') {
             return false;
         }
-        if (strlen($v) >= 2 && (($v[0] === '"' && str_ends_with($v, '"')) || ($v[0] === "\x27" && str_ends_with($v, "\x27")))) {
+        if (strlen($v) >= 2 && $v[0] === '"' && str_ends_with($v, '"')) {
             return stripcslashes(substr($v, 1, -1));
+        }
+        if (strlen($v) >= 2 && $v[0] === "\x27" && str_ends_with($v, "\x27")) {
+            return substr($v, 1, -1);
         }
         if (str_starts_with($v, '[') && str_ends_with($v, ']')) {
             $inner = trim(substr($v, 1, -1));
@@ -122,7 +126,10 @@ final class Config
                 return [];
             }
 
-            return array_map(fn (string $item): mixed => self::parseValue(trim($item)), explode(',', $inner));
+            return array_map(
+                fn (string $item): mixed => self::parseValue(trim($item)),
+                self::splitTomlArray($inner)
+            );
         }
         if (preg_match("/^-?\d+$/", $v)) {
             return (int) $v;
@@ -132,5 +139,46 @@ final class Config
         }
 
         return $v;
+    }
+
+    /** @return list<string> */
+    private static function splitTomlArray(string $inner): array
+    {
+        $items = [];
+        $cur = '';
+        $inStr = false;
+        $quote = '';
+        $len = strlen($inner);
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $inner[$i];
+            if ($inStr) {
+                $cur .= $ch;
+                if ($quote === '"' && $ch === '\\' && $i + 1 < $len) {
+                    $cur .= $inner[++$i];
+                    continue;
+                }
+                if ($ch === $quote) {
+                    $inStr = false;
+                }
+            } elseif ($ch === '"' || $ch === "\x27") {
+                $inStr = true;
+                $quote = $ch;
+                $cur .= $ch;
+            } elseif ($ch === ',') {
+                $trimmed = trim($cur);
+                if ($trimmed !== '') {
+                    $items[] = $trimmed;
+                }
+                $cur = '';
+            } else {
+                $cur .= $ch;
+            }
+        }
+        $trimmed = trim($cur);
+        if ($trimmed !== '') {
+            $items[] = $trimmed;
+        }
+
+        return $items;
     }
 }

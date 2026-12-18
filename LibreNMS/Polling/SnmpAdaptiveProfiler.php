@@ -160,7 +160,9 @@ class SnmpAdaptiveProfiler
             ) {
                 $this->cycleStats[$deviceId]['rtt_ms'][] = $durationMs;
             } elseif ($isBulkWalk) {
-                if ($this->isSlowBulkWalk($device, $deviceId, $durationMs)) {
+                // Only treat an exit-0 valid bulk walk as stalled when it returned very few OIDs (<10)
+                // after >2.5s; healthy walks over large port/routing/FDB tables legitimately take >2.5s.
+                if (count($event->response->values()) < 10 && $this->isSlowBulkWalk($device, $deviceId, $durationMs)) {
                     $this->recordSlowWalkBackoff($device, $deviceId);
                 } else {
                     $this->cycleStats[$deviceId]['saw_walk_success'] = true;
@@ -383,13 +385,12 @@ class SnmpAdaptiveProfiler
         $this->cycleStats[$deviceId]['slow_walks']++;
 
         if (! $this->cycleStats[$deviceId]['backed_off_mid_poll']) {
-            $this->backoffInMemory($device, isTooBig: false);
+            $this->backoffInMemory($device, isTooBig: false, countAsTimeout: false);
             $this->cycleStats[$deviceId]['backed_off_mid_poll'] = true;
-            $this->cycleStats[$deviceId]['mid_poll_timeout_backoffs']++;
         }
     }
 
-    private function backoffInMemory(Device $device, bool $isTooBig): void
+    private function backoffInMemory(Device $device, bool $isTooBig, bool $countAsTimeout = true): void
     {
         $bounds = $this->bounds();
         $profile = $this->getOrLoadProfile($device);
@@ -399,7 +400,7 @@ class SnmpAdaptiveProfiler
 
         if ($isTooBig) {
             $profile->tooBig++;
-        } else {
+        } elseif ($countAsTimeout) {
             $profile->timeouts++;
         }
 
@@ -409,17 +410,22 @@ class SnmpAdaptiveProfiler
             $device->device_id,
             $prev,
             $profile->optimalMaxRep,
-            $isTooBig ? 'tooBig' : 'walk timeout'
+            $isTooBig ? 'tooBig' : ($countAsTimeout ? 'walk timeout' : 'slow walk')
         ));
     }
 
     private function persistProfile(Device $device, SnmpAdaptiveProfile $profile, ?SnmpAdaptiveProfile $baseline): void
     {
-        if (! $profile->isSignificantlyDifferentFrom($baseline)) {
+        $storageMode = $this->storageMode();
+        $needsTtlRefresh = $storageMode === 'cache'
+            && $baseline instanceof SnmpAdaptiveProfile
+            && ($profile->updatedAt - $baseline->updatedAt) >= intdiv(self::CACHE_TTL_SECONDS, 2);
+
+        if (! $needsTtlRefresh && ! $profile->isSignificantlyDifferentFrom($baseline)) {
             return;
         }
 
-        if ($this->storageMode() === 'attribs') {
+        if ($storageMode === 'attribs') {
             try {
                 $encoded = json_encode($profile->toArray(), JSON_THROW_ON_ERROR);
                 if ($device::class === Device::class) {

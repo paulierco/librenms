@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LibreNMS\Util;
 
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 
 /**
@@ -16,6 +17,15 @@ use Illuminate\Support\Facades\Schema;
  */
 final class PortActivityTracker
 {
+    private static ?bool $hasPortActivityTable = null;
+    private static ?bool $hasMacHistoryTable = null;
+
+    public static function resetSchemaCache(): void
+    {
+        self::$hasPortActivityTable = null;
+        self::$hasMacHistoryTable = null;
+    }
+
     public static function normalizeMac(string $raw): string
     {
         $hex = strtolower((string) preg_replace('/[^0-9a-fA-F]/', '', $raw));
@@ -30,8 +40,8 @@ final class PortActivityTracker
      * Compute minimal change-only upsert rows for `port_activity`.
      *
      * @param  list<array{port_id:int, device_id:int, oper_status:string, has_traffic:bool}>  $observed
-     * @param  array<int, array{last_oper_status:string, last_up_at:?int, last_traffic_at:?int, state_changes:int, updated_at:int}>  $existing
-     * @return list<array{port_id:int, device_id:int, last_oper_status:string, last_up_at:?int, last_traffic_at:?int, state_changes:int, updated_at:int}>
+     * @param  array<int, array{last_oper_status:string, first_seen_at?:int, last_up_at:?int, last_traffic_at:?int, state_changes:int, updated_at:int}>  $existing
+     * @return list<array{port_id:int, device_id:int, last_oper_status:string, first_seen_at:int, last_up_at:?int, last_traffic_at:?int, state_changes:int, updated_at:int}>
      */
     public static function computeActivityDelta(
         array $observed,
@@ -44,7 +54,7 @@ final class PortActivityTracker
 
         foreach ($observed as $row) {
             $pid = $row['port_id'];
-            $status = strtolower(trim($row['oper_status']));
+            $status = substr(strtolower(trim($row['oper_status'])), 0, 16) ?: 'down';
             $isUp = $status === 'up';
             $hasTraffic = $row['has_traffic'];
             $prev = $existing[$pid] ?? null;
@@ -54,6 +64,7 @@ final class PortActivityTracker
                     'port_id' => $pid,
                     'device_id' => $row['device_id'],
                     'last_oper_status' => $status,
+                    'first_seen_at' => $nowTs,
                     'last_up_at' => $isUp ? $nowTs : null,
                     'last_traffic_at' => $hasTraffic ? $nowTs : null,
                     'state_changes' => 0,
@@ -75,6 +86,7 @@ final class PortActivityTracker
                 'port_id' => $pid,
                 'device_id' => $row['device_id'],
                 'last_oper_status' => $status,
+                'first_seen_at' => $prev['first_seen_at'] ?? $nowTs,
                 'last_up_at' => $isUp ? $nowTs : $prev['last_up_at'],
                 'last_traffic_at' => $hasTraffic ? $nowTs : $prev['last_traffic_at'],
                 'state_changes' => $prev['state_changes'] + ($statusChanged ? 1 : 0),
@@ -83,6 +95,50 @@ final class PortActivityTracker
         }
 
         return $upserts;
+    }
+
+    /**
+     * Persist change-only port activity updates for a polled device.
+     *
+     * @param  list<array{port_id:int, device_id:int, oper_status:string, has_traffic:bool}>  $observed
+     */
+    public static function recordPortActivity(int $deviceId, array $observed, ?int $nowTs = null, int $refreshIntervalSecs = 3600): void
+    {
+        if ($deviceId <= 0 || $observed === [] || ! self::hasPortActivityTable()) {
+            return;
+        }
+
+        $ts = $nowTs ?? time();
+        try {
+            $existing = [];
+            foreach (DB::table('port_activity')
+                ->where('device_id', $deviceId)
+                ->get(['port_id', 'last_oper_status', 'first_seen_at', 'last_up_at', 'last_traffic_at', 'state_changes', 'updated_at']) as $row) {
+                $existing[(int) $row->port_id] = [
+                    'last_oper_status' => (string) $row->last_oper_status,
+                    'first_seen_at' => (int) $row->first_seen_at,
+                    'last_up_at' => $row->last_up_at !== null ? (int) $row->last_up_at : null,
+                    'last_traffic_at' => $row->last_traffic_at !== null ? (int) $row->last_traffic_at : null,
+                    'state_changes' => (int) $row->state_changes,
+                    'updated_at' => (int) $row->updated_at,
+                ];
+            }
+
+            $upserts = self::computeActivityDelta($observed, $existing, $ts, $refreshIntervalSecs);
+            if ($upserts === []) {
+                return;
+            }
+
+            foreach (array_chunk($upserts, 500) as $chunk) {
+                DB::table('port_activity')->upsert(
+                    $chunk,
+                    ['port_id'],
+                    ['device_id', 'last_oper_status', 'last_up_at', 'last_traffic_at', 'state_changes', 'updated_at'],
+                );
+            }
+        } catch (\Throwable $e) {
+            Log::debug('PortActivityTracker::recordPortActivity failed: ' . $e->getMessage());
+        }
     }
 
     /**
@@ -118,6 +174,9 @@ final class PortActivityTracker
                 continue;
             }
             $key = "{$obs['device_id']}:{$obs['port_id']}:{$obs['vlan_id']}:{$mac}";
+            if (isset($seenKeys[$key])) {
+                continue;
+            }
             $seenKeys[$key] = true;
 
             if (! isset($activeByKey[$key])) {
@@ -150,13 +209,63 @@ final class PortActivityTracker
     }
 
     /**
+     * Persist delta-only MAC-on-port intervals for a device's observed FDB table.
+     *
+     * @param  list<array{device_id:int, port_id:int, mac_address:string, vlan_id:int}>  $observed
+     */
+    public static function recordMacObservations(int $deviceId, array $observed, ?int $nowTs = null, int $touchIntervalSecs = 3600): void
+    {
+        if ($deviceId <= 0 || ! self::hasMacHistoryTable()) {
+            return;
+        }
+
+        $ts = $nowTs ?? time();
+        try {
+            $active = [];
+            foreach (DB::table('mac_port_history')
+                ->where('device_id', $deviceId)
+                ->where('active', true)
+                ->get(['id', 'device_id', 'port_id', 'mac_address', 'vlan_id', 'last_seen_at']) as $row) {
+                $active[] = [
+                    'id' => (int) $row->id,
+                    'device_id' => (int) $row->device_id,
+                    'port_id' => (int) $row->port_id,
+                    'mac_address' => (string) $row->mac_address,
+                    'vlan_id' => (int) $row->vlan_id,
+                    'last_seen_at' => (int) $row->last_seen_at,
+                ];
+            }
+
+            $delta = self::computeMacDelta($observed, $active, $ts, $touchIntervalSecs);
+
+            if ($delta['close'] !== []) {
+                foreach (array_chunk($delta['close'], 500) as $ids) {
+                    DB::table('mac_port_history')->whereIntegerInRaw('id', $ids)->update(['active' => false]);
+                }
+            }
+            if ($delta['touch'] !== []) {
+                foreach (array_chunk($delta['touch'], 500) as $ids) {
+                    DB::table('mac_port_history')->whereIntegerInRaw('id', $ids)->update(['last_seen_at' => $ts]);
+                }
+            }
+            if ($delta['insert'] !== []) {
+                foreach (array_chunk($delta['insert'], 500) as $chunk) {
+                    DB::table('mac_port_history')->insert($chunk);
+                }
+            }
+        } catch (\Throwable $e) {
+            Log::debug('PortActivityTracker::recordMacObservations failed: ' . $e->getMessage());
+        }
+    }
+
+    /**
      * Query switch ports that have been operationally down with no traffic for at least `$days`.
      *
      * @return list<array{device_id:int, hostname:string, port_id:int, ifName:string, ifAlias:string, last_oper_status:string, last_up_at:?int, last_traffic_at:?int, unused_days:int}>
      */
     public static function unusedPorts(int $days = 90, ?int $deviceId = null, int $limit = 200): array
     {
-        if (! Schema::hasTable('port_activity')) {
+        if (! self::hasPortActivityTable()) {
             return [];
         }
 
@@ -169,6 +278,7 @@ final class PortActivityTracker
             ->where('pa.last_oper_status', '!=', 'up')
             ->where('p.deleted', 0)
             ->where('p.disabled', 0)
+            ->where('pa.first_seen_at', '<=', $cutoff)
             ->where(static function ($q) use ($cutoff): void {
                 $q->whereNull('pa.last_up_at')->orWhere('pa.last_up_at', '<=', $cutoff);
             })
@@ -188,18 +298,20 @@ final class PortActivityTracker
                 'p.ifName',
                 'p.ifAlias',
                 'pa.last_oper_status',
+                'pa.first_seen_at',
                 'pa.last_up_at',
                 'pa.last_traffic_at',
                 'pa.updated_at',
             ])
-            ->orderByRaw('COALESCE(pa.last_up_at, 0) ASC')
+            ->orderByRaw('COALESCE(pa.last_up_at, pa.first_seen_at) ASC')
             ->limit(max(1, min(2000, $limit)))
             ->get();
 
         $out = [];
         foreach ($rows as $r) {
             $lastActive = max((int) ($r->last_up_at ?? 0), (int) ($r->last_traffic_at ?? 0));
-            $unusedDays = $lastActive > 0 ? (int) floor(($nowTs - $lastActive) / 86400) : $days;
+            $referenceTs = $lastActive > 0 ? $lastActive : (int) ($r->first_seen_at ?? 0);
+            $unusedDays = $referenceTs > 0 ? max(0, (int) floor(($nowTs - $referenceTs) / 86400)) : $days;
             $out[] = [
                 'device_id' => (int) $r->device_id,
                 'hostname' => (string) $r->hostname,
@@ -224,7 +336,7 @@ final class PortActivityTracker
     public static function findMacHistory(string $mac, int $limit = 50): array
     {
         $normalized = self::normalizeMac($mac);
-        if ($normalized === '' || ! Schema::hasTable('mac_port_history')) {
+        if ($normalized === '' || ! self::hasMacHistoryTable()) {
             return [];
         }
 
@@ -259,5 +371,31 @@ final class PortActivityTracker
         }
 
         return $out;
+    }
+
+    private static function hasPortActivityTable(): bool
+    {
+        if (self::$hasPortActivityTable !== null) {
+            return self::$hasPortActivityTable;
+        }
+
+        try {
+            return self::$hasPortActivityTable = Schema::hasTable('port_activity');
+        } catch (\Throwable) {
+            return false;
+        }
+    }
+
+    private static function hasMacHistoryTable(): bool
+    {
+        if (self::$hasMacHistoryTable !== null) {
+            return self::$hasMacHistoryTable;
+        }
+
+        try {
+            return self::$hasMacHistoryTable = Schema::hasTable('mac_port_history');
+        } catch (\Throwable) {
+            return false;
+        }
     }
 }

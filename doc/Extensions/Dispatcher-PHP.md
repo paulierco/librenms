@@ -6,7 +6,7 @@
 
 | CLI Option | LibreNMS Config Fallback | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `-w, --workers` | `service_poller_workers` | `16` | Maximum concurrent `lnms device:poll` worker subprocesses on this node. |
+| `-w, --workers` | `service_poller_workers` | `24` | Maximum concurrent `lnms device:poll` worker subprocesses on this node. |
 | `-g, --poller-group` | `distributed_poller_group` | `""` (all) | Comma-separated list of `poller_group` IDs assigned to this poller node. |
 | `-i, --interval` | `service_poller_frequency` | `300` | Polling cycle interval in seconds. |
 | `-t, --timeout` | `max(30, interval - 10)` | `290` | Per-device poll subprocess timeout in seconds before termination. |

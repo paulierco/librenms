@@ -11,10 +11,10 @@ use Illuminate\Support\Facades\Redis;
 /**
  * Tiered & event-driven poller module throttling (opt-in, fail-open).
  *
- * Allows slow-changing poller modules (such as `vlans`, `stp`, `arp-table`, `fdb-table`,
- * `entity-physical`, `os`, `ports-poe`, `packages`) to run on longer intervals (e.g. 15–60 min)
- * while high-frequency telemetry (`ports`, `processors`, `mempools`, `sensors`) continues on
- * every poll cycle.
+ * Allows slow-changing inventory/topology poller modules (such as `vlans`, `stp`,
+ * `arp-table`, `fdb-table`, `entity-physical`, `entity-state`, `packages`) to run on
+ * longer intervals (e.g. 15–60 min) while high-frequency telemetry (`ports`, `processors`,
+ * `mempools`, `sensors`, `os`, `hr-mib`, `ports-poe`) continues on every poll cycle.
  *
  * Manual polls (`lnms device:poll -m <module>`) and event-driven refresh triggers
  * (`triggerDeviceRefresh()`, e.g. on `sysUpTime` reset or interface-count change) always
@@ -30,10 +30,7 @@ final class ModuleThrottle
         'fdb-table' => 900,
         'entity-physical' => 3600,
         'entity-state' => 1800,
-        'os' => 3600,
-        'ports-poe' => 900,
         'packages' => 3600,
-        'hr-mib' => 900,
     ];
 
     /** @var (callable(string, string): mixed)|null */
@@ -85,23 +82,23 @@ final class ModuleThrottle
             return false;
         }
 
-        $nowTs = $now ?? time();
+        $nowTs = $now !== null ? (float) $now : microtime(true);
         $prefix = self::redisPrefix();
 
         $lastTs = self::readTimestamp("{$prefix}:device:{$deviceId}:{$module}", 'ts');
-        if ($lastTs === null || $lastTs <= 0) {
+        if ($lastTs === null || $lastTs <= 0.0) {
             return false;
         }
 
         // Event-driven refresh trigger (e.g. device reboot, ifNumber change, syslog/trap)
         $forceTs = self::readTimestamp("{$prefix}:device:{$deviceId}:force", 'ts');
-        if ($forceTs !== null && $forceTs >= $lastTs) {
+        if ($forceTs !== null && $forceTs > $lastTs) {
             return false;
         }
 
         $age = $nowTs - $lastTs;
 
-        return $age >= 0 && $age < $interval;
+        return $age >= 0.0 && $age < $interval;
     }
 
     /**
@@ -118,11 +115,11 @@ final class ModuleThrottle
             return;
         }
 
-        $nowTs = $now ?? time();
+        $nowStr = $now !== null ? (string) $now : sprintf('%.6f', microtime(true));
         $prefix = self::redisPrefix();
         $ttl = max($interval * 2, 3600);
 
-        self::writeHashField("{$prefix}:device:{$deviceId}:{$module}", 'ts', (string) $nowTs, $ttl);
+        self::writeHashField("{$prefix}:device:{$deviceId}:{$module}", 'ts', $nowStr, $ttl);
     }
 
     /**
@@ -131,14 +128,14 @@ final class ModuleThrottle
      */
     public static function triggerDeviceRefresh(int $deviceId, ?int $now = null): void
     {
-        if ($deviceId <= 0) {
+        if ($deviceId <= 0 || ! self::isEnabled()) {
             return;
         }
 
-        $nowTs = $now ?? time();
+        $nowStr = $now !== null ? (string) $now : sprintf('%.6f', microtime(true));
         $prefix = self::redisPrefix();
 
-        self::writeHashField("{$prefix}:device:{$deviceId}:force", 'ts', (string) $nowTs, 86400);
+        self::writeHashField("{$prefix}:device:{$deviceId}:force", 'ts', $nowStr, 86400);
     }
 
     /**
@@ -160,7 +157,7 @@ final class ModuleThrottle
         return rtrim($prefix !== '' ? $prefix : 'librenms:module_throttle', ':');
     }
 
-    private static function readTimestamp(string $key, string $field): ?int
+    private static function readTimestamp(string $key, string $field): ?float
     {
         try {
             $raw = self::$redisHashReader !== null
@@ -172,7 +169,7 @@ final class ModuleThrottle
             }
 
             if (is_numeric($raw)) {
-                return (int) $raw;
+                return (float) $raw;
             }
         } catch (\Throwable $throwable) {
             Log::debug('ModuleThrottle Redis read failed (failing open): ' . $throwable->getMessage());

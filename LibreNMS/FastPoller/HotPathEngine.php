@@ -152,27 +152,52 @@ final class HotPathEngine
      */
     public static function publishToRedis(Config $cfg, array $discoveryEvents, array $alerts): int
     {
-        if (! $cfg->get('redis', 'enabled', false) || ($discoveryEvents === [] && $alerts === [])) {
+        if (! $cfg->get('redis', 'enabled', false) || ($discoveryEvents === [] && $alerts === []) || ! class_exists(\Redis::class)) {
             return 0;
         }
         $u = parse_url((string) $cfg->get('redis', 'url', 'redis://127.0.0.1:6379/0'));
+        $host = trim((string) ($u['host'] ?? '127.0.0.1'), '[]');
+        $port = (int) ($u['port'] ?? 6379);
+        $user = ! empty($u['user']) ? urldecode((string) $u['user']) : null;
+        $pass = ! empty($u['pass']) ? urldecode((string) $u['pass']) : null;
+        $scheme = strtolower((string) ($u['scheme'] ?? 'redis'));
+        $db = isset($u['path']) ? (int) ltrim($u['path'], '/') : 0;
+
         $redis = new \Redis();
-        $redis->connect($u['host'] ?? '127.0.0.1', (int) ($u['port'] ?? 6379), 2.0);
-        $prefix = rtrim((string) $cfg->get('redis', 'key_prefix', 'librenms:fastpoller'), ':');
-
-        $count = 0;
-        $pipe = $redis->multi(\Redis::PIPELINE);
-        foreach ($discoveryEvents as $ev) {
-            $pipe->rPush("{$prefix}:discover_queue", json_encode($ev, JSON_THROW_ON_ERROR));
-            $count++;
+        $connectHost = ($scheme === 'rediss' || $scheme === 'tls')
+            ? 'tls://' . (str_contains($host, ':') ? "[{$host}]" : $host)
+            : (str_contains($host, ':') ? "[{$host}]" : $host);
+        if (! $redis->connect($connectHost, $port, 2.0)) {
+            return 0;
         }
-        foreach ($alerts as $al) {
-            $pipe->rPush("{$prefix}:alerts", json_encode($al, JSON_THROW_ON_ERROR));
-            $count++;
-        }
-        $pipe->exec();
-        $redis->close();
 
-        return $count;
+        try {
+            if ($pass !== null && $pass !== '') {
+                $authArg = ($user !== null && $user !== '') ? [$user, $pass] : $pass;
+                if (! $redis->auth($authArg)) {
+                    return 0;
+                }
+            }
+            if ($db > 0 && ! $redis->select($db)) {
+                return 0;
+            }
+            $prefix = rtrim((string) $cfg->get('redis', 'key_prefix', 'librenms:fastpoller'), ':');
+
+            $count = 0;
+            $pipe = $redis->multi(\Redis::PIPELINE);
+            foreach ($discoveryEvents as $ev) {
+                $pipe->rPush("{$prefix}:discover_queue", json_encode($ev, JSON_THROW_ON_ERROR));
+                $count++;
+            }
+            foreach ($alerts as $al) {
+                $pipe->rPush("{$prefix}:alerts", json_encode($al, JSON_THROW_ON_ERROR));
+                $count++;
+            }
+            $pipe->exec();
+
+            return $count;
+        } finally {
+            $redis->close();
+        }
     }
 }

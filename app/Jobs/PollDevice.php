@@ -114,7 +114,7 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
         // check and save status
         app(CheckDeviceAvailability::class)->execute($methodResults, true);
 
-        $this->pollModules();
+        $anyModuleThrottled = $this->pollModules();
         $methodResults->saveCheckedMethods();
 
         $measurement->end();
@@ -129,7 +129,8 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
                 $this->os->enableGraph('ping_perf');
             }
 
-            $this->os->persistGraphs($this->device->status); // save graphs but don't delete any if device is down
+            // Do not prune existing device graphs when the device is down or any module was throttled
+            $this->os->persistGraphs($this->device->status && ! $anyModuleThrottled);
             Log::info(sprintf("Enabled graphs (%s): %s\n\n",
                 $this->device->graphs->count(),
                 $this->device->graphs->pluck('graph')->implode(' ')
@@ -171,8 +172,10 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
         return DispatchPollingWork::downRetryBackoff();
     }
 
-    private function pollModules(): void
+    private function pollModules(): bool
     {
+        $anyThrottled = false;
+
         // update $device array status
         $this->deviceArray['status'] = $this->device->status;
         $this->deviceArray['status_reason'] = $this->device->status_reason;
@@ -197,6 +200,7 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
                 if ($should_poll && ModuleThrottle::shouldSkip($this->device->device_id, $module, $module_status->manual !== null)) {
                     Log::info("#### Skipping throttled poller module $module (within configured interval) ####\n");
                     $should_poll = false;
+                    $anyThrottled = true;
                 }
 
                 if ($should_poll) {
@@ -236,6 +240,8 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
                 ModulePolled::dispatch($this->device, $module);
             }
         }
+
+        return $anyThrottled;
     }
 
     private function initRrdDirectory(): void

@@ -51,7 +51,16 @@ class UnusedPortsReport extends LnmsCommand
 
         $days = max(1, (int) $this->option('days'));
         $deviceOpt = $this->option('device');
-        $deviceId = $deviceOpt !== null ? (int) $deviceOpt : null;
+        $deviceId = null;
+        if ($deviceOpt !== null && trim((string) $deviceOpt) !== '') {
+            $rawDev = trim((string) $deviceOpt);
+            if (! ctype_digit($rawDev) || (int) $rawDev <= 0) {
+                $this->error("Invalid --device value '{$rawDev}'. Expected a positive integer device_id.");
+
+                return self::INVALID;
+            }
+            $deviceId = (int) $rawDev;
+        }
         $rows = PortActivityTracker::unusedPorts($days, $deviceId, $limit);
 
         if ((bool) $this->option('json')) {

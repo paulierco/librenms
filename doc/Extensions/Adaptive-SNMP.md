@@ -9,7 +9,7 @@ LibreNMS supports optional per-device **adaptive SNMP profiling** (`snmp.adaptiv
 2. **RTT Measurement (Single-PDU Only):** During each poll cycle, `RecordAdaptiveSnmpMetrics` listens to `SnmpQueryExecuted` and records durations **only from successful single-PDU `snmpget`/`snmpgetnext` queries** (never multi-PDU walks). At `DevicePolled`, `PersistAdaptiveSnmpProfile` updates the device’s EWMA RTT (`alpha = 0.25`) from the cycle median and computes:
    `timeout_ms = clamp(ceil_100ms(rtt_multiplier * avg_rtt_ms), min_timeout_ms, max_timeout_ms)`
 3. **Automatic `max_repeaters` Backoff & Recovery:**
-   - Fast bulk-capable devices start at `initial_max_repeaters` (default `50`).
+   - Fast bulk-capable devices start at `initial_max_repeaters` (default `25`).
    - On a `tooBig` response or bulk-walk timeout on a reachable device, `optimal_max_rep` is **immediately halved in memory** (`>= min_max_repeaters`) so subsequent walks in the same poll cycle recover right away.
    - After 5 consecutive clean poll cycles with low RTT (`<= 250 ms`), `optimal_max_rep` steps back up by `+5` toward `max_max_repeaters`.
    - **Offline protection:** If a device is down or produces zero successful SNMP responses during a poll cycle, its stored profile is left untouched.

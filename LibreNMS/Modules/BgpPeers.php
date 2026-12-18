@@ -131,14 +131,19 @@ class BgpPeers implements Module
     public function poll(OS $os, DataStorageInterface $datastore): void
     {
         $device = $os->getDevice();
-        if (FastPoller::shouldSkipPhpBgpPeers($device->device_id)) {
-            Log::info('FastPoller: skipping PHP bgp-peers poll (fresh Redis heartbeat)');
-
-            return;
-        }
         $peers = $device->bgppeers()->whereIn('context_name', $device->getVrfContexts())->get();
 
         if ($peers->isEmpty()) {
+            return;
+        }
+
+        // Only skip PHP bgp-peers when all peers are global-context IPv4 RFC 4273 peers
+        $allGlobalIpv4 = $peers->every(static fn (BgpPeer $p): bool => ($p->context_name === '' || $p->context_name === null)
+            && $p->vrf_id === null
+            && filter_var((string) $p->bgpPeerIdentifier, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false);
+        if ($allGlobalIpv4 && FastPoller::shouldSkipPhpBgpPeers($device->device_id)) {
+            Log::info('FastPoller: skipping PHP bgp-peers poll (fresh Redis heartbeat)');
+
             return;
         }
 

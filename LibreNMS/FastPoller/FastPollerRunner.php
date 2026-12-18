@@ -24,7 +24,7 @@ final class FastPollerRunner
 
         $poller = new AsyncSnmpPoller();
         $hotPath = new HotPathEngine();
-        /** @var array<int, array{device_id?:int, port_id:int, ts:int, in_oct:int, out_oct:int, in_pkt:?int, out_pkt:?int, in_err:?int, out_err:?int}> $prevPortCounters */
+        /** @var array<int, array{device_id?:int, port_id:int, ts:int, in_oct:int|string, out_oct:int|string, in_pkt:int|string|null, out_pkt:int|string|null, in_err:int|string|null, out_err:int|string|null}> $prevPortCounters */
         $prevPortCounters = [];
 
         self::$running = true;
@@ -51,8 +51,29 @@ final class FastPollerRunner
             $emitEventlog,
         ): bool {
             $t0 = microtime(true);
-            $devices = $db->loadInventory($pollerGroups);
+            try {
+                $devices = $db->loadInventory($pollerGroups);
+            } catch (\Throwable $e) {
+                fwrite(STDERR, 'WARN inventory load failed: ' . $e->getMessage() . "\n");
+
+                return false;
+            }
             $tInv = microtime(true);
+
+            // Prune deleted/removed ports from $prevPortCounters so memory stays bounded
+            if ($prevPortCounters !== []) {
+                $activePortIds = [];
+                foreach ($devices as $dev) {
+                    foreach ($dev['ports'] as $p) {
+                        $activePortIds[$p['port_id']] = true;
+                    }
+                }
+                foreach (array_keys($prevPortCounters) as $pid) {
+                    if (! isset($activePortIds[$pid])) {
+                        unset($prevPortCounters[$pid]);
+                    }
+                }
+            }
 
             $res = $poller->pollAll($devices, $cfg);
 
@@ -98,7 +119,14 @@ final class FastPollerRunner
                 $redisStates = $res['redis_states'];
                 $failedPortDevices = [];
                 if ($rrdFailedModules !== []) {
-                    $flagMap = ['ports' => 'ports_ok', 'processors' => 'procs_ok', 'mempools' => 'mems_ok', 'sensors' => 'sensors_ok'];
+                    $flagMap = [
+                        'ports' => 'ports_ok',
+                        'processors' => 'procs_ok',
+                        'mempools' => 'mems_ok',
+                        'sensors' => 'sensors_ok',
+                        'storage' => 'storage_ok',
+                        'bgp-peers' => 'bgp_ok',
+                    ];
                     foreach ($redisStates as &$st) {
                         $did = $st['device_id'];
                         foreach ($flagMap as $mod => $flag) {
@@ -133,12 +161,27 @@ final class FastPollerRunner
                             $filterMod($res['mem_updates'], 'mempools'),
                             $batchSize,
                             $filterMod($res['sensor_updates'] ?? [], 'sensors'),
-                            $emitEventlog
+                            $emitEventlog,
+                            $filterMod($res['storage_updates'] ?? [], 'storage'),
+                            $filterMod($res['bgp_updates'] ?? [], 'bgp-peers'),
                         );
 
                         $nowTs = (int) ($res['ts'] ?? time());
-                        $doRateFlush = $hotPath->shouldFlushTelemetrySql($nowTs, $rateFlushInterval);
+                        // Only check rate flush window once we actually have previous baselines
+                        $doRateFlush = $prevPortCounters !== [] && $hotPath->shouldFlushTelemetrySql($nowTs, $rateFlushInterval);
                         $rateUpdates = [];
+                        $calcDeltaRate = static function (int|string|null $c, int|string|null $p, int $dt): ?int {
+                            if ($c === null || $p === null || $dt <= 0) {
+                                return null;
+                            }
+                            $cf = (float) $c;
+                            $pf = (float) $p;
+                            if ($cf < $pf) {
+                                return null;
+                            }
+
+                            return (int) round(($cf - $pf) / $dt);
+                        };
                         foreach ($res['port_counters'] ?? [] as $cur) {
                             $pid = $cur['port_id'];
                             if (isset($cur['device_id']) && isset($failedPortDevices[$cur['device_id']])) {
@@ -147,22 +190,17 @@ final class FastPollerRunner
                             $prev = $prevPortCounters[$pid] ?? null;
                             if ($doRateFlush && $prev !== null && $cur['ts'] > $prev['ts']) {
                                 $dt = $cur['ts'] - $prev['ts'];
-                                if ($cur['in_oct'] >= $prev['in_oct'] && $cur['out_oct'] >= $prev['out_oct']) {
-                                    $calcOptRate = static function (?int $c, ?int $p, int $dt): ?int {
-                                        if ($c === null || $p === null || $c < $p) {
-                                            return null;
-                                        }
-
-                                        return (int) round(($c - $p) / $dt);
-                                    };
+                                $inRate = $calcDeltaRate($cur['in_oct'], $prev['in_oct'], $dt);
+                                $outRate = $calcDeltaRate($cur['out_oct'], $prev['out_oct'], $dt);
+                                if ($inRate !== null && $outRate !== null) {
                                     $rateUpdates[] = [
                                         'port_id' => $pid,
-                                        'in_oct_rate' => (int) round(($cur['in_oct'] - $prev['in_oct']) / $dt),
-                                        'out_oct_rate' => (int) round(($cur['out_oct'] - $prev['out_oct']) / $dt),
-                                        'in_pkt_rate' => $calcOptRate($cur['in_pkt'], $prev['in_pkt'], $dt),
-                                        'out_pkt_rate' => $calcOptRate($cur['out_pkt'], $prev['out_pkt'], $dt),
-                                        'in_err_rate' => $calcOptRate($cur['in_err'], $prev['in_err'], $dt),
-                                        'out_err_rate' => $calcOptRate($cur['out_err'], $prev['out_err'], $dt),
+                                        'in_oct_rate' => $inRate,
+                                        'out_oct_rate' => $outRate,
+                                        'in_pkt_rate' => $calcDeltaRate($cur['in_pkt'], $prev['in_pkt'], $dt),
+                                        'out_pkt_rate' => $calcDeltaRate($cur['out_pkt'], $prev['out_pkt'], $dt),
+                                        'in_err_rate' => $calcDeltaRate($cur['in_err'], $prev['in_err'], $dt),
+                                        'out_err_rate' => $calcDeltaRate($cur['out_err'], $prev['out_err'], $dt),
                                     ];
                                 }
                             }
@@ -179,7 +217,12 @@ final class FastPollerRunner
 
                 // 3. Publish Redis skip markers ONLY after all configured sinks succeed
                 if ($hasTimeSeriesSink && $rrdOk && $tsdbOk && $dbOk) {
-                    $redisWritten = Sinks::writeRedis($cfg, $redisStates);
+                    try {
+                        $redisWritten = Sinks::writeRedis($cfg, $redisStates);
+                    } catch (\Throwable $e) {
+                        $cycleOk = false;
+                        fwrite(STDERR, 'WARN Redis heartbeat write failed: ' . $e->getMessage() . "\n");
+                    }
                 } else {
                     $cycleOk = false;
                     Sinks::invalidateRedis($cfg, $redisStates);
@@ -190,7 +233,7 @@ final class FastPollerRunner
             $invMs = (int) round(($tInv - $t0) * 1000);
             fprintf(
                 STDERR,
-                "INFO completed PHP-8.5-async SNMP cycle ok_devices=%d partial_devices=%d err_devices=%d ports=%d cpus=%d mems=%d sensors=%d snmp_packets=%d snmp_retries=%d db_written=%d redis_written=%d rrd_written=%d tsdb_written=%d inv_ms=%d elapsed_ms=%d\n",
+                "INFO completed PHP-8.5-async SNMP cycle ok_devices=%d partial_devices=%d err_devices=%d ports=%d cpus=%d mems=%d sensors=%d storages=%d bgp=%d snmp_packets=%d snmp_retries=%d db_written=%d redis_written=%d rrd_written=%d tsdb_written=%d inv_ms=%d elapsed_ms=%d\n",
                 $res['ok_devices'],
                 $res['partial_devices'] ?? 0,
                 $res['err_devices'],
@@ -198,6 +241,8 @@ final class FastPollerRunner
                 $res['processors_polled'],
                 $res['mempools_polled'],
                 $res['sensors_polled'] ?? 0,
+                $res['storages_polled'] ?? 0,
+                $res['bgp_polled'] ?? 0,
                 $res['snmp_packets'],
                 $res['snmp_retries'],
                 $dbWritten,

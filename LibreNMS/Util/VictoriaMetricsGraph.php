@@ -2,19 +2,22 @@
 
 namespace LibreNMS\Util;
 
-use App\Data\Graphing\GraphData;
-use App\Data\Graphing\GraphDataSeries;
 use App\Data\Graphing\GraphImage;
 use App\Data\Graphing\GraphParameters;
 use App\Facades\LibrenmsConfig;
+use App\Graphs\GraphAccess;
 use App\Models\Device;
+use App\Models\Mempool;
 use App\Models\Port;
+use App\Models\Processor;
 use App\Models\Sensor;
+use App\Models\Storage;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Http;
 use LibreNMS\Enum\ImageFormat;
 
 /**
- * Opt-in VictoriaMetrics PromQL graph renderer for LibreNMS graph families
+ * Opt-in VictoriaMetrics PromQL SVG graph renderer for LibreNMS graph families
  * (ports, device aggregate traffic, processors, mempools, storage, ICMP,
  * sensors, uptime, and poller performance). Supports co-existence with RRD
  * (`graph.backend = auto`) or full RRD replacement (`graph.backend = victoriametrics`).
@@ -23,24 +26,46 @@ class VictoriaMetricsGraph
 {
     public static function isEnabled(): bool
     {
+        if (! (bool) LibrenmsConfig::get('victoriametrics.enable', false)) {
+            return false;
+        }
+
         $backend = (string) LibrenmsConfig::get('graph.backend', 'rrd');
 
         return $backend === 'victoriametrics' || $backend === 'auto';
     }
 
     /**
-     * Attempt to render the requested graph from VictoriaMetrics.
-     * Returns null when the graph type is not handled (allowing automatic fallback to RRD).
+     * Attempt to render the requested SVG graph from VictoriaMetrics.
+     * Enforces GraphAccess authorization and only returns SVG when ImageFormat::Svg is requested
+     * (never breaks PNG callers such as email/Telegram alert transports).
      */
     public static function tryRender(GraphParameters $params): ?GraphImage
     {
-        if (! self::isEnabled()) {
+        if (! self::isEnabled() || $params->imageFormat !== ImageFormat::Svg) {
             return null;
         }
 
+        $backend = (string) LibrenmsConfig::get('graph.backend', 'rrd');
+        $now = time();
+        $start = $params->from <= 0 ? $now + ($params->from === 0 ? -86400 : $params->from) : $params->from;
+        $end = $params->to <= 0 ? $now + $params->to : $params->to;
+        if ($end <= $start) {
+            $start = $end - 86400;
+        }
+        $range = $end - $start;
+        $step = max(15, (int) ceil($range / max(60, min(300, $params->width / 2))));
+        $rateWindow = max(300, $step * 2) . 's';
+
         $type = $params->type . '_' . $params->subtype;
-        $spec = self::buildQuerySpec($type, $params);
+        $spec = self::buildQuerySpec($type, $params, $rateWindow);
         if ($spec === null) {
+            return null;
+        }
+
+        // Enforce LibreNMS GraphAccess authorization for logged-in users and untrusted guests
+        $authModel = $spec['auth_model'] ?? null;
+        if (! $authModel instanceof Model || ! app(GraphAccess::class)->canView($authModel)) {
             return null;
         }
 
@@ -48,17 +73,12 @@ class VictoriaMetricsGraph
         $token = (string) LibrenmsConfig::get('victoriametrics.token', '');
         $timeout = max(1, (int) LibrenmsConfig::get('victoriametrics.timeout', 5));
 
-        $now = time();
-        $start = $params->from < 0 ? $now + $params->from : $params->from;
-        $end = $params->to <= 0 ? $now + $params->to : $params->to;
-        if ($end <= $start) {
-            $start = $end - 86400;
-        }
-        $step = max(15, (int) ceil(($end - $start) / max(60, min(300, $params->width / 2))));
-
         $seriesList = [];
+        $worstEarliestTs = null;
+        $worstLatestTs = null;
+
         foreach ($spec['queries'] as $q) {
-            $headers = $token !== '' ? ['Authorization' => 'Token ' . $token] : [];
+            $headers = $token !== '' ? ['Authorization' => 'Bearer ' . $token] : [];
             try {
                 $resp = Http::timeout($timeout)->withHeaders($headers)->get($baseUrl . '/api/v1/query_range', [
                     'query' => $q['promql'],
@@ -71,16 +91,33 @@ class VictoriaMetricsGraph
                 }
                 $json = $resp->json();
                 $results = $json['data']['result'] ?? [];
-                $addedForQuery = false;
                 foreach ($results as $rIdx => $r) {
                     $pts = [];
+                    $sEarliest = null;
+                    $sLatest = null;
                     foreach ($r['values'] ?? [] as $pair) {
                         if (isset($pair[0], $pair[1]) && is_numeric($pair[1])) {
-                            $pts[] = [(float) $pair[0], (float) $pair[1]];
+                            $ts = (float) $pair[0];
+                            $val = (float) $pair[1];
+                            if (! is_finite($ts) || ! is_finite($val)) {
+                                continue;
+                            }
+                            $pts[] = [$ts, $val];
+                            if ($sEarliest === null || $ts < $sEarliest) {
+                                $sEarliest = $ts;
+                            }
+                            if ($sLatest === null || $ts > $sLatest) {
+                                $sLatest = $ts;
+                            }
                         }
                     }
-                    if ($pts !== []) {
-                        $addedForQuery = true;
+                    if ($pts !== [] && $sEarliest !== null && $sLatest !== null) {
+                        if ($worstEarliestTs === null || $sEarliest > $worstEarliestTs) {
+                            $worstEarliestTs = $sEarliest;
+                        }
+                        if ($worstLatestTs === null || $sLatest < $worstLatestTs) {
+                            $worstLatestTs = $sLatest;
+                        }
                         $label = self::resolveSeriesLabel($q['label'], $r['metric'] ?? [], count($results) > 1);
                         $color = count($results) > 1 ? self::paletteColor($rIdx) : $q['color'];
                         $seriesList[] = [
@@ -90,15 +127,18 @@ class VictoriaMetricsGraph
                         ];
                     }
                 }
-                if (! $addedForQuery) {
-                    return null;
-                }
             } catch (\Throwable) {
                 return null;
             }
         }
 
-        if ($seriesList === []) {
+        if ($seriesList === [] || $worstEarliestTs === null || $worstLatestTs === null) {
+            return null;
+        }
+
+        // In auto mode, fall back to RRD if VictoriaMetrics lacks coverage across the requested window
+        $maxGap = max(900, (int) ($range * 0.25));
+        if ($backend === 'auto' && ($worstEarliestTs > $start + $maxGap || $worstLatestTs < $end - $maxGap)) {
             return null;
         }
 
@@ -108,209 +148,49 @@ class VictoriaMetricsGraph
     }
 
     /**
-     * Attempt to build interactive Chart/Series GraphData from VictoriaMetrics for GraphDataController.
-     * In `auto` mode, automatically returns null (triggering RRD failback) if VictoriaMetrics is
-     * unreachable, does not support the graph type, or lacks historical coverage for the window.
-     */
-    public static function tryGetGraphData(GraphParameters $params, ?string $backendOverride = null): ?GraphData
-    {
-        $backend = $backendOverride ?? (string) LibrenmsConfig::get('graph.backend', 'rrd');
-        if ($backend !== 'victoriametrics' && $backend !== 'auto') {
-            return null;
-        }
-
-        $type = $params->type . '_' . $params->subtype;
-        $spec = self::buildQuerySpec($type, $params);
-        if ($spec === null) {
-            return null;
-        }
-
-        $baseUrl = rtrim((string) LibrenmsConfig::get('victoriametrics.url', 'http://127.0.0.1:8428'), '/');
-        $token = (string) LibrenmsConfig::get('victoriametrics.token', '');
-        $timeout = max(1, (int) LibrenmsConfig::get('victoriametrics.timeout', 5));
-
-        $now = time();
-        $start = $params->from < 0 ? $now + $params->from : $params->from;
-        $end = $params->to <= 0 ? $now + $params->to : $params->to;
-        if ($end <= $start) {
-            $start = $end - 86400;
-        }
-        $range = $end - $start;
-        $step = max(60, (int) ceil($range / 300));
-
-        $rawSeries = [];
-        $allTimestamps = [];
-        $worstEarliestTs = null;
-        $worstLatestTs = null;
-
-        foreach ($spec['queries'] as $idx => $q) {
-            $headers = $token !== '' ? ['Authorization' => 'Token ' . $token] : [];
-            try {
-                $resp = Http::timeout($timeout)->withHeaders($headers)->get($baseUrl . '/api/v1/query_range', [
-                    'query' => $q['promql'],
-                    'start' => $start,
-                    'end' => $end,
-                    'step' => $step,
-                ]);
-                if ($resp->failed()) {
-                    return null;
-                }
-                $json = $resp->json();
-                $results = $json['data']['result'] ?? [];
-                $addedForQuery = false;
-                foreach ($results as $rIdx => $r) {
-                    $map = [];
-                    $sEarliest = null;
-                    $sLatest = null;
-                    foreach ($r['values'] ?? [] as $pair) {
-                        if (isset($pair[0], $pair[1]) && is_numeric($pair[1])) {
-                            $ts = (int) round((float) $pair[0]);
-                            $map[$ts] = (float) $pair[1];
-                            $allTimestamps[$ts] = true;
-                            if ($sEarliest === null || $ts < $sEarliest) {
-                                $sEarliest = $ts;
-                            }
-                            if ($sLatest === null || $ts > $sLatest) {
-                                $sLatest = $ts;
-                            }
-                        }
-                    }
-                    if ($map !== [] && $sEarliest !== null && $sLatest !== null) {
-                        $addedForQuery = true;
-                        if ($worstEarliestTs === null || $sEarliest > $worstEarliestTs) {
-                            $worstEarliestTs = $sEarliest;
-                        }
-                        if ($worstLatestTs === null || $sLatest < $worstLatestTs) {
-                            $worstLatestTs = $sLatest;
-                        }
-                        $label = self::resolveSeriesLabel($q['label'], $r['metric'] ?? [], count($results) > 1);
-                        $color = count($results) > 1 ? self::paletteColor($rIdx) : $q['color'];
-                        $rawSeries[] = [
-                            'key' => 'vm_' . $idx . '_' . $rIdx,
-                            'label' => $label,
-                            'color' => $color,
-                            'invert' => ($type === 'port_bits' || $type === 'device_bits' || $type === 'port_errors') && $idx === 1,
-                            'map' => $map,
-                        ];
-                    }
-                }
-                if (! $addedForQuery) {
-                    return null;
-                }
-            } catch (\Throwable) {
-                return null;
-            }
-        }
-
-        if ($rawSeries === [] || $allTimestamps === [] || $worstEarliestTs === null || $worstLatestTs === null) {
-            return null;
-        }
-
-        // In auto mode, fail back to RRD when VictoriaMetrics lacks start or recent/end coverage for the window
-        $maxGap = max(900, (int) ($range * 0.25));
-        if ($backend === 'auto' && ($worstEarliestTs > $start + $maxGap || $worstLatestTs < $end - $maxGap)) {
-            return null;
-        }
-
-        $timestamps = array_keys($allTimestamps);
-        sort($timestamps, SORT_NUMERIC);
-
-        $isTraffic = $type === 'port_bits' || $type === 'device_bits';
-        $isPercent = $spec['unit'] === '%';
-
-        $seriesDtos = [];
-        foreach ($rawSeries as $s) {
-            $avg = [];
-            foreach ($timestamps as $ts) {
-                $avg[] = $s['map'][$ts] ?? null;
-            }
-            $fillColor = $isTraffic
-                ? ($s['invert'] ? '#8080C0' : '#90B040')
-                : null;
-            $lineColor = $isTraffic
-                ? ($s['invert'] ? '#606090' : '#608720')
-                : $s['color'];
-
-            $seriesDtos[] = new GraphDataSeries(
-                key: $s['key'],
-                label: $s['label'],
-                unit: $spec['unit'],
-                color: $lineColor,
-                fillColor: $fillColor,
-                maxFillColor: null,
-                rangeColor: null,
-                legendOnly: false,
-                stacked: false,
-                invert: $s['invert'],
-                drawScale: 1.0,
-                avg: $avg,
-                min: null,
-                max: null,
-                percentileColor: $isTraffic ? $lineColor : null,
-            );
-        }
-
-        return new GraphData(
-            timestamps: $timestamps,
-            axis: [
-                'label' => $spec['unit'],
-                'min' => $isPercent ? 0.0 : null,
-                'max' => $isPercent ? 100.0 : null,
-                'base' => 1000,
-                'margin' => $isPercent ? 0.0 : 0.05,
-            ],
-            series: $seriesDtos,
-            thresholds: [],
-            percentiles: $isTraffic ? [95] : [],
-        );
-    }
-
-    /**
      * Map core LibreNMS graph types to PromQL queries against VictoriaMetrics.
      *
-     * @return array{title:string, unit:string, queries:array<int, array{label:string, color:string, promql:string}>}|null
+     * @return array{title:string, unit:string, auth_model:Model, queries:array<int, array{label:string, color:string, promql:string}>}|null
      */
-    public static function buildQuerySpec(string $fullType, GraphParameters $params): ?array
+    public static function buildQuerySpec(string $fullType, GraphParameters $params, string $rateWindow = '5m'): ?array
     {
         $portId = ($params->portId ?? 0) > 0 ? $params->portId : null;
         $device = ($params->deviceId ?? 0) > 0 ? Device::find($params->deviceId) : null;
         $host = $device ? self::escapePromLabel((string) $device->hostname) : null;
 
-        $portSel = null;
-        if (($fullType === 'port_bits' || $fullType === 'port_errors') && ($portId !== null || $host !== null)) {
-            if ($portId !== null) {
-                $port = Port::with('device')->find($portId);
-                $pHost = $port?->device ? self::escapePromLabel((string) $port->device->hostname) : null;
-                $pIfName = ($port && $port->ifName !== null && $port->ifName !== '') ? self::escapePromLabel((string) $port->ifName) : null;
-                $portSel = ($pHost !== null && $pIfName !== null)
-                    ? ["port_id=\"{$portId}\"", "hostname=\"{$pHost}\",ifName=\"{$pIfName}\""]
-                    : ["port_id=\"{$portId}\""];
-            } else {
-                $portSel = ["hostname=\"{$host}\""];
+        if (($fullType === 'port_bits' || $fullType === 'port_errors') && $portId !== null) {
+            $port = Port::with('device')->find($portId);
+            if (! $port instanceof Port) {
+                return null;
             }
-        }
+            $pHost = $port->device ? self::escapePromLabel((string) $port->device->hostname) : null;
+            $pIfName = ($port->ifName !== null && $port->ifName !== '') ? self::escapePromLabel((string) $port->ifName) : null;
+            $portSel = ($pHost !== null && $pIfName !== null)
+                ? ["port_id=\"{$portId}\"", "hostname=\"{$pHost}\",ifName=\"{$pIfName}\""]
+                : ["port_id=\"{$portId}\""];
 
-        if ($fullType === 'port_bits' && $portSel !== null) {
-            $inParts = array_map(static fn (string $s): string => "rate(ports_INOCTETS{{$s}}[5m]) or rate(ports_ifInOctets{{$s}}[5m]) or ports_ifInOctets_rate{{$s}}", $portSel);
-            $outParts = array_map(static fn (string $s): string => "rate(ports_OUTOCTETS{{$s}}[5m]) or rate(ports_ifOutOctets{{$s}}[5m]) or ports_ifOutOctets_rate{{$s}}", $portSel);
+            if ($fullType === 'port_bits') {
+                $inParts = array_map(static fn (string $s): string => "rate(ports_INOCTETS{{$s}}[{$rateWindow}]) or rate(ports_ifInOctets{{$s}}[{$rateWindow}]) or ports_ifInOctets_rate{{$s}}", $portSel);
+                $outParts = array_map(static fn (string $s): string => "rate(ports_OUTOCTETS{{$s}}[{$rateWindow}]) or rate(ports_ifOutOctets{{$s}}[{$rateWindow}]) or ports_ifOutOctets_rate{{$s}}", $portSel);
 
-            return [
-                'title' => 'Port Traffic (VictoriaMetrics)',
-                'unit' => 'bps',
-                'queries' => [
-                    ['label' => 'Inbound', 'color' => '#22c55e', 'promql' => 'max(' . implode(' or ', $inParts) . ') * 8'],
-                    ['label' => 'Outbound', 'color' => '#3b82f6', 'promql' => 'max(' . implode(' or ', $outParts) . ') * 8'],
-                ],
-            ];
-        }
+                return [
+                    'title' => 'Port Traffic (VictoriaMetrics)',
+                    'unit' => 'bps',
+                    'auth_model' => $port,
+                    'queries' => [
+                        ['label' => 'Inbound', 'color' => '#22c55e', 'promql' => 'max(' . implode(' or ', $inParts) . ') * 8'],
+                        ['label' => 'Outbound', 'color' => '#3b82f6', 'promql' => 'max(' . implode(' or ', $outParts) . ') * 8'],
+                    ],
+                ];
+            }
 
-        if ($fullType === 'port_errors' && $portSel !== null) {
-            $inParts = array_map(static fn (string $s): string => "rate(ports_INERRORS{{$s}}[5m]) or rate(ports_ifInErrors{{$s}}[5m]) or ports_ifInErrors_rate{{$s}}", $portSel);
-            $outParts = array_map(static fn (string $s): string => "rate(ports_OUTERRORS{{$s}}[5m]) or rate(ports_ifOutErrors{{$s}}[5m]) or ports_ifOutErrors_rate{{$s}}", $portSel);
+            $inParts = array_map(static fn (string $s): string => "rate(ports_INERRORS{{$s}}[{$rateWindow}]) or rate(ports_ifInErrors{{$s}}[{$rateWindow}]) or ports_ifInErrors_rate{{$s}}", $portSel);
+            $outParts = array_map(static fn (string $s): string => "rate(ports_OUTERRORS{{$s}}[{$rateWindow}]) or rate(ports_ifOutErrors{{$s}}[{$rateWindow}]) or ports_ifOutErrors_rate{{$s}}", $portSel);
 
             return [
                 'title' => 'Port Errors (VictoriaMetrics)',
                 'unit' => 'err/s',
+                'auth_model' => $port,
                 'queries' => [
                     ['label' => 'In Errors', 'color' => '#ef4444', 'promql' => 'max(' . implode(' or ', $inParts) . ')'],
                     ['label' => 'Out Errors', 'color' => '#f97316', 'promql' => 'max(' . implode(' or ', $outParts) . ')'],
@@ -318,13 +198,15 @@ class VictoriaMetricsGraph
             ];
         }
 
-        if ($fullType === 'device_bits' && $host !== null) {
-            $inExpr = "sum(rate(ports_INOCTETS{hostname=\"{$host}\"}[5m]) or rate(ports_ifInOctets{hostname=\"{$host}\"}[5m]) or ports_ifInOctets_rate{hostname=\"{$host}\"}) * 8";
-            $outExpr = "sum(rate(ports_OUTOCTETS{hostname=\"{$host}\"}[5m]) or rate(ports_ifOutOctets{hostname=\"{$host}\"}[5m]) or ports_ifOutOctets_rate{hostname=\"{$host}\"}) * 8";
+        if ($fullType === 'device_bits' && $device instanceof Device && $host !== null) {
+            // Apply `or` across scalar sums so differing label sets (W1 vs FastPoller) never double-count total traffic
+            $inExpr = "(sum(rate(ports_INOCTETS{hostname=\"{$host}\"}[{$rateWindow}])) or sum(rate(ports_ifInOctets{hostname=\"{$host}\"}[{$rateWindow}])) or sum(ports_ifInOctets_rate{hostname=\"{$host}\"})) * 8";
+            $outExpr = "(sum(rate(ports_OUTOCTETS{hostname=\"{$host}\"}[{$rateWindow}])) or sum(rate(ports_ifOutOctets{hostname=\"{$host}\"}[{$rateWindow}])) or sum(ports_ifOutOctets_rate{hostname=\"{$host}\"})) * 8";
 
             return [
                 'title' => 'Total Traffic (VictoriaMetrics)',
                 'unit' => 'bps',
+                'auth_model' => $device,
                 'queries' => [
                     ['label' => 'Inbound', 'color' => '#22c55e', 'promql' => $inExpr],
                     ['label' => 'Outbound', 'color' => '#3b82f6', 'promql' => $outExpr],
@@ -332,34 +214,107 @@ class VictoriaMetricsGraph
             ];
         }
 
-        if (($fullType === 'device_processor' || $fullType === 'device_processor_stacked' || $fullType === 'processor_usage') && $host !== null) {
+        if ($fullType === 'processor_usage' && ($params->id ?? 0) > 0) {
+            $proc = Processor::with('device')->find($params->id);
+            if ($proc instanceof Processor && $proc->device instanceof Device) {
+                $pHost = self::escapePromLabel((string) $proc->device->hostname);
+                $pType = self::escapePromLabel((string) $proc->processor_type);
+                $pIdx = self::escapePromLabel((string) $proc->processor_index);
+
+                return [
+                    'title' => ($proc->processor_descr ?: 'CPU Usage') . ' (VictoriaMetrics)',
+                    'unit' => '%',
+                    'auth_model' => $proc->device,
+                    'queries' => [
+                        [
+                            'label' => 'CPU %',
+                            'color' => '#f97316',
+                            'promql' => "max(processors_usage{processor_id=\"{$proc->processor_id}\"} or processors_usage{hostname=\"{$pHost}\",processor_type=\"{$pType}\",processor_index=\"{$pIdx}\"} or processor_usage{hostname=\"{$pHost}\",type=\"{$pType}\",index=\"{$pIdx}\"})",
+                        ],
+                    ],
+                ];
+            }
+        }
+
+        if (($fullType === 'device_processor' || $fullType === 'device_processor_stacked') && $device instanceof Device && $host !== null) {
             return [
                 'title' => 'CPU Usage (VictoriaMetrics)',
                 'unit' => '%',
+                'auth_model' => $device,
                 'queries' => [
                     ['label' => 'CPU %', 'color' => '#f97316', 'promql' => "avg(processors_usage{hostname=\"{$host}\"}) or avg(processor_usage{hostname=\"{$host}\"})"],
                 ],
             ];
         }
 
-        if (($fullType === 'device_mempool' || $fullType === 'mempool_usage') && $host !== null) {
+        if ($fullType === 'mempool_usage' && ($params->id ?? 0) > 0) {
+            $mp = Mempool::with('device')->find($params->id);
+            if ($mp instanceof Mempool && $mp->device instanceof Device) {
+                $mHost = self::escapePromLabel((string) $mp->device->hostname);
+                $mType = self::escapePromLabel((string) $mp->mempool_type);
+                $mClass = self::escapePromLabel((string) $mp->mempool_class);
+                $mIdx = self::escapePromLabel((string) $mp->mempool_index);
+                $sel = "hostname=\"{$mHost}\",type=\"{$mType}\",class=\"{$mClass}\",index=\"{$mIdx}\"";
+                $legacySel = "hostname=\"{$mHost}\",mempool_type=\"{$mType}\",mempool_class=\"{$mClass}\",mempool_index=\"{$mIdx}\"";
+
+                return [
+                    'title' => ($mp->mempool_descr ?: 'Memory Usage') . ' (VictoriaMetrics)',
+                    'unit' => '%',
+                    'auth_model' => $mp->device,
+                    'queries' => [
+                        [
+                            'label' => 'Mem %',
+                            'color' => '#a855f7',
+                            'promql' => "max(mempool_perc{mempool_id=\"{$mp->mempool_id}\"} or mempools_perc{mempool_id=\"{$mp->mempool_id}\"}) or (max(mempool_used{{$sel}}) / clamp_min(max(mempool_used{{$sel}}) + max(mempool_free{{$sel}}), 1) * 100) or (max(mempool_used{{$legacySel}}) / clamp_min(max(mempool_used{{$legacySel}}) + max(mempool_free{{$legacySel}}), 1) * 100)",
+                        ],
+                    ],
+                ];
+            }
+        }
+
+        if ($fullType === 'device_mempool' && $device instanceof Device && $host !== null) {
             return [
                 'title' => 'Memory Usage (VictoriaMetrics)',
                 'unit' => '%',
+                'auth_model' => $device,
                 'queries' => [
                     [
                         'label' => 'Mem %',
                         'color' => '#a855f7',
-                        'promql' => "avg(mempools_perc{hostname=\"{$host}\"}) or (sum(mempool_used{hostname=\"{$host}\"}) / clamp_min(sum(mempool_used{hostname=\"{$host}\"}) + sum(mempool_free{hostname=\"{$host}\"}), 1) * 100)",
+                        'promql' => "avg(mempool_perc{hostname=\"{$host}\"}) or avg(mempools_perc{hostname=\"{$host}\"}) or (sum(mempool_used{hostname=\"{$host}\"}) / clamp_min(sum(mempool_used{hostname=\"{$host}\"}) + sum(mempool_free{hostname=\"{$host}\"}), 1) * 100)",
                     ],
                 ],
             ];
         }
 
-        if (($fullType === 'device_storage' || $fullType === 'storage_usage') && $host !== null) {
+        if ($fullType === 'storage_usage' && ($params->id ?? 0) > 0) {
+            $st = Storage::with('device')->find($params->id);
+            if ($st instanceof Storage && $st->device instanceof Device) {
+                $sHost = self::escapePromLabel((string) $st->device->hostname);
+                $sType = self::escapePromLabel((string) $st->type);
+                $sDescr = self::escapePromLabel((string) $st->storage_descr);
+                $sel = "hostname=\"{$sHost}\",type=\"{$sType}\",descr=\"{$sDescr}\"";
+
+                return [
+                    'title' => ($st->storage_descr ?: 'Storage Usage') . ' (VictoriaMetrics)',
+                    'unit' => '%',
+                    'auth_model' => $st->device,
+                    'queries' => [
+                        [
+                            'label' => 'Storage %',
+                            'color' => '#0ea5e9',
+                            'promql' => "max(storage_perc{{$sel}}) or (max(storage_used{{$sel}}) / clamp_min(max(storage_used{{$sel}}) + max(storage_free{{$sel}}), 1) * 100)",
+                        ],
+                    ],
+                ];
+            }
+        }
+
+        if ($fullType === 'device_storage' && $device instanceof Device && $host !== null) {
             return [
                 'title' => 'Storage Usage (VictoriaMetrics)',
                 'unit' => '%',
+                'auth_model' => $device,
                 'queries' => [
                     [
                         'label' => 'Storage %',
@@ -370,55 +325,59 @@ class VictoriaMetricsGraph
             ];
         }
 
-        if ($fullType === 'device_uptime' && $host !== null) {
+        if ($fullType === 'device_uptime' && $device instanceof Device && $host !== null) {
             return [
                 'title' => 'Uptime (VictoriaMetrics)',
                 'unit' => 'days',
+                'auth_model' => $device,
                 'queries' => [
                     ['label' => 'Uptime', 'color' => '#14b8a6', 'promql' => "uptime_uptime{hostname=\"{$host}\"} / 86400"],
                 ],
             ];
         }
 
-        if ($fullType === 'device_poller_perf' && $host !== null) {
+        if ($fullType === 'device_poller_perf' && $device instanceof Device && $host !== null) {
             return [
                 'title' => 'Poller Performance (VictoriaMetrics)',
                 'unit' => 's',
+                'auth_model' => $device,
                 'queries' => [
                     [
                         'label' => 'Poll Time',
                         'color' => '#6366f1',
-                        'promql' => "{__name__=~\"poller[-_]perf_poller\",hostname=\"{$host}\",module=\"\"} or sum({__name__=~\"poller[-_]perf_poller\",hostname=\"{$host}\",module!=\"\"})",
+                        'promql' => "{__name__=~\"poller[-_]perf_poller\",hostname=\"{$host}\",module=\"ALL\"} or {__name__=~\"poller[-_]perf_poller\",hostname=\"{$host}\",module=\"\"} or sum({__name__=~\"poller[-_]perf_poller\",hostname=\"{$host}\",module!=\"ALL\",module!=\"\"})",
                     ],
                 ],
             ];
         }
 
-        if ($fullType === 'device_poller_modules_perf' && $host !== null) {
+        if ($fullType === 'device_poller_modules_perf' && $device instanceof Device && $host !== null) {
             return [
                 'title' => 'Poller Modules Performance (VictoriaMetrics)',
                 'unit' => 's',
+                'auth_model' => $device,
                 'queries' => [
-                    ['label' => 'Module', 'color' => '#8b5cf6', 'promql' => "{__name__=~\"poller[-_]perf_poller\",hostname=\"{$host}\",module!=\"\"}"],
+                    ['label' => 'Module', 'color' => '#8b5cf6', 'promql' => "{__name__=~\"poller[-_]perf_poller\",hostname=\"{$host}\",module!=\"\",module!=\"ALL\"}"],
                 ],
             ];
         }
 
-        if (($fullType === 'device_icmp_perf' || $fullType === 'device_ping_perf') && $host !== null) {
+        if (($fullType === 'device_icmp_perf' || $fullType === 'device_ping_perf') && $device instanceof Device && $host !== null) {
             return [
                 'title' => 'ICMP Latency (VictoriaMetrics)',
                 'unit' => 'ms',
+                'auth_model' => $device,
                 'queries' => [
-                    ['label' => 'Avg RTT', 'color' => '#38bdf8', 'promql' => "icmp_perf_avg{hostname=\"{$host}\"}"],
-                    ['label' => 'Max RTT', 'color' => '#f59e0b', 'promql' => "icmp_perf_max{hostname=\"{$host}\"}"],
+                    ['label' => 'Avg RTT', 'color' => '#38bdf8', 'promql' => "{__name__=~\"icmp[-_]perf_avg\",hostname=\"{$host}\"} or icmp_sla_rtt_avg{hostname=\"{$host}\"}"],
+                    ['label' => 'Max RTT', 'color' => '#f59e0b', 'promql' => "{__name__=~\"icmp[-_]perf_max\",hostname=\"{$host}\"} or icmp_sla_rtt_max{hostname=\"{$host}\"}"],
                 ],
             ];
         }
 
         if (str_starts_with($fullType, 'sensor_')) {
             $sensorId = ($params->id ?? 0) > 0 ? $params->id : null;
-            $sensor = $sensorId !== null ? Sensor::find($sensorId) : null;
-            if ($sensor !== null) {
+            $sensor = $sensorId !== null ? Sensor::with('device')->find($sensorId) : null;
+            if ($sensor instanceof Sensor && $sensor->device instanceof Device) {
                 $unitMap = [
                     'temperature' => '°C',
                     'fanspeed' => 'RPM',
@@ -429,33 +388,23 @@ class VictoriaMetricsGraph
                     'humidity' => '%',
                     'load' => '%',
                 ];
-                $cls = (string) $sensor->sensor_class;
-                $unit = $unitMap[$cls] ?? '';
+                $clsRaw = (string) $sensor->sensor_class;
+                $cls = self::escapePromLabel($clsRaw);
+                $unit = $unitMap[$clsRaw] ?? '';
                 $title = trim((string) $sensor->sensor_descr) !== ''
                     ? $sensor->sensor_descr . ' (VictoriaMetrics)'
                     : 'Sensor Reading (VictoriaMetrics)';
                 $sType = self::escapePromLabel((string) $sensor->sensor_type);
                 $sIdx = self::escapePromLabel((string) $sensor->sensor_index);
-                $sHost = $sensor->device ? self::escapePromLabel((string) $sensor->device->hostname) : ($host ?? '');
-                $selCore = $sHost !== ''
-                    ? "hostname=\"{$sHost}\",sensor_class=\"{$cls}\",sensor_type=\"{$sType}\",sensor_index=\"{$sIdx}\""
-                    : "sensor_class=\"{$cls}\",sensor_type=\"{$sType}\",sensor_index=\"{$sIdx}\"";
+                $sHost = self::escapePromLabel((string) $sensor->device->hostname);
+                $selCore = "hostname=\"{$sHost}\",sensor_class=\"{$cls}\",sensor_type=\"{$sType}\",sensor_index=\"{$sIdx}\"";
 
                 return [
                     'title' => $title,
                     'unit' => $unit,
+                    'auth_model' => $sensor->device,
                     'queries' => [
-                        ['label' => ucfirst($cls), 'color' => '#10b981', 'promql' => "sensor_sensor{{$selCore}} or sensors_value{sensor_id=\"{$sensorId}\"}"],
-                    ],
-                ];
-            }
-
-            if ($host !== null) {
-                return [
-                    'title' => 'Sensor Reading (VictoriaMetrics)',
-                    'unit' => '',
-                    'queries' => [
-                        ['label' => 'Value', 'color' => '#10b981', 'promql' => "sensor_sensor{hostname=\"{$host}\"} or sensors_value{hostname=\"{$host}\"}"],
+                        ['label' => ucfirst($clsRaw), 'color' => '#10b981', 'promql' => "max(sensor_sensor{{$selCore}} or ipmi_sensor{{$selCore}} or sensor_sensor{sensor_id=\"{$sensorId}\"})"],
                     ],
                 ];
             }
@@ -466,6 +415,7 @@ class VictoriaMetricsGraph
 
     /**
      * Render a lightweight, crisp standalone SVG chart from PromQL range series.
+     * Supports negative values (dBm, -48V DC, sub-zero temperatures), X-axis timestamps, and multi-series legends.
      *
      * @param  array<int, array{label:string, color:string, points:array<int, array{0:float, 1:float}>}>  $seriesList
      */
@@ -477,25 +427,46 @@ class VictoriaMetricsGraph
 
         $minT = PHP_FLOAT_MAX;
         $maxT = -PHP_FLOAT_MAX;
-        $maxV = 0.0001;
+        $minV = PHP_FLOAT_MAX;
+        $maxV = -PHP_FLOAT_MAX;
         foreach ($seriesList as $s) {
             foreach ($s['points'] as [$t, $v]) {
+                if (! is_finite($t) || ! is_finite($v)) {
+                    continue;
+                }
                 if ($t < $minT) {
                     $minT = $t;
                 }
                 if ($t > $maxT) {
                     $maxT = $t;
                 }
+                if ($v < $minV) {
+                    $minV = $v;
+                }
                 if ($v > $maxV) {
                     $maxV = $v;
                 }
             }
         }
-        $spanT = max(1.0, $maxT - $minT);
-        $padL = 52;
+        if ($minV === PHP_FLOAT_MAX) {
+            $minV = 0.0;
+            $maxV = 1.0;
+        }
+        // Keep zero baseline for non-negative metrics (traffic, CPU, latency), while preserving full range for negative values (dBm, -48V)
+        if ($minV >= 0.0) {
+            $minV = 0.0;
+        }
+        if ($maxV <= $minV) {
+            $pad = max(1.0, abs($minV) * 0.1);
+            $maxV = $minV + $pad;
+        }
+        $spanV = $maxV - $minV;
+        $spanT = ($maxT > $minT) ? ($maxT - $minT) : 1.0;
+
+        $padL = 68;
         $padR = 16;
         $padT = 26;
-        $padB = 26;
+        $padB = 38;
         $plotW = max(20, $w - $padL - $padR);
         $plotH = max(20, $h - $padT - $padB);
 
@@ -506,21 +477,55 @@ class VictoriaMetricsGraph
 
         for ($i = 0; $i <= 3; $i++) {
             $y = $padT + ($plotH * $i / 3.0);
-            $val = $maxV * (1.0 - $i / 3.0);
+            $val = $maxV - ($spanV * $i / 3.0);
             $lbl = htmlspecialchars(self::formatCompact($val) . ($unit !== '' ? ' ' . $unit : ''), ENT_XML1 | ENT_QUOTES, 'UTF-8');
             $svg .= sprintf('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="%s" stroke-dasharray="3 3"/>', $padL, $y, $w - $padR, $y, $grid);
             $svg .= sprintf('<text x="%d" y="%.1f" text-anchor="end" font-family="sans-serif" font-size="9" fill="%s">%s</text>', $padL - 5, $y + 3, $fg, $lbl);
         }
 
+        // X-axis time ticks (start, mid, end)
+        if ($minT !== PHP_FLOAT_MAX && $maxT >= $minT) {
+            $timeFmt = ($maxT - $minT) > 172800 ? 'm-d H:i' : 'H:i';
+            $axisY = $padT + $plotH + 12;
+            foreach ([0.0, 0.5, 1.0] as $frac) {
+                $tx = $padL + $frac * $plotW;
+                $tsLbl = htmlspecialchars(date($timeFmt, (int) round($minT + $frac * ($maxT - $minT))), ENT_XML1 | ENT_QUOTES, 'UTF-8');
+                $anchor = $frac === 0.0 ? 'start' : ($frac === 1.0 ? 'end' : 'middle');
+                $svg .= sprintf('<text x="%.1f" y="%.1f" text-anchor="%s" font-family="sans-serif" font-size="9" fill="%s">%s</text>', $tx, $axisY, $anchor, $fg, $tsLbl);
+            }
+        }
+
         foreach ($seriesList as $s) {
+            $escColor = htmlspecialchars($s['color'], ENT_XML1 | ENT_QUOTES, 'UTF-8');
             $coords = [];
             foreach ($s['points'] as [$t, $v]) {
+                if (! is_finite($t) || ! is_finite($v)) {
+                    continue;
+                }
                 $x = $padL + (($t - $minT) / $spanT) * $plotW;
-                $y = $padT + (1.0 - max(0.0, $v) / $maxV) * $plotH;
-                $coords[] = sprintf('%.1f,%.1f', $x, $y);
+                $y = $padT + (1.0 - (($v - $minV) / $spanV)) * $plotH;
+                $coords[] = [sprintf('%.1f', $x), sprintf('%.1f', $y)];
             }
-            $poly = implode(' ', $coords);
-            $svg .= "<polyline fill=\"none\" stroke=\"{$s['color']}\" stroke-width=\"1.8\" points=\"{$poly}\"/>";
+            if (count($coords) === 1) {
+                $svg .= "<circle cx=\"{$coords[0][0]}\" cy=\"{$coords[0][1]}\" r=\"2.5\" fill=\"{$escColor}\"/>";
+            } elseif ($coords !== []) {
+                $poly = implode(' ', array_map(static fn (array $p): string => $p[0] . ',' . $p[1], $coords));
+                $svg .= "<polyline fill=\"none\" stroke=\"{$escColor}\" stroke-width=\"1.8\" points=\"{$poly}\"/>";
+            }
+        }
+
+        // Compact bottom legend
+        $legX = $padL;
+        $legY = $h - 7;
+        foreach (array_slice($seriesList, 0, 6) as $s) {
+            $escColor = htmlspecialchars($s['color'], ENT_XML1 | ENT_QUOTES, 'UTF-8');
+            $escLbl = htmlspecialchars(mb_substr($s['label'], 0, 20), ENT_XML1 | ENT_QUOTES, 'UTF-8');
+            $svg .= "<rect x=\"{$legX}\" y=\"" . ($legY - 7) . "\" width=\"8\" height=\"8\" rx=\"1\" fill=\"{$escColor}\"/>";
+            $svg .= '<text x="' . ($legX + 11) . "\" y=\"{$legY}\" font-family=\"sans-serif\" font-size=\"9\" fill=\"{$fg}\">{$escLbl}</text>";
+            $legX += max(56, min(120, (strlen($s['label']) * 6) + 22));
+            if ($legX > $w - $padR - 40) {
+                break;
+            }
         }
 
         $svg .= '</svg>';
@@ -537,7 +542,7 @@ class VictoriaMetricsGraph
             return $fallback;
         }
 
-        foreach (['module', 'storage_descr', 'ifName', 'descr'] as $key) {
+        foreach (['module', 'descr', 'storage_descr', 'ifName'] as $key) {
             if (isset($metric[$key]) && $metric[$key] !== '') {
                 return $metric[$key];
             }
@@ -559,21 +564,23 @@ class VictoriaMetricsGraph
 
     private static function escapePromLabel(string $v): string
     {
-        return str_replace(['\\', '"', "\n"], ['\\\\', '\\"', '\\n'], $v);
+        return str_replace(['\\', '"', "\n", "\r"], ['\\\\', '\\"', '\\n', '\\r'], $v);
     }
 
     private static function formatCompact(float $v): string
     {
-        if ($v >= 1_000_000_000) {
-            return sprintf('%.1fG', $v / 1_000_000_000);
+        $abs = abs($v);
+        $sign = $v < 0 ? '-' : '';
+        if ($abs >= 1_000_000_000) {
+            return sprintf('%s%.1fG', $sign, $abs / 1_000_000_000);
         }
-        if ($v >= 1_000_000) {
-            return sprintf('%.1fM', $v / 1_000_000);
+        if ($abs >= 1_000_000) {
+            return sprintf('%s%.1fM', $sign, $abs / 1_000_000);
         }
-        if ($v >= 1_000) {
-            return sprintf('%.1fK', $v / 1_000);
+        if ($abs >= 1_000) {
+            return sprintf('%s%.1fK', $sign, $abs / 1_000);
         }
 
-        return sprintf('%.1f', $v);
+        return sprintf('%s%.1f', $sign, $abs);
     }
 }

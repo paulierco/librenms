@@ -43,7 +43,7 @@ class NetSnmpOptions
                 '-m', implode(':', $options->mibs),
             );
         } else {
-            array_push($cmd, '-m', '');
+            array_push($cmd, '-M', '', '-m', '');
         }
 
         array_push(

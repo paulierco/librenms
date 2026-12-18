@@ -184,6 +184,67 @@ final class FastPingGateTest extends TestCase
         $this->assertNull(FastPingGate::readFpingResponse($device, $now, AddressFamily::IPv4));
     }
 
+    public function testMatchSnmpTransportEnforcesIpv6AndValidatesResolvedDeviceIp(): void
+    {
+        LibrenmsConfig::set('fast_ping.enable', true);
+        LibrenmsConfig::set('fast_ping.skip_snmp_when_down', true);
+        LibrenmsConfig::set('fast_ping.stale_seconds', 45);
+
+        $now = 1_750_000_000;
+        $device = new Device;
+        $device->device_id = 56;
+        $device->hostname = 'edge-v6.lab';
+        $device->ip = '2001:db8::56';
+
+        $icmp = new DevicePollingMethod;
+        $icmp->device_id = 56;
+        $icmp->method_type = PollingMethodType::Icmp;
+        $icmp->enabled = true;
+        $icmp->affects_availability = true;
+        $icmp->settings = ['ip_version' => 'match_snmp_transport'];
+
+        $snmp = new DevicePollingMethod;
+        $snmp->device_id = 56;
+        $snmp->method_type = PollingMethodType::Snmp;
+        $snmp->enabled = true;
+        $snmp->settings = ['transport' => 'udp6'];
+
+        $device->setRelation('pollingMethods', new Collection([$icmp, $snmp]));
+
+        // IPv4 down cache must NOT skip SNMP when match_snmp_transport resolves to IPv6
+        FastPingGate::setTestHashReader(fn (): array => [
+            'up' => '0',
+            'xmt' => '3',
+            'rcv' => '0',
+            'loss_pct' => '100',
+            'target' => '192.0.2.56',
+            'ts' => (string) ($now - 5),
+        ]);
+        $this->assertFalse(FastPingGate::shouldSkipSnmpProbe($device, $now));
+
+        // Matching IPv6 down cache DOES skip SNMP
+        FastPingGate::setTestHashReader(fn (): array => [
+            'up' => '0',
+            'xmt' => '3',
+            'rcv' => '0',
+            'loss_pct' => '100',
+            'target' => '2001:db8::56',
+            'ts' => (string) ($now - 5),
+        ]);
+        $this->assertTrue(FastPingGate::shouldSkipSnmpProbe($device, $now));
+
+        // Stale resolved IP mismatch for DNS hostname must fall back to fping
+        FastPingGate::setTestHashReader(fn (): array => [
+            'up' => '0',
+            'xmt' => '3',
+            'rcv' => '0',
+            'loss_pct' => '100',
+            'target' => '2001:db8::99',
+            'ts' => (string) ($now - 5),
+        ]);
+        $this->assertFalse(FastPingGate::shouldSkipSnmpProbe($device, $now));
+    }
+
     private function makeDeviceWithIcmp(int $id, bool $enabled, bool $affectsAvailability): Device
     {
         $device = new Device;

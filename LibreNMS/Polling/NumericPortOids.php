@@ -475,9 +475,14 @@ final class NumericPortOids
         }
 
         $os = $device->os ?: 'generic';
+        $mibPrefix = match ($oidName) {
+            'dot3StatsDuplexStatus' => 'EtherLike-MIB',
+            'dot1qPvid' => 'Q-BRIDGE-MIB',
+            default => 'IF-MIB',
+        };
         $options = self::zeroMibOptions($allowUnordered, hexStrings: true)
             ->createPerWalkInstance($os, $oidName)
-            ->createPerWalkInstance($os, "IF-MIB::$oidName");
+            ->createPerWalkInstance($os, "{$mibPrefix}::{$oidName}");
 
         $query = SnmpQuery::device($device)->options($options);
         $values = $query->walk($numericOid)->values();

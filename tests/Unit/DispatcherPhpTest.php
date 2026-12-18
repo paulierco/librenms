@@ -103,4 +103,40 @@ final class DispatcherPhpTest extends TestCase
         $this->assertTrue($pool->hasCapacity());
         $pool->terminateAll();
     }
+
+    public function testMemoryPressureGateSubtractsInactiveFileAndAppliesHysteresis(): void
+    {
+        $dir = sys_get_temp_dir() . '/lnms-memgate-' . uniqid('', true);
+        mkdir($dir, 0777, true);
+        try {
+            $curPath = $dir . '/memory.current';
+            $maxPath = $dir . '/memory.max';
+            $statPath = $dir . '/memory.stat';
+
+            // 900 MB current with 300 MB reclaimable inactive_file on 1000 MB limit -> effective 60% (< 85%)
+            file_put_contents($maxPath, (string) 1_000_000_000);
+            file_put_contents($curPath, (string) 900_000_000);
+            file_put_contents($statPath, "anon 600000000\ninactive_file 300000000\n");
+
+            $gate = new MemoryPressureGate(85, $curPath, $maxPath, '/nonexistent/meminfo', $statPath);
+            $this->assertFalse($gate->isUnderPressure());
+
+            // Effective 90% (>= 85%) triggers pressure
+            file_put_contents($statPath, "anon 900000000\ninactive_file 0\n");
+            $this->assertTrue($gate->isUnderPressure());
+
+            // Drops to 83% (still above 85 - 5 = 80% resume threshold) -> stays under pressure (hysteresis)
+            file_put_contents($curPath, (string) 830_000_000);
+            $this->assertTrue($gate->isUnderPressure());
+
+            // Drops to 79% (< 80% resume threshold) -> resumes
+            file_put_contents($curPath, (string) 790_000_000);
+            $this->assertFalse($gate->isUnderPressure());
+        } finally {
+            @unlink($dir . '/memory.current');
+            @unlink($dir . '/memory.max');
+            @unlink($dir . '/memory.stat');
+            @rmdir($dir);
+        }
+    }
 }

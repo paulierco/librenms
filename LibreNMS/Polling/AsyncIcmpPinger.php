@@ -5,7 +5,10 @@ declare(strict_types=1);
 namespace LibreNMS\Polling;
 
 /**
- * Pure-PHP high-frequency non-blocking SOCK_DGRAM ICMP Echo sweep engine (dual-stack IPv4 + IPv6).
+ * Pure-PHP high-frequency non-blocking ICMP Echo sweep engine (dual-stack IPv4 + IPv6).
+ *
+ * Uses unprivileged SOCK_DGRAM ICMP sockets when permitted by `net.ipv4.ping_group_range`,
+ * and automatically falls back to SOCK_RAW (CAP_NET_RAW) when SOCK_DGRAM is denied.
  */
 final class AsyncIcmpPinger
 {
@@ -25,25 +28,25 @@ final class AsyncIcmpPinger
         return (~$sum) & 0xFFFF;
     }
 
-    public static function buildEchoRequest(int $seq, int $deviceId, int $round, int $sweepNonce): string
+    public static function buildEchoRequest(int $seq, int $deviceId, int $round, int $sweepNonce, int $id = 0): string
     {
         $payload = pack('NNC', $sweepNonce, $deviceId, $round);
-        $hdr = pack('CCnnn', 8, 0, 0, 0, $seq & 0xFFFF);
+        $hdr = pack('CCnnn', 8, 0, 0, $id & 0xFFFF, $seq & 0xFFFF);
         $csum = self::checksum($hdr . $payload);
 
-        return pack('CCnnn', 8, 0, $csum, 0, $seq & 0xFFFF) . $payload;
+        return pack('CCnnn', 8, 0, $csum, $id & 0xFFFF, $seq & 0xFFFF) . $payload;
     }
 
-    public static function buildEchoRequestV6(int $seq, int $deviceId, int $round, int $sweepNonce): string
+    public static function buildEchoRequestV6(int $seq, int $deviceId, int $round, int $sweepNonce, int $id = 0): string
     {
         $payload = pack('NNC', $sweepNonce, $deviceId, $round);
 
-        // ICMPv6 Echo Request: type=128, code=0 (kernel computes pseudo-header checksum on SOCK_DGRAM)
-        return pack('CCnnn', 128, 0, 0, 0, $seq & 0xFFFF) . $payload;
+        // ICMPv6 Echo Request: type=128, code=0 (kernel computes pseudo-header checksum)
+        return pack('CCnnn', 128, 0, 0, $id & 0xFFFF, $seq & 0xFFFF) . $payload;
     }
 
     /**
-     * Sweep all IPv4 and IPv6 targets concurrently over non-blocking SOCK_DGRAM ICMP/ICMPv6 sockets.
+     * Sweep all IPv4 and IPv6 targets concurrently over non-blocking ICMP/ICMPv6 sockets.
      *
      * @param  list<array{device_id:int, hostname:string, ip:string}>  $targets
      * @return list<array{device_id:int, hostname:string, ip:string, xmt:int, rcv:int, up:bool, min_ms:float, avg_ms:float, max_ms:float, jitter_ms:float, loss_pct:float}>
@@ -59,7 +62,8 @@ final class AsyncIcmpPinger
         $count = max(1, $count);
         $timeoutSec = max(0.1, $timeoutMs / 1000.0);
         $interRoundUs = max(0, $interRoundDelayMs * 1000);
-        $burst = min(512, max(64, $concurrency));
+        // Drain frequently (<= 64 sends) to avoid inflating measured RTT/jitter on fast LAN targets
+        $burst = min(64, max(16, $concurrency));
 
         $hasV4 = false;
         $hasV6 = false;
@@ -71,12 +75,20 @@ final class AsyncIcmpPinger
             }
         }
 
+        $icmpId = random_int(1, 0xFFFF);
+
         $sock4 = null;
+        $isRaw4 = false;
         if ($hasV4) {
             $proto4 = getprotobyname('icmp');
-            $s4 = @socket_create(AF_INET, SOCK_DGRAM, $proto4 !== false ? $proto4 : 1);
+            $p4 = $proto4 !== false ? $proto4 : 1;
+            $s4 = @socket_create(AF_INET, SOCK_DGRAM, $p4);
             if ($s4 === false) {
-                throw new \RuntimeException('Unable to open SOCK_DGRAM ICMP socket (check net.ipv4.ping_group_range)');
+                $s4 = @socket_create(AF_INET, SOCK_RAW, $p4);
+                $isRaw4 = $s4 !== false;
+            }
+            if ($s4 === false) {
+                throw new \RuntimeException('Unable to open ICMP socket via SOCK_DGRAM or SOCK_RAW (check net.ipv4.ping_group_range or CAP_NET_RAW)');
             }
             @socket_set_option($s4, SOL_SOCKET, SO_RCVBUF, $socketBufferBytes);
             @socket_set_option($s4, SOL_SOCKET, SO_SNDBUF, $socketBufferBytes);
@@ -85,14 +97,22 @@ final class AsyncIcmpPinger
         }
 
         $sock6 = null;
+        $isRaw6 = false;
         if ($hasV6 && defined('AF_INET6')) {
             $proto6 = getprotobyname('ipv6-icmp');
-            $s6 = @socket_create(AF_INET6, SOCK_DGRAM, $proto6 !== false ? $proto6 : 58);
+            $p6 = $proto6 !== false ? $proto6 : 58;
+            $s6 = @socket_create(AF_INET6, SOCK_DGRAM, $p6);
+            if ($s6 === false) {
+                $s6 = @socket_create(AF_INET6, SOCK_RAW, $p6);
+                $isRaw6 = $s6 !== false;
+            }
             if ($s6 !== false) {
                 @socket_set_option($s6, SOL_SOCKET, SO_RCVBUF, $socketBufferBytes);
                 @socket_set_option($s6, SOL_SOCKET, SO_SNDBUF, $socketBufferBytes);
                 socket_set_nonblock($s6);
                 $sock6 = $s6;
+            } else {
+                fwrite(STDERR, "WARN fast-ping: unable to open ICMPv6 socket (IPv6 targets will be skipped)\n");
             }
         }
 
@@ -105,9 +125,9 @@ final class AsyncIcmpPinger
         /** @var array<int, list<float>> $rtts */
         $rtts = [];
 
-        $drain = static function () use ($sock4, $sock6, $sweepNonce, &$sentAt, &$rtts): int {
+        $drain = static function () use ($sock4, $isRaw4, $sock6, $isRaw6, $icmpId, $sweepNonce, &$sentAt, &$rtts): int {
             $drained = 0;
-            foreach ([[$sock4, 0], [$sock6, 129]] as [$sock, $replyType]) {
+            foreach ([[$sock4, 0, $isRaw4, true], [$sock6, 129, $isRaw6, false]] as [$sock, $replyType, $isRaw, $hasIpHdr]) {
                 if (! $sock instanceof \Socket) {
                     continue;
                 }
@@ -116,15 +136,35 @@ final class AsyncIcmpPinger
                     $fromIp = '';
                     $fromPort = 0;
                     $n = @socket_recvfrom($sock, $buf, 2048, MSG_DONTWAIT, $fromIp, $fromPort);
-                    if ($n === false || $n < 17) {
+                    if ($n === false || $n <= 0) {
                         break;
                     }
                     $drained++;
-                    if (ord($buf[0]) !== $replyType) {
+                    $offset = 0;
+                    if ($isRaw && $hasIpHdr) {
+                        if ($n < 20) {
+                            continue;
+                        }
+                        $ihl = (ord($buf[0]) & 0x0F) * 4;
+                        if ($ihl < 20 || $n < $ihl + 17) {
+                            continue;
+                        }
+                        $offset = $ihl;
+                    } elseif ($n < 17) {
                         continue;
                     }
-                    $unp = unpack('Nnonce/Ndid/Cround', substr($buf, 8, 9));
-                    if ($unp === false || $unp['nonce'] !== $sweepNonce) {
+
+                    if (ord($buf[$offset]) !== $replyType) {
+                        continue;
+                    }
+                    if ($isRaw) {
+                        $hdr = unpack('nid', substr($buf, $offset + 4, 2));
+                        if ($hdr === false || (int) $hdr['id'] !== $icmpId) {
+                            continue;
+                        }
+                    }
+                    $unp = unpack('Nnonce/Ndid/Cround', substr($buf, $offset + 8, 9));
+                    if ($unp === false || (int) $unp['nonce'] !== $sweepNonce) {
                         continue;
                     }
                     $did = (int) $unp['did'];
@@ -140,6 +180,12 @@ final class AsyncIcmpPinger
             return $drained;
         };
 
+        $retryErrnos = array_values(array_filter([
+            defined('SOCKET_EAGAIN') ? SOCKET_EAGAIN : null,
+            defined('SOCKET_EWOULDBLOCK') ? SOCKET_EWOULDBLOCK : null,
+            defined('SOCKET_ENOBUFS') ? SOCKET_ENOBUFS : null,
+        ], static fn (?int $v): bool => $v !== null));
+
         $seq = 1;
         for ($round = 0; $round < $count; $round++) {
             $sentInBurst = 0;
@@ -150,11 +196,18 @@ final class AsyncIcmpPinger
                 if (! $sock instanceof \Socket) {
                     continue;
                 }
+                $pktId = $isV6 ? ($isRaw6 ? $icmpId : 0) : ($isRaw4 ? $icmpId : 0);
                 $pkt = $isV6
-                    ? self::buildEchoRequestV6($seq++, $did, $round, $sweepNonce)
-                    : self::buildEchoRequest($seq++, $did, $round, $sweepNonce);
+                    ? self::buildEchoRequestV6($seq++, $did, $round, $sweepNonce, $pktId)
+                    : self::buildEchoRequest($seq++, $did, $round, $sweepNonce, $pktId);
                 $now = microtime(true);
                 $ok = @socket_sendto($sock, $pkt, strlen($pkt), 0, $t['ip'], 0);
+                if ($ok === false && in_array(socket_last_error($sock), $retryErrnos, true)) {
+                    $drain();
+                    usleep(1000);
+                    $now = microtime(true);
+                    $ok = @socket_sendto($sock, $pkt, strlen($pkt), 0, $t['ip'], 0);
+                }
                 if ($ok !== false) {
                     $sentAt["{$did}:{$round}"] = $now;
                     $sentPerDevice[$did] = ($sentPerDevice[$did] ?? 0) + 1;
@@ -168,13 +221,20 @@ final class AsyncIcmpPinger
             $drain();
             if ($round + 1 < $count && $interRoundUs > 0 && $activeSocks !== []) {
                 $waitUntil = microtime(true) + ($interRoundUs / 1_000_000.0);
-                while (microtime(true) < $waitUntil && $sentAt !== []) {
-                    $r = $activeSocks;
-                    $w = null;
-                    $e = null;
+                while (microtime(true) < $waitUntil) {
                     $remUs = (int) max(0, ($waitUntil - microtime(true)) * 1_000_000);
-                    if (@socket_select($r, $w, $e, 0, min(5000, $remUs)) > 0) {
-                        $drain();
+                    if ($remUs <= 0) {
+                        break;
+                    }
+                    if ($sentAt !== []) {
+                        $r = $activeSocks;
+                        $w = null;
+                        $e = null;
+                        if (@socket_select($r, $w, $e, 0, min(5000, $remUs)) > 0) {
+                            $drain();
+                        }
+                    } else {
+                        usleep(min(5000, $remUs));
                     }
                 }
             }
@@ -252,8 +312,10 @@ final class AsyncIcmpPinger
      */
     public static function formatVictoriaMetricsLine(array $result, int $timestamp): string
     {
-        $host = str_replace(['\\', ',', ' ', '='], ['\\\\', '\\,', '\\ ', '\\='], $result['hostname'] !== '' ? $result['hostname'] : '_blank_');
-        $ip = str_replace(['\\', ',', ' ', '='], ['\\\\', '\\,', '\\ ', '\\='], $result['ip'] !== '' ? $result['ip'] : '_blank_');
+        $cleanHost = trim(str_replace(["\r", "\n"], ' ', $result['hostname']));
+        $cleanIp = trim(str_replace(["\r", "\n"], ' ', $result['ip']));
+        $host = str_replace(['\\', ',', ' ', '='], ['\\\\', '\\,', '\\ ', '\\='], $cleanHost !== '' ? $cleanHost : '_blank_');
+        $ip = str_replace(['\\', ',', ' ', '='], ['\\\\', '\\,', '\\ ', '\\='], $cleanIp !== '' ? $cleanIp : '_blank_');
 
         return sprintf(
             'icmp_sla,hostname=%s,device_id=%d,target=%s up=%di,xmt=%di,rcv=%di,loss_pct=%.3f,rtt_min=%.3f,rtt_avg=%.3f,rtt_max=%.3f,jitter_ms=%.3f %d',

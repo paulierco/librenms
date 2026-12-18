@@ -1146,7 +1146,7 @@ mac_port_history:
   Columns:
     - { Field: id, Type: 'bigint unsigned', 'Null': false, Extra: auto_increment }
     - { Field: device_id, Type: 'int unsigned', 'Null': false, Extra: '' }
-    - { Field: port_id, Type: 'bigint unsigned', 'Null': false, Extra: '' }
+    - { Field: port_id, Type: 'int unsigned', 'Null': false, Extra: '' }
     - { Field: mac_address, Type: varchar(17), 'Null': false, Extra: '' }
     - { Field: vlan_id, Type: 'smallint unsigned', 'Null': false, Extra: '', Default: '0' }
     - { Field: first_seen_at, Type: 'int unsigned', 'Null': false, Extra: '' }
@@ -1157,7 +1157,6 @@ mac_port_history:
     mac_port_history_device_id_index: { Name: mac_port_history_device_id_index, Columns: [device_id], Unique: false, Type: BTREE }
     mac_port_history_last_seen_at_index: { Name: mac_port_history_last_seen_at_index, Columns: [last_seen_at], Unique: false, Type: BTREE }
     mac_port_history_mac_address_active_index: { Name: mac_port_history_mac_address_active_index, Columns: [mac_address, active], Unique: false, Type: BTREE }
-    mac_port_history_mac_address_index: { Name: mac_port_history_mac_address_index, Columns: [mac_address], Unique: false, Type: BTREE }
     mac_port_history_port_id_active_index: { Name: mac_port_history_port_id_active_index, Columns: [port_id, active], Unique: false, Type: BTREE }
 mefinfo:
   Columns:
@@ -2096,9 +2095,10 @@ ports_vlans:
     ports_vlans_port_id_index: { Name: ports_vlans_port_id_index, Columns: [port_id], Unique: false, Type: BTREE }
 port_activity:
   Columns:
-    - { Field: port_id, Type: 'bigint unsigned', 'Null': false, Extra: '' }
+    - { Field: port_id, Type: 'int unsigned', 'Null': false, Extra: '' }
     - { Field: device_id, Type: 'int unsigned', 'Null': false, Extra: '' }
     - { Field: last_oper_status, Type: varchar(16), 'Null': false, Extra: '', Default: down }
+    - { Field: first_seen_at, Type: 'int unsigned', 'Null': false, Extra: '' }
     - { Field: last_up_at, Type: 'int unsigned', 'Null': true, Extra: '' }
     - { Field: last_traffic_at, Type: 'int unsigned', 'Null': true, Extra: '' }
     - { Field: state_changes, Type: 'int unsigned', 'Null': false, Extra: '', Default: '0' }
@@ -2106,6 +2106,7 @@ port_activity:
   Indexes:
     PRIMARY: { Name: PRIMARY, Columns: [port_id], Unique: true, Type: BTREE }
     port_activity_device_id_index: { Name: port_activity_device_id_index, Columns: [device_id], Unique: false, Type: BTREE }
+    port_activity_first_seen_at_index: { Name: port_activity_first_seen_at_index, Columns: [first_seen_at], Unique: false, Type: BTREE }
     port_activity_last_traffic_at_index: { Name: port_activity_last_traffic_at_index, Columns: [last_traffic_at], Unique: false, Type: BTREE }
     port_activity_last_up_at_index: { Name: port_activity_last_up_at_index, Columns: [last_up_at], Unique: false, Type: BTREE }
 port_groups:

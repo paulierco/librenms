@@ -76,9 +76,21 @@ final class StorageBgpOffload
             return array_key_exists($norm, $oidValues) ? (float) $oidValues[$norm] : null;
         };
 
-        $rawSize = $lookup($storage['storage_size_oid'] ?? null);
-        $rawUsed = $lookup($storage['storage_used_oid'] ?? null);
-        $rawFree = $lookup($storage['storage_free_oid'] ?? null);
+        $correctOverflow = static function (?float $val): ?float {
+            if ($val === null) {
+                return null;
+            }
+            // RFC 2790 hrStorage uses signed 32-bit Integer32; wrap negative overflow back to unsigned 32-bit
+            if ($val < 0.0 && $val >= -2147483648.0) {
+                return $val + 4294967296.0;
+            }
+
+            return $val;
+        };
+
+        $rawSize = $correctOverflow($lookup($storage['storage_size_oid'] ?? null));
+        $rawUsed = $correctOverflow($lookup($storage['storage_used_oid'] ?? null));
+        $rawFree = $correctOverflow($lookup($storage['storage_free_oid'] ?? null));
         $rawPerc = $lookup($storage['storage_perc_oid'] ?? null);
 
         $size = $rawSize !== null ? (int) round($rawSize * $units) : (int) ($storage['storage_size'] ?? 0);
@@ -159,17 +171,33 @@ final class StorageBgpOffload
     {
         $ip = trim($peer['bgpPeerIdentifier']);
         $stateKey = self::OID_BGP_PEER_STATE . '.' . $ip;
-        if (! array_key_exists($stateKey, $oidValues)) {
+        $adminKey = self::OID_BGP_PEER_ADMIN_STATUS . '.' . $ip;
+        $inUpdKey = self::OID_BGP_PEER_IN_UPDATES . '.' . $ip;
+        $outUpdKey = self::OID_BGP_PEER_OUT_UPDATES . '.' . $ip;
+        $inTotKey = self::OID_BGP_PEER_IN_TOTAL . '.' . $ip;
+        $outTotKey = self::OID_BGP_PEER_OUT_TOTAL . '.' . $ip;
+        $estTimeKey = self::OID_BGP_PEER_ESTABLISHED_TIME . '.' . $ip;
+
+        // Require all RFC 4273 peer OIDs so partial responses never overwrite admin status or zero monotonic counters
+        if (
+            ! array_key_exists($stateKey, $oidValues)
+            || ! array_key_exists($adminKey, $oidValues)
+            || ! array_key_exists($inUpdKey, $oidValues)
+            || ! array_key_exists($outUpdKey, $oidValues)
+            || ! array_key_exists($inTotKey, $oidValues)
+            || ! array_key_exists($outTotKey, $oidValues)
+            || ! array_key_exists($estTimeKey, $oidValues)
+        ) {
             return null;
         }
 
         $state = self::decodeBgpState((int) $oidValues[$stateKey]);
-        $admin = self::decodeBgpAdminStatus((int) ($oidValues[self::OID_BGP_PEER_ADMIN_STATUS . '.' . $ip] ?? 0));
-        $inUpd = max(0, (int) ($oidValues[self::OID_BGP_PEER_IN_UPDATES . '.' . $ip] ?? 0));
-        $outUpd = max(0, (int) ($oidValues[self::OID_BGP_PEER_OUT_UPDATES . '.' . $ip] ?? 0));
-        $inTot = max(0, (int) ($oidValues[self::OID_BGP_PEER_IN_TOTAL . '.' . $ip] ?? 0));
-        $outTot = max(0, (int) ($oidValues[self::OID_BGP_PEER_OUT_TOTAL . '.' . $ip] ?? 0));
-        $estTime = max(0, (int) ($oidValues[self::OID_BGP_PEER_ESTABLISHED_TIME . '.' . $ip] ?? 0));
+        $admin = self::decodeBgpAdminStatus((int) $oidValues[$adminKey]);
+        $inUpd = max(0, (int) $oidValues[$inUpdKey]);
+        $outUpd = max(0, (int) $oidValues[$outUpdKey]);
+        $inTot = max(0, (int) $oidValues[$inTotKey]);
+        $outTot = max(0, (int) $oidValues[$outTotKey]);
+        $estTime = max(0, (int) $oidValues[$estTimeKey]);
 
         $tsdbLine = sprintf(
             'bgp,hostname=%s,bgpPeerIdentifier=%s bgpPeerOutUpdates=%di,bgpPeerInUpdates=%di,bgpPeerOutTotal=%di,bgpPeerInTotal=%di,bgpPeerEstablished=%di %d',

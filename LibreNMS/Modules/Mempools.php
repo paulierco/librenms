@@ -120,7 +120,8 @@ class Mempools implements Module, RemovesMethodData
         $deviceMempools = $os->getDevice()->mempools;
         if (
             $deviceMempools->isNotEmpty()
-            && $deviceMempools->every(fn (Mempool $mempool): bool => $mempool->polling_method === PollingMethodType::Snmp)
+            && $deviceMempools->every(fn (Mempool $mempool): bool => $mempool->polling_method === PollingMethodType::Snmp
+                && ! in_array($mempool->mempool_class, ['buffers', 'cached', 'shared'], true))
             && FastPoller::shouldSkipPhpMempools($os->getDeviceId())
         ) {
             Log::info('Skipping PHP mempools polling: freshly handled by librenms-fast-poller');

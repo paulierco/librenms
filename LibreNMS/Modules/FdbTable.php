@@ -13,6 +13,7 @@ use LibreNMS\Interfaces\Data\DataStorageInterface;
 use LibreNMS\Interfaces\Module;
 use LibreNMS\OS;
 use LibreNMS\Traits\RequiresPollingMethod;
+use LibreNMS\Util\PortActivityTracker;
 
 class FdbTable implements Module
 {
@@ -52,6 +53,21 @@ class FdbTable implements Module
             return $row;
         });
         Log::info("FDB: {$counts['inserted']} added, {$counts['updated']} updated, {$counts['unchanged']} unchanged, {$counts['deleted']} duplicates removed");
+
+        $macObservations = [];
+        foreach ($rows as $fdb) {
+            $pid = (int) ($fdb->port_id ?? 0);
+            if ($pid <= 0) {
+                continue;
+            }
+            $macObservations[] = [
+                'device_id' => (int) $device->device_id,
+                'port_id' => $pid,
+                'mac_address' => (string) $fdb->mac_address,
+                'vlan_id' => max(0, min(65535, (int) ($fdb->vlan ?? 0))),
+            ];
+        }
+        PortActivityTracker::recordMacObservations((int) $device->device_id, $macObservations);
     }
 
     /**

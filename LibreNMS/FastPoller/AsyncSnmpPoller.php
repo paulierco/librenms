@@ -6,7 +6,9 @@ namespace LibreNMS\FastPoller;
 
 final class AsyncSnmpPoller
 {
-    // Core port columns polled via GETBULK in 3 compact multi-column groups (same OIDs as Rust/Python fast-poller)
+    private const int MAX_WALK_STEPS = 500;
+
+    // Core port columns polled via GETBULK in 2 compact multi-column groups
     private const array PORT_GROUPS = [
         // Group 0: ifXTable 64-bit traffic + high-speed + alias
         [
@@ -42,7 +44,7 @@ final class AsyncSnmpPoller
     private array $v3EngineCache = [];
 
     /**
-     * Poll all devices concurrently over a single non-blocking UDP socket (zero FD_SETSIZE/ulimit limit!).
+     * Poll all devices concurrently over non-blocking dual-stack IPv4 + IPv6 UDP sockets.
      *
      * @param  array<int, array<string, mixed>>  $devices
      * @return array<string, mixed>
@@ -51,32 +53,51 @@ final class AsyncSnmpPoller
     {
         $concurrency = max(1, (int) $cfg->get('general', 'snmp_concurrency', 256));
         $maxRepInit = max(5, min(64, (int) $cfg->get('polling', 'initial_max_repeaters', 40)));
-        $timeoutSec = max(0.25, ((int) $cfg->get('polling', 'min_timeout_ms', 1000)) / 1000.0);
+        $minTimeoutSec = max(0.5, ((int) $cfg->get('polling', 'min_timeout_ms', 1000)) / 1000.0);
+        $maxTimeoutSec = max($minTimeoutSec, ((int) $cfg->get('polling', 'max_timeout_ms', 5000)) / 1000.0);
         $maxRetries = max(0, (int) $cfg->get('polling', 'max_retries', 2));
+        $maxOidsPerGet = max(1, min(64, (int) $cfg->get('polling', 'max_oids_per_get', 20)));
         $pollPorts = (bool) $cfg->get('polling', 'poll_ports', true);
         $pollProcs = (bool) $cfg->get('polling', 'poll_processors', true);
         $pollMems = (bool) $cfg->get('polling', 'poll_mempools', true);
         $pollSensors = (bool) $cfg->get('polling', 'poll_sensors', false);
+        $pollStorage = (bool) $cfg->get('polling', 'poll_storage', false);
+        $pollBgp = (bool) $cfg->get('polling', 'poll_bgp', false);
         $bufBytes = (int) $cfg->get('general', 'socket_buffer_bytes', 16777216);
 
-        $sock = socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
-        if ($sock === false) {
-            throw new \RuntimeException('socket_create failed');
+        $sock4 = socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+        if ($sock4 === false) {
+            throw new \RuntimeException('socket_create(AF_INET) failed');
         }
-        @socket_set_option($sock, SOL_SOCKET, SO_RCVBUF, $bufBytes);
-        @socket_set_option($sock, SOL_SOCKET, SO_SNDBUF, $bufBytes);
-        socket_bind($sock, '0.0.0.0', 0);
-        socket_set_nonblock($sock);
+        @socket_set_option($sock4, SOL_SOCKET, SO_RCVBUF, $bufBytes);
+        @socket_set_option($sock4, SOL_SOCKET, SO_SNDBUF, $bufBytes);
+        socket_bind($sock4, '0.0.0.0', 0);
+        socket_set_nonblock($sock4);
+
+        $sock6 = null;
+        if (defined('AF_INET6')) {
+            $s6 = @socket_create(AF_INET6, SOCK_DGRAM, SOL_UDP);
+            if ($s6 !== false) {
+                @socket_set_option($s6, SOL_SOCKET, SO_RCVBUF, $bufBytes);
+                @socket_set_option($s6, SOL_SOCKET, SO_SNDBUF, $bufBytes);
+                if (@socket_bind($s6, '::', 0)) {
+                    socket_set_nonblock($s6);
+                    $sock6 = $s6;
+                } else {
+                    socket_close($s6);
+                }
+            }
+        }
+        $activeSocks = array_values(array_filter([$sock4, $sock6], static fn (?\Socket $s): bool => $s instanceof \Socket));
 
         $queue = array_values($devices);
         $qIdx = 0;
         $qCount = count($queue);
 
-        // Active device state machines indexed by reqId (unique 31-bit int per in-flight packet!)
         /** @var array<int, array<string, mixed>> $inflightByReq */
         $inflightByReq = [];
         $activeCount = 0;
-        $nextReqId = 1000;
+        $nextReqId = random_int(1000, 1_500_000_000);
 
         $okDevices = 0;
         $partialDevices = 0;
@@ -87,13 +108,16 @@ final class AsyncSnmpPoller
         $procsPolled = 0;
         $memsPolled = 0;
         $sensorsPolled = 0;
+        $storagesPolled = 0;
+        $bgpPolled = 0;
 
-        $ts = time();
         $portUpdates = [];
         $portCounters = [];
         $procUpdates = [];
         $memUpdates = [];
         $sensorUpdates = [];
+        $storageUpdates = [];
+        $bgpUpdates = [];
         $rrdLines = [];
         $rrdItems = [];
         $tsdbLines = [];
@@ -105,61 +129,32 @@ final class AsyncSnmpPoller
         $tsdbEnabled = (bool) $cfg->get('tsdb', 'enabled', false);
         $metaOnly = (bool) $cfg->get('database', 'metadata_changes_only', true);
 
-        $sendStep = function (array $st) use (&$inflightByReq, &$nextReqId, &$packetsSent, $sock, $timeoutSec): void {
-            $reqId = $nextReqId++;
-            if ($nextReqId > 2000000000) {
-                $nextReqId = 1000;
-            }
-            $st['req_id'] = $reqId;
-            $dev = $st['dev'];
-
-            if ($st['phase'] === 'v3_disc') {
-                $pkt = SnmpV3::buildDiscovery($reqId, $reqId);
-            } else {
-                if ($st['phase'] === 'ports') {
-                    $oids = $st['cursors'];
-                    $perColRep = max(1, intdiv($st['max_rep'], max(1, count($oids))));
-                    $pdu = Ber::buildGetBulkPdu($reqId, $perColRep, $oids);
-                } else {
-                    // phase === "scalar_get" (processors + mempools packed into GET)
-                    $pdu = Ber::buildGetPdu($reqId, $st['get_oids']);
-                }
-
-                if ($dev['version'] === 3) {
-                    $eng = $this->v3EngineCache[$dev['ip']];
-                    $pkt = SnmpV3::buildAuthenticated($reqId, $pdu, $dev['v3'], $eng);
-                } else {
-                    $pkt = Ber::wrapV2c($dev['community'], $pdu, $dev['version'] === 1 ? 0 : 1);
-                }
-            }
-
-            @socket_sendto($sock, $pkt, strlen($pkt), 0, $dev['ip'], $dev['port']);
-            $packetsSent++;
-            $st['deadline'] = microtime(true) + $timeoutSec;
-            $inflightByReq[$reqId] = $st;
-        };
-
         $finishDevice = function (array $st, bool $ok) use (
-            &$okDevices, &$partialDevices, &$errDevices, &$portsPolled, &$procsPolled, &$memsPolled, &$sensorsPolled,
-            &$portUpdates, &$portCounters, &$procUpdates, &$memUpdates, &$sensorUpdates, &$rrdLines, &$rrdItems, &$tsdbLines, &$redisStates,
-            $ts, $rrdEnabled, $rrdDir, $rrdOnlyExisting, $tsdbEnabled, $metaOnly, $pollPorts, $pollProcs, $pollMems, $pollSensors
+            &$okDevices, &$partialDevices, &$errDevices, &$portsPolled, &$procsPolled, &$memsPolled, &$sensorsPolled, &$storagesPolled, &$bgpPolled,
+            &$portUpdates, &$portCounters, &$procUpdates, &$memUpdates, &$sensorUpdates, &$storageUpdates, &$bgpUpdates, &$rrdLines, &$rrdItems, &$tsdbLines, &$redisStates,
+            $rrdEnabled, $rrdDir, $rrdOnlyExisting, $tsdbEnabled, $metaOnly, $pollPorts, $pollProcs, $pollMems, $pollSensors, $pollStorage, $pollBgp
         ): void {
+            $devTs = time();
             $dev = $st['dev'];
             $did = $dev['device_id'];
-            $portsAttempted = $pollPorts && $dev['version'] !== 1 && count($dev['ports']) > 0;
-            $procsAttempted = $pollProcs && count($dev['processors']) > 0;
-            $memsAttempted = $pollMems && count($dev['mempools']) > 0;
+            $portsAttempted = $pollPorts && ($dev['ports_eligible'] ?? true) && $dev['version'] !== 1 && count($dev['ports']) > 0;
+            $procsAttempted = $pollProcs && ($dev['processors_complete'] ?? true) && count($dev['processors']) > 0;
+            $memsAttempted = $pollMems && ($dev['mempools_complete'] ?? true) && count($dev['mempools']) > 0;
             $sensorsAttempted = $pollSensors && ($dev['sensors_complete'] ?? false) && count($dev['sensors'] ?? []) > 0;
+            $storageAttempted = $pollStorage && ($dev['storage_complete'] ?? false) && count($dev['storages'] ?? []) > 0;
+            $bgpAttempted = $pollBgp && ($dev['bgp_complete'] ?? false) && count($dev['bgp_peers'] ?? []) > 0;
 
             if (! $ok) {
                 $errDevices++;
                 $redisStates[] = [
                     'device_id' => $did,
-                    'ts' => $ts,
+                    'ts' => $devTs,
                     'ports_ok' => $portsAttempted ? false : null,
                     'procs_ok' => $procsAttempted ? false : null,
                     'mems_ok' => $memsAttempted ? false : null,
                     'sensors_ok' => $sensorsAttempted ? false : null,
+                    'storage_ok' => $storageAttempted ? false : null,
+                    'bgp_ok' => $bgpAttempted ? false : null,
                 ];
 
                 return;
@@ -169,7 +164,8 @@ final class AsyncSnmpPoller
             } else {
                 $okDevices++;
             }
-            $host = $dev['hostname'];
+            $host = (string) $dev['hostname'];
+            $safeHost = self::safeRrdName(trim($host, '[]'));
             $hostTag = Sinks::escapeTag($host);
 
             $expectedPorts = count($dev['ports']);
@@ -186,7 +182,6 @@ final class AsyncSnmpPoller
                     if (! is_array($cols)) {
                         continue;
                     }
-                    // Require mandatory 64-bit counters and admin/oper status so partial responses never invent 0 or "up"
                     if (
                         ! isset($cols['.1.3.6.1.2.1.31.1.1.1.6'], $cols['.1.3.6.1.2.1.31.1.1.1.10'], $cols['.1.3.6.1.2.1.2.2.1.7'], $cols['.1.3.6.1.2.1.2.2.1.8'])
                     ) {
@@ -199,26 +194,35 @@ final class AsyncSnmpPoller
                     }
 
                     $completePorts++;
-                    $inOct = (int) $cols['.1.3.6.1.2.1.31.1.1.1.6'];
-                    $outOct = (int) $cols['.1.3.6.1.2.1.31.1.1.1.10'];
-                    $inPkt = isset($cols['.1.3.6.1.2.1.31.1.1.1.7']) ? (int) $cols['.1.3.6.1.2.1.31.1.1.1.7'] : null;
-                    $outPkt = isset($cols['.1.3.6.1.2.1.31.1.1.1.11']) ? (int) $cols['.1.3.6.1.2.1.31.1.1.1.11'] : null;
-                    $inErr = isset($cols['.1.3.6.1.2.1.2.2.1.14']) ? (int) $cols['.1.3.6.1.2.1.2.2.1.14'] : null;
-                    $outErr = isset($cols['.1.3.6.1.2.1.2.2.1.20']) ? (int) $cols['.1.3.6.1.2.1.2.2.1.20'] : null;
-                    $inDisc = isset($cols['.1.3.6.1.2.1.2.2.1.13']) ? (int) $cols['.1.3.6.1.2.1.2.2.1.13'] : null;
-                    $outDisc = isset($cols['.1.3.6.1.2.1.2.2.1.19']) ? (int) $cols['.1.3.6.1.2.1.2.2.1.19'] : null;
+                    $inOct = self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.6']);
+                    $outOct = self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.10']);
+                    $inPkt = isset($cols['.1.3.6.1.2.1.31.1.1.1.7']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.7']) : null;
+                    $outPkt = isset($cols['.1.3.6.1.2.1.31.1.1.1.11']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.11']) : null;
+                    $inErr = isset($cols['.1.3.6.1.2.1.2.2.1.14']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.14']) : null;
+                    $outErr = isset($cols['.1.3.6.1.2.1.2.2.1.20']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.20']) : null;
+                    $inDisc = isset($cols['.1.3.6.1.2.1.2.2.1.13']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.13']) : null;
+                    $outDisc = isset($cols['.1.3.6.1.2.1.2.2.1.19']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.19']) : null;
 
-                    // Honor LibreNMS per-port speed & alias overrides (`devices_attribs`)
-                    $hs = isset($inv['speed_override'])
-                        ? (int) $inv['speed_override']
-                        : (isset($cols['.1.3.6.1.2.1.31.1.1.1.15']) ? ((int) $cols['.1.3.6.1.2.1.31.1.1.1.15']) * 1000000 : $inv['ifSpeed']);
-                    if (isset($inv['alias_override'])) {
-                        $alias = $inv['alias_override'] === '1' ? $inv['ifAlias'] : (string) $inv['alias_override'];
+                    // Honor speed overrides; per RFC 2863 ifHighSpeed=0 means <500kbps/unknown so preserve existing ifSpeed
+                    if (isset($inv['speed_override'])) {
+                        $hs = (int) $inv['speed_override'];
+                    } elseif (isset($cols['.1.3.6.1.2.1.31.1.1.1.15']) && (int) $cols['.1.3.6.1.2.1.31.1.1.1.15'] > 0) {
+                        $hs = ((int) $cols['.1.3.6.1.2.1.31.1.1.1.15']) * 1000000;
                     } else {
-                        $alias = isset($cols['.1.3.6.1.2.1.31.1.1.1.18']) ? (string) $cols['.1.3.6.1.2.1.31.1.1.1.18'] : $inv['ifAlias'];
+                        $hs = (int) $inv['ifSpeed'];
                     }
 
-                    // Defer to standard PHP on a speed increase so `rrdtool tune` raises RRD max limits cleanly
+                    // Honor alias override and match port_fill_missing_and_trim() (fall back to ifDescr when SNMP ifAlias is empty)
+                    if (isset($inv['alias_override'])) {
+                        $alias = $inv['alias_override'] === '1' ? (string) $inv['ifAlias'] : (string) $inv['alias_override'];
+                    } elseif (isset($cols['.1.3.6.1.2.1.31.1.1.1.18'])) {
+                        $rawAlias = trim((string) $cols['.1.3.6.1.2.1.31.1.1.1.18']);
+                        $alias = $rawAlias !== '' ? $rawAlias : ((string) ($inv['ifDescr'] ?? '') !== '' ? (string) $inv['ifDescr'] : (string) $inv['ifAlias']);
+                    } else {
+                        $alias = (string) $inv['ifAlias'];
+                    }
+                    $alias = self::sanitizeUtf8($alias, 255);
+
                     if ($rrdEnabled && $inv['ifSpeed'] > 0 && $hs > $inv['ifSpeed']) {
                         $needsPhpTune = true;
                         break;
@@ -239,14 +243,13 @@ final class AsyncSnmpPoller
                             'prev_admin' => $inv['ifAdminStatus'],
                             'speed' => $hs,
                             'prev_speed' => $inv['ifSpeed'],
-                            'alias' => substr($alias, 0, 255),
+                            'alias' => $alias,
                         ];
                     }
-                    // Preserve unknown optional counters as null so missing columns never become zero baselines
                     $devPortCounters[] = [
                         'device_id' => $did,
                         'port_id' => $inv['port_id'],
-                        'ts' => $ts,
+                        'ts' => $devTs,
                         'in_oct' => $inOct,
                         'out_oct' => $outOct,
                         'in_pkt' => $inPkt,
@@ -255,17 +258,17 @@ final class AsyncSnmpPoller
                         'out_err' => $outErr,
                     ];
                     if ($rrdEnabled) {
-                        $rel = "{$host}/port-id{$inv['port_id']}.rrd";
+                        $rel = "{$safeHost}/port-id{$inv['port_id']}.rrd";
                         if ($rrdOnlyExisting && ! is_file("{$rrdDir}/{$rel}")) {
                             $missingPortRrds++;
                         } else {
-                            $inErrStr = $inErr !== null ? (string) $inErr : 'U';
-                            $outErrStr = $outErr !== null ? (string) $outErr : 'U';
-                            $inPktStr = $inPkt !== null ? (string) $inPkt : 'U';
-                            $outPktStr = $outPkt !== null ? (string) $outPkt : 'U';
-                            $inDiscStr = $inDisc !== null ? (string) $inDisc : 'U';
-                            $outDiscStr = $outDisc !== null ? (string) $outDisc : 'U';
-                            $devPortRrd[] = "UPDATE {$rel} {$ts}:{$inOct}:{$outOct}:{$inErrStr}:{$outErrStr}:{$inPktStr}:{$outPktStr}:U:U:{$inDiscStr}:{$outDiscStr}:U:U:U:U:U";
+                            $inErrStr = $inErr ?? 'U';
+                            $outErrStr = $outErr ?? 'U';
+                            $inPktStr = $inPkt ?? 'U';
+                            $outPktStr = $outPkt ?? 'U';
+                            $inDiscStr = $inDisc ?? 'U';
+                            $outDiscStr = $outDisc ?? 'U';
+                            $devPortRrd[] = "UPDATE {$rel} {$devTs}:{$inOct}:{$outOct}:{$inErrStr}:{$outErrStr}:{$inPktStr}:{$outPktStr}:U:U:{$inDiscStr}:{$outDiscStr}:U:U:U:U:U";
                         }
                     }
                     if ($tsdbEnabled) {
@@ -283,7 +286,13 @@ final class AsyncSnmpPoller
                         if ($outErr !== null) {
                             $fields[] = "ifOutErrors={$outErr}";
                         }
-                        $devPortTsdb[] = "ports,hostname={$hostTag},port_id={$inv['port_id']},ifName={$ifNameTag} " . implode(',', $fields) . " {$ts}";
+                        if ($inDisc !== null) {
+                            $fields[] = "ifInDiscards={$inDisc}";
+                        }
+                        if ($outDisc !== null) {
+                            $fields[] = "ifOutDiscards={$outDisc}";
+                        }
+                        $devPortTsdb[] = "ports,hostname={$hostTag},port_id={$inv['port_id']},ifName={$ifNameTag} " . implode(',', $fields) . " {$devTs}";
                     }
                 }
             }
@@ -309,20 +318,27 @@ final class AsyncSnmpPoller
             if ($procsAttempted && empty($st['scalar_error'])) {
                 foreach ($dev['processors'] as $pr) {
                     $oid = '.' . ltrim($pr['oid'], '.');
-                    if (isset($st['scalar_data'][$oid]) && is_numeric($st['scalar_data'][$oid])) {
+                    $rawNum = self::extractNumber($st['scalar_data'][$oid] ?? null);
+                    if ($rawNum !== null) {
                         $devProcsOk++;
-                        $usage = (int) round(((float) $st['scalar_data'][$oid]) / $pr['precision']);
+                        $prec = (int) $pr['precision'];
+                        $base = $prec < 0 ? 100.0 : 0.0;
+                        $usage = (int) round(max(0.0, min(100.0, $base + ($rawNum / $prec))));
                         $devProcUpdates[] = ['device_id' => $did, 'id' => $pr['processor_id'], 'usage' => $usage];
                         if ($rrdEnabled) {
-                            $rel = "{$host}/processor-{$pr['type']}-{$pr['index']}.rrd";
+                            $safeType = self::safeRrdName((string) $pr['type']);
+                            $safeIdx = self::safeRrdName((string) $pr['index']);
+                            $rel = "{$safeHost}/processor-{$safeType}-{$safeIdx}.rrd";
                             if ($rrdOnlyExisting && ! is_file("{$rrdDir}/{$rel}")) {
                                 $missingProcRrds++;
                             } else {
-                                $devProcRrd[] = "UPDATE {$rel} {$ts}:{$usage}";
+                                $devProcRrd[] = "UPDATE {$rel} {$devTs}:{$usage}";
                             }
                         }
                         if ($tsdbEnabled) {
-                            $devProcTsdb[] = "processors,hostname={$hostTag},processor_id={$pr['processor_id']} usage={$usage} {$ts}";
+                            $ptTag = Sinks::escapeTag((string) $pr['type']);
+                            $piTag = Sinks::escapeTag((string) $pr['index']);
+                            $devProcTsdb[] = "processors,hostname={$hostTag},processor_id={$pr['processor_id']},processor_type={$ptTag},processor_index={$piTag} usage={$usage} {$devTs}";
                         }
                     }
                 }
@@ -347,35 +363,61 @@ final class AsyncSnmpPoller
             $devMemTsdb = [];
             if ($memsAttempted && empty($st['scalar_error'])) {
                 foreach ($dev['mempools'] as $mp) {
-                    $uOid = $mp['used_oid'] !== '' ? '.' . ltrim($mp['used_oid'], '.') : ".1.3.6.1.2.1.25.2.3.1.6.{$mp['index']}";
-                    $tOid = $mp['total_oid'] !== '' ? '.' . ltrim($mp['total_oid'], '.') : ".1.3.6.1.2.1.25.2.3.1.5.{$mp['index']}";
-                    if (isset($st['scalar_data'][$uOid], $st['scalar_data'][$tOid]) && is_numeric($st['scalar_data'][$uOid]) && is_numeric($st['scalar_data'][$tOid])) {
-                        $used = ((int) $st['scalar_data'][$uOid]) * $mp['precision'];
-                        $total = ((int) $st['scalar_data'][$tOid]) * $mp['precision'];
-                        if ($total <= 0) {
-                            continue;
-                        }
-                        $devMemsOk++;
+                    $prec = max(1, (int) $mp['precision']);
+                    $rawUsed = $mp['used_oid'] !== '' ? self::correctSigned32Overflow(self::extractNumber($st['scalar_data'][$mp['used_oid']] ?? null)) : null;
+                    $rawFree = $mp['free_oid'] !== '' ? self::correctSigned32Overflow(self::extractNumber($st['scalar_data'][$mp['free_oid']] ?? null)) : null;
+                    $rawTotal = $mp['total_oid'] !== '' ? self::correctSigned32Overflow(self::extractNumber($st['scalar_data'][$mp['total_oid']] ?? null)) : null;
+                    $rawPerc = $mp['perc_oid'] !== '' ? self::extractNumber($st['scalar_data'][$mp['perc_oid']] ?? null) : null;
+
+                    $total = $rawTotal !== null
+                        ? (int) round($rawTotal * $prec)
+                        : ($rawUsed !== null && $rawFree !== null
+                            ? (int) round(($rawUsed + $rawFree) * $prec)
+                            : (int) ($mp['total_static'] ?? 0));
+                    if ($total <= 0) {
+                        continue;
+                    }
+
+                    if ($rawUsed !== null) {
+                        $used = max(0, (int) round($rawUsed * $prec));
+                        $free = $rawFree !== null ? max(0, (int) round($rawFree * $prec)) : max(0, $total - $used);
+                    } elseif ($rawFree !== null) {
+                        $free = max(0, (int) round($rawFree * $prec));
+                        $used = max(0, $total - $free);
+                    } elseif ($rawPerc !== null) {
+                        $used = max(0, (int) round($total * (max(0.0, min(100.0, $rawPerc)) / 100.0)));
                         $free = max(0, $total - $used);
-                        $perc = (int) round(($used / $total) * 100.0);
-                        $devMemUpdates[] = ['device_id' => $did, 'id' => $mp['mempool_id'], 'perc' => $perc, 'used' => $used, 'total' => $total, 'free' => $free];
-                        if ($rrdEnabled) {
-                            $mpClass = $mp['class'] ?? '';
-                            $rel = $mpClass !== ''
-                                ? "{$host}/mempool-{$mp['type']}-{$mpClass}-{$mp['index']}.rrd"
-                                : "{$host}/mempool-{$mp['type']}-{$mp['index']}.rrd";
-                            if ($rrdOnlyExisting && ! is_file("{$rrdDir}/{$rel}") && $mpClass !== '') {
-                                $rel = "{$host}/mempool-{$mp['type']}-{$mp['index']}.rrd";
-                            }
-                            if ($rrdOnlyExisting && ! is_file("{$rrdDir}/{$rel}")) {
-                                $missingMemRrds++;
-                            } else {
-                                $devMemRrd[] = "UPDATE {$rel} {$ts}:{$used}:{$free}";
-                            }
+                    } else {
+                        continue;
+                    }
+
+                    $devMemsOk++;
+                    $perc = $rawPerc !== null
+                        ? (int) round(max(0.0, min(100.0, $rawPerc)))
+                        : (int) round(max(0.0, min(100.0, ($used / $total) * 100.0)));
+                    $devMemUpdates[] = ['device_id' => $did, 'id' => $mp['mempool_id'], 'perc' => $perc, 'used' => $used, 'total' => $total, 'free' => $free];
+                    if ($rrdEnabled) {
+                        $mpClass = (string) ($mp['class'] ?? '');
+                        $safeType = self::safeRrdName((string) $mp['type']);
+                        $safeClass = self::safeRrdName($mpClass);
+                        $safeIdx = self::safeRrdName((string) $mp['index']);
+                        $rel = $mpClass !== ''
+                            ? "{$safeHost}/mempool-{$safeType}-{$safeClass}-{$safeIdx}.rrd"
+                            : "{$safeHost}/mempool-{$safeType}-{$safeIdx}.rrd";
+                        if ($rrdOnlyExisting && ! is_file("{$rrdDir}/{$rel}") && $mpClass !== '') {
+                            $rel = "{$safeHost}/mempool-{$safeType}-{$safeIdx}.rrd";
                         }
-                        if ($tsdbEnabled) {
-                            $devMemTsdb[] = "mempools,hostname={$hostTag},mempool_id={$mp['mempool_id']} used={$used},free={$free},perc={$perc} {$ts}";
+                        if ($rrdOnlyExisting && ! is_file("{$rrdDir}/{$rel}")) {
+                            $missingMemRrds++;
+                        } else {
+                            $devMemRrd[] = "UPDATE {$rel} {$devTs}:{$used}:{$free}";
                         }
+                    }
+                    if ($tsdbEnabled) {
+                        $mtTag = Sinks::escapeTag((string) $mp['type']);
+                        $mcTag = Sinks::escapeTag((string) ($mp['class'] ?: 'system'));
+                        $miTag = Sinks::escapeTag((string) $mp['index']);
+                        $devMemTsdb[] = "mempool,hostname={$hostTag},mempool_id={$mp['mempool_id']},mempool_type={$mtTag},mempool_class={$mcTag},mempool_index={$miTag} used={$used},free={$free},perc={$perc} {$devTs}";
                     }
                 }
                 $mOk = $devMemsOk === $expectedMems && $missingMemRrds === 0;
@@ -399,27 +441,28 @@ final class AsyncSnmpPoller
                 $devSensorRrd = [];
                 $devSensorTsdb = [];
                 foreach ($devSensors as $sn) {
-                    $sOid = $sn['oid'];
-                    if (isset($st['scalar_data'][$sOid]) && is_numeric($st['scalar_data'][$sOid])) {
+                    $rawNum = self::extractNumber($st['scalar_data'][$sn['oid']] ?? null);
+                    // Reject LibreNMS invalid sentinel (-32768) and non-finite numbers
+                    if ($rawNum !== null && is_finite($rawNum) && $rawNum !== -32768.0) {
                         $devSensorsOk++;
-                        $val = round((((float) $st['scalar_data'][$sOid]) * $sn['multiplier']) / $sn['divisor'], 4);
+                        $val = round(($rawNum * $sn['multiplier']) / $sn['divisor'], 4);
                         $devSensorUpdates[] = ['device_id' => $did, 'id' => $sn['sensor_id'], 'val' => $val];
                         if ($rrdEnabled) {
-                            $safeClass = preg_replace('/[^a-zA-Z0-9,._\\-]/', '_', $sn['class']) ?: $sn['class'];
-                            $safeType = preg_replace('/[^a-zA-Z0-9,._\\-]/', '_', $sn['type']) ?: $sn['type'];
-                            $safeIdx = preg_replace('/[^a-zA-Z0-9,._\\-]/', '_', $sn['index']) ?: $sn['index'];
-                            $rel = "{$host}/sensor-{$safeClass}-{$safeType}-{$safeIdx}.rrd";
+                            $safeClass = self::safeRrdName((string) $sn['class']);
+                            $safeType = self::safeRrdName((string) $sn['type']);
+                            $safeIdx = self::safeRrdName((string) $sn['index']);
+                            $rel = "{$safeHost}/sensor-{$safeClass}-{$safeType}-{$safeIdx}.rrd";
                             if ($rrdOnlyExisting && ! is_file("{$rrdDir}/{$rel}")) {
                                 $missingSensorRrds++;
                             } else {
-                                $devSensorRrd[] = "UPDATE {$rel} {$ts}:{$val}";
+                                $devSensorRrd[] = "UPDATE {$rel} {$devTs}:{$val}";
                             }
                         }
                         if ($tsdbEnabled) {
-                            $cTag = Sinks::escapeTag($sn['class']);
-                            $tTag = Sinks::escapeTag($sn['type']);
-                            $iTag = Sinks::escapeTag($sn['index']);
-                            $devSensorTsdb[] = "sensor,hostname={$hostTag},sensor_class={$cTag},sensor_type={$tTag},sensor_index={$iTag} sensor={$val} {$ts}";
+                            $cTag = Sinks::escapeTag((string) $sn['class']);
+                            $tTag = Sinks::escapeTag((string) $sn['type']);
+                            $iTag = Sinks::escapeTag((string) $sn['index']);
+                            $devSensorTsdb[] = "sensor,hostname={$hostTag},sensor_id={$sn['sensor_id']},sensor_class={$cTag},sensor_type={$tTag},sensor_index={$iTag} sensor={$val} {$devTs}";
                         }
                     }
                 }
@@ -435,32 +478,197 @@ final class AsyncSnmpPoller
                 }
             }
 
+            // Storage offload via StorageBgpOffload
+            $stOk = $storageAttempted ? false : null;
+            $devStorages = $dev['storages'] ?? [];
+            if ($storageAttempted && empty($st['scalar_error'])) {
+                $numericScalars = [];
+                foreach ($st['scalar_data'] as $k => $v) {
+                    $num = self::extractNumber($v);
+                    if ($num !== null) {
+                        $numericScalars[$k] = $num;
+                    }
+                }
+                $devStorageOk = 0;
+                $missingStRrds = 0;
+                $devStUpdates = [];
+                $devStRrd = [];
+                $devStTsdb = [];
+                foreach ($devStorages as $sr) {
+                    $computed = StorageBgpOffload::computeStorageRow($sr, $numericScalars);
+                    if ($computed === null) {
+                        continue;
+                    }
+                    $devStorageOk++;
+                    $computed['device_id'] = $did;
+                    $devStUpdates[] = $computed;
+                    if ($rrdEnabled) {
+                        $safeType = self::safeRrdName((string) ($sr['type'] ?? ''));
+                        $safeDescr = self::safeRrdName((string) ($sr['storage_descr'] ?? ''));
+                        $rel = "{$safeHost}/storage-{$safeType}-{$safeDescr}.rrd";
+                        if ($rrdOnlyExisting && ! is_file("{$rrdDir}/{$rel}")) {
+                            $missingStRrds++;
+                        } else {
+                            $devStRrd[] = "UPDATE {$rel} {$devTs}:{$computed['storage_used']}:{$computed['storage_free']}";
+                        }
+                    }
+                    if ($tsdbEnabled) {
+                        $typeTag = Sinks::escapeTag((string) ($sr['type'] ?? ''));
+                        $descrTag = Sinks::escapeTag((string) ($sr['storage_descr'] ?? ''));
+                        $devStTsdb[] = "storage,hostname={$hostTag},type={$typeTag},descr={$descrTag} used={$computed['storage_used']},free={$computed['storage_free']},perc={$computed['storage_perc']} {$devTs}";
+                    }
+                }
+                $stOk = $devStorageOk === count($devStorages) && $missingStRrds === 0;
+                if ($stOk) {
+                    $storagesPolled += $devStorageOk;
+                    array_push($storageUpdates, ...$devStUpdates);
+                    foreach ($devStRrd as $line) {
+                        $rrdLines[] = $line;
+                        $rrdItems[] = ['line' => $line, 'device_id' => $did, 'module' => 'storage'];
+                    }
+                    array_push($tsdbLines, ...$devStTsdb);
+                }
+            }
+
+            // BGP peers offload via StorageBgpOffload
+            $bOk = $bgpAttempted ? false : null;
+            $devPeers = $dev['bgp_peers'] ?? [];
+            if ($bgpAttempted && empty($st['scalar_error'])) {
+                $numericScalars = [];
+                foreach ($st['scalar_data'] as $k => $v) {
+                    $num = self::extractNumber($v);
+                    if ($num !== null) {
+                        $numericScalars[$k] = $num;
+                    }
+                }
+                $devBgpOk = 0;
+                $missingBgpRrds = 0;
+                $devBgpUpdates = [];
+                $devBgpRrd = [];
+                $devBgpTsdb = [];
+                foreach ($devPeers as $peer) {
+                    $computed = StorageBgpOffload::computeBgpPeerRow($peer, $numericScalars, $host, $devTs);
+                    if ($computed === null) {
+                        continue;
+                    }
+                    $devBgpOk++;
+                    $tsdbLine = $computed['tsdb_line'];
+                    unset($computed['tsdb_line']);
+                    $computed['device_id'] = $did;
+                    $devBgpUpdates[] = $computed;
+                    if ($rrdEnabled) {
+                        $safePeer = self::safeRrdName((string) $peer['bgpPeerIdentifier']);
+                        $rel = "{$safeHost}/bgp-{$safePeer}.rrd";
+                        if ($rrdOnlyExisting && ! is_file("{$rrdDir}/{$rel}")) {
+                            $missingBgpRrds++;
+                        } else {
+                            $devBgpRrd[] = "UPDATE {$rel} {$devTs}:{$computed['bgpPeerOutUpdates']}:{$computed['bgpPeerInUpdates']}";
+                        }
+                    }
+                    if ($tsdbEnabled) {
+                        $devBgpTsdb[] = $tsdbLine;
+                    }
+                }
+                $bOk = $devBgpOk === count($devPeers) && $missingBgpRrds === 0;
+                if ($bOk) {
+                    $bgpPolled += $devBgpOk;
+                    array_push($bgpUpdates, ...$devBgpUpdates);
+                    foreach ($devBgpRrd as $line) {
+                        $rrdLines[] = $line;
+                        $rrdItems[] = ['line' => $line, 'device_id' => $did, 'module' => 'bgp-peers'];
+                    }
+                    array_push($tsdbLines, ...$devBgpTsdb);
+                }
+            }
+
             $redisStates[] = [
                 'device_id' => $did,
-                'ts' => $ts,
+                'ts' => $devTs,
                 'ports_ok' => $pOk,
                 'procs_ok' => $prOk,
                 'mems_ok' => $mOk,
                 'sensors_ok' => $sOk,
+                'storage_ok' => $stOk,
+                'bgp_ok' => $bOk,
             ];
         };
 
-        $advanceScalarOrFinish = function (array $st) use (&$activeCount, $sendStep, $finishDevice, $pollProcs, $pollMems, $pollSensors): void {
+        $sendStep = function (array $st) use (&$inflightByReq, &$nextReqId, &$packetsSent, &$activeCount, $sock4, $sock6, $minTimeoutSec, $maxTimeoutSec, $finishDevice): void {
+            $reqId = $nextReqId++;
+            if ($nextReqId > 2_000_000_000) {
+                $nextReqId = random_int(1000, 100_000);
+            }
+            $st['req_id'] = $reqId;
+            $dev = $st['dev'];
+            $isV6 = filter_var($dev['ip'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
+            $sock = $isV6 ? $sock6 : $sock4;
+            if (! $sock instanceof \Socket) {
+                $activeCount--;
+                $finishDevice($st, false);
+
+                return;
+            }
+
+            try {
+                if ($st['phase'] === 'v3_disc') {
+                    $pkt = SnmpV3::buildDiscovery($reqId, $reqId);
+                } else {
+                    if ($st['phase'] === 'ports') {
+                        $oids = $st['cursors'];
+                        $perColRep = max(1, intdiv($st['max_rep'], max(1, count($oids))));
+                        $pdu = Ber::buildGetBulkPdu($reqId, $perColRep, $oids);
+                    } else {
+                        $pdu = Ber::buildGetPdu($reqId, $st['get_oids']);
+                    }
+
+                    if ($dev['version'] === 3) {
+                        $engKey = "{$dev['ip']}:{$dev['port']}";
+                        $eng = $this->v3EngineCache[$engKey];
+                        $pkt = SnmpV3::buildAuthenticated($reqId, $pdu, $dev['v3'], $eng);
+                    } else {
+                        $pkt = Ber::wrapV2c($dev['community'], $pdu, $dev['version'] === 1 ? 0 : 1);
+                    }
+                }
+            } catch (\Throwable) {
+                $activeCount--;
+                $finishDevice($st, false);
+
+                return;
+            }
+
+            $sent = @socket_sendto($sock, $pkt, strlen($pkt), 0, $dev['ip'], $dev['port']);
+            if ($sent === false) {
+                // Retry once briefly on EAGAIN/ENOBUFS; otherwise let timeout/retry loop handle it
+                usleep(200);
+                $sent = @socket_sendto($sock, $pkt, strlen($pkt), 0, $dev['ip'], $dev['port']);
+            }
+            if ($sent !== false) {
+                $packetsSent++;
+            }
+
+            // Adaptive retry backoff bounded between min_timeout_ms and max_timeout_ms
+            $stepTimeout = min($maxTimeoutSec, $minTimeoutSec * (1 + (int) $st['retries']));
+            $st['deadline'] = microtime(true) + $stepTimeout;
+            $inflightByReq[$reqId] = $st;
+        };
+
+        $advanceScalarOrFinish = function (array $st) use (&$activeCount, $sendStep, $finishDevice, $pollProcs, $pollMems, $pollSensors, $pollStorage, $pollBgp, $maxOidsPerGet): void {
             $dev = $st['dev'];
             $oids = [];
-            if ($pollProcs) {
+            if ($pollProcs && ($dev['processors_complete'] ?? true)) {
                 foreach ($dev['processors'] as $pr) {
                     if ($pr['oid'] !== '') {
                         $oids[] = '.' . ltrim($pr['oid'], '.');
                     }
                 }
             }
-            if ($pollMems) {
+            if ($pollMems && ($dev['mempools_complete'] ?? true)) {
                 foreach ($dev['mempools'] as $mp) {
-                    $uOid = $mp['used_oid'] !== '' ? '.' . ltrim($mp['used_oid'], '.') : ".1.3.6.1.2.1.25.2.3.1.6.{$mp['index']}";
-                    $tOid = $mp['total_oid'] !== '' ? '.' . ltrim($mp['total_oid'], '.') : ".1.3.6.1.2.1.25.2.3.1.5.{$mp['index']}";
-                    $oids[] = $uOid;
-                    $oids[] = $tOid;
+                    foreach (['used_oid', 'free_oid', 'total_oid', 'perc_oid'] as $k) {
+                        if (! empty($mp[$k])) {
+                            $oids[] = '.' . ltrim((string) $mp[$k], '.');
+                        }
+                    }
                 }
             }
             if ($pollSensors && ($dev['sensors_complete'] ?? false)) {
@@ -468,11 +676,17 @@ final class AsyncSnmpPoller
                     $oids[] = $sn['oid'];
                 }
             }
+            if ($pollStorage && ($dev['storage_complete'] ?? false)) {
+                array_push($oids, ...StorageBgpOffload::buildStorageOids($dev['storages'] ?? []));
+            }
+            if ($pollBgp && ($dev['bgp_complete'] ?? false)) {
+                array_push($oids, ...StorageBgpOffload::buildBgpPeerOids($dev['bgp_peers'] ?? []));
+            }
             $oids = array_values(array_unique($oids));
             if ($oids !== []) {
                 $st['phase'] = 'scalar_get';
-                $st['get_oids'] = array_slice($oids, 0, 20);
-                $st['get_rem'] = array_slice($oids, 20);
+                $st['get_oids'] = array_slice($oids, 0, $maxOidsPerGet);
+                $st['get_rem'] = array_slice($oids, $maxOidsPerGet);
                 $st['retries'] = 0;
                 $sendStep($st);
             } else {
@@ -489,8 +703,10 @@ final class AsyncSnmpPoller
                 'group_idx' => 0,
                 'bases' => self::PORT_GROUPS[0],
                 'cursors' => self::PORT_GROUPS[0],
+                'walk_steps' => 0,
                 'max_rep' => $maxRepInit,
                 'retries' => 0,
+                'v3_resyncs' => 0,
                 'port_data' => [],
                 'scalar_data' => [],
                 'ports_error' => false,
@@ -500,226 +716,292 @@ final class AsyncSnmpPoller
                 'req_id' => 0,
                 'deadline' => 0.0,
             ];
-            if ($dev['version'] === 3 && ! isset($this->v3EngineCache[$dev['ip']])) {
-                if ($dev['v3'] === null) {
+            if ($dev['version'] === 3) {
+                if (! is_array($dev['v3'])) {
                     $activeCount--;
                     $finishDevice($st, false);
 
                     return;
                 }
-                $st['phase'] = 'v3_disc';
-                $sendStep($st);
+                $engKey = "{$dev['ip']}:{$dev['port']}";
+                if (! isset($this->v3EngineCache[$engKey])) {
+                    $st['phase'] = 'v3_disc';
+                    $sendStep($st);
 
-                return;
+                    return;
+                }
             }
-            // SNMPv1 does not support GETBULK (RFC 1157); defer v1 port walks to standard PHP
-            if ($pollPorts && $dev['version'] !== 1 && $dev['ports'] !== []) {
+            if ($pollPorts && ($dev['ports_eligible'] ?? true) && $dev['version'] !== 1 && $dev['ports'] !== []) {
                 $sendStep($st);
             } else {
                 $advanceScalarOrFinish($st);
             }
         };
 
-        // Main non-blocking event loop
-        while ($qIdx < $qCount || $activeCount > 0) {
-            while ($activeCount < $concurrency && $qIdx < $qCount) {
-                $startDevice($queue[$qIdx++]);
-            }
+        try {
+            // Main non-blocking event loop
+            while ($qIdx < $qCount || $activeCount > 0) {
+                while ($activeCount < $concurrency && $qIdx < $qCount) {
+                    $startDevice($queue[$qIdx++]);
+                }
 
-            if ($activeCount === 0) {
-                break;
-            }
+                if ($activeCount === 0) {
+                    break;
+                }
 
-            $read = [$sock];
-            $w = null;
-            $e = null;
-            $n = @socket_select($read, $w, $e, 0, 5000); // 5ms tick
+                $read = $activeSocks;
+                $w = null;
+                $e = null;
+                $n = @socket_select($read, $w, $e, 0, 5000);
 
-            if ($n !== false && $n > 0) {
-                // Drain up to 512 packets per tick
-                for ($d = 0; $d < 512; $d++) {
-                    $buf = '';
-                    $fromIp = '';
-                    $fromPort = 0;
-                    $bytes = @socket_recvfrom($sock, $buf, 65535, MSG_DONTWAIT, $fromIp, $fromPort);
-                    if ($bytes === false || $bytes <= 0) {
-                        break;
-                    }
-                    $outer = Ber::decTlv($buf, 0, $bytes);
-                    if ($outer === null || $outer[0] !== Ber::TAG_SEQ) {
-                        continue;
-                    }
-                    $mEnd = $outer[1] + $outer[2];
-                    $verTlv = Ber::decTlv($buf, $outer[1], $mEnd);
-                    if ($verTlv === null) {
-                        continue;
-                    }
-                    $ver = Ber::decInt($buf, $verTlv[1], $verTlv[2]);
-
-                    if ($ver === 3) {
-                        // Peek msg_id first to find state & credentials
-                        $hdrPeek = Ber::decTlv($buf, $verTlv[3], $mEnd);
-                        if ($hdrPeek === null) {
-                            continue;
-                        }
-                        $midPeek = Ber::decTlv($buf, $hdrPeek[1], $hdrPeek[1] + $hdrPeek[2]);
-                        if ($midPeek === null) {
-                            continue;
-                        }
-                        $msgId = Ber::decInt($buf, $midPeek[1], $midPeek[2]);
-                        if (! isset($inflightByReq[$msgId])) {
-                            continue;
-                        }
-                        $st = $inflightByReq[$msgId];
-                        unset($inflightByReq[$msgId]);
-                        $parsed = SnmpV3::parseResponse($buf, $verTlv[3], $mEnd, $st['dev']['v3']);
-                        if ($parsed === null) {
-                            $activeCount--;
-                            $finishDevice($st, false);
-                            continue;
-                        }
-                        if ($st['phase'] === 'v3_disc') {
-                            $this->v3EngineCache[$st['dev']['ip']] = [
-                                'engine_id' => $parsed['engine_id'],
-                                'boots' => $parsed['boots'],
-                                'time' => $parsed['time'],
-                                'synced_at' => microtime(true),
-                            ];
-                            $st['phase'] = 'ports';
-                            $st['retries'] = 0;
-                            if ($pollPorts && $st['dev']['ports'] !== []) {
-                                $sendStep($st);
-                            } else {
-                                $advanceScalarOrFinish($st);
+                if ($n !== false && $n > 0) {
+                    foreach ($read as $sock) {
+                        for ($d = 0; $d < 512; $d++) {
+                            $buf = '';
+                            $fromIp = '';
+                            $fromPort = 0;
+                            $bytes = @socket_recvfrom($sock, $buf, 65535, MSG_DONTWAIT, $fromIp, $fromPort);
+                            if ($bytes === false || $bytes <= 0) {
+                                break;
                             }
-                            continue;
-                        }
-                        $pdu = $parsed['pdu'];
-                    } else {
-                        $commTlv = Ber::decTlv($buf, $verTlv[3], $mEnd);
-                        if ($commTlv === null) {
-                            continue;
-                        }
-                        $pdu = Ber::parsePdu($buf, $commTlv[3], $mEnd);
-                        if ($pdu === null) {
-                            continue;
-                        }
-                        $reqId = $pdu['req_id'];
-                        if (! isset($inflightByReq[$reqId])) {
-                            continue;
-                        }
-                        $st = $inflightByReq[$reqId];
-                        unset($inflightByReq[$reqId]);
-                    }
-
-                    // Handle PDU: Ber::parsePdu returns `err_status`; reject missing or nonzero status
-                    $errStatus = array_key_exists('err_status', $pdu) ? (int) $pdu['err_status'] : -1;
-                    if ($st['phase'] === 'ports') {
-                        if ($errStatus !== 0) {
-                            if ($errStatus === 1 && $st['max_rep'] > 5) {
-                                // tooBig (1): halve repeaters and retry the same step
-                                $st['max_rep'] = max(5, intdiv($st['max_rep'], 2));
-                                $sendStep($st);
+                            $outer = Ber::decTlv($buf, 0, $bytes);
+                            if ($outer === null || $outer[0] !== Ber::TAG_SEQ) {
                                 continue;
                             }
-                            $st['ports_error'] = true;
-                            $advanceScalarOrFinish($st);
-                            continue;
-                        }
-                        $bases = $st['bases'];
-                        $nCols = count($bases);
-                        $newCursors = [];
-                        $newBases = [];
-                        $lastOidPerCol = array_fill(0, $nCols, null);
-                        $stillInSubtree = array_fill(0, $nCols, false);
-
-                        foreach ($pdu['varbinds'] as $vbIdx => [$oid, $vTag, $val]) {
-                            $colIdx = $vbIdx % $nCols;
-                            $base = $bases[$colIdx];
-                            if ($vTag === Ber::TAG_END_OF_MIB || $val === null) {
+                            $mEnd = $outer[1] + $outer[2];
+                            $verTlv = Ber::decTlv($buf, $outer[1], $mEnd);
+                            if ($verTlv === null || $verTlv[0] !== Ber::TAG_INT) {
                                 continue;
                             }
-                            $prefix = $base . '.';
-                            if (str_starts_with($oid, $prefix)) {
-                                $ifIdx = (int) substr($oid, strlen($prefix));
-                                $st['port_data'][$ifIdx][$base] = $val;
-                                $lastOidPerCol[$colIdx] = $oid;
-                                $stillInSubtree[$colIdx] = true;
-                            }
-                        }
+                            $ver = Ber::decInt($buf, $verTlv[1], $verTlv[2]);
 
-                        for ($c = 0; $c < $nCols; $c++) {
-                            if ($stillInSubtree[$c] && $lastOidPerCol[$c] !== null && $lastOidPerCol[$c] !== $st['cursors'][$c]) {
-                                $newBases[] = $bases[$c];
-                                $newCursors[] = $lastOidPerCol[$c];
-                            }
-                        }
+                            if ($ver === 3) {
+                                $hdrPeek = Ber::decTlv($buf, $verTlv[3], $mEnd);
+                                if ($hdrPeek === null) {
+                                    continue;
+                                }
+                                $midPeek = Ber::decTlv($buf, $hdrPeek[1], $hdrPeek[1] + $hdrPeek[2]);
+                                if ($midPeek === null) {
+                                    continue;
+                                }
+                                $msgId = Ber::decInt($buf, $midPeek[1], $midPeek[2]);
+                                if (! isset($inflightByReq[$msgId])) {
+                                    continue;
+                                }
+                                $st = $inflightByReq[$msgId];
+                                if (! self::matchesPeer($fromIp, $fromPort, $st['dev']['ip'], $st['dev']['port'])) {
+                                    continue;
+                                }
+                                $isDisc = $st['phase'] === 'v3_disc';
+                                $parsed = SnmpV3::parseResponse($buf, $verTlv[3], $mEnd, $st['dev']['v3'], allowUnauthReport: $isDisc);
+                                if ($parsed === null) {
+                                    // Invalid/spoofed packet: keep in-flight request intact until genuine reply or timeout
+                                    continue;
+                                }
+                                unset($inflightByReq[$msgId]);
+                                $engKey = "{$st['dev']['ip']}:{$st['dev']['port']}";
 
-                        if ($newCursors !== []) {
-                            $st['bases'] = $newBases;
-                            $st['cursors'] = $newCursors;
-                            $st['retries'] = 0;
-                            $sendStep($st);
-                        } else {
-                            $st['group_idx']++;
-                            if ($st['group_idx'] < count(self::PORT_GROUPS)) {
-                                $st['bases'] = self::PORT_GROUPS[$st['group_idx']];
-                                $st['cursors'] = self::PORT_GROUPS[$st['group_idx']];
-                                $st['retries'] = 0;
-                                $sendStep($st);
+                                if ($isDisc) {
+                                    if ($parsed['engine_id'] === '') {
+                                        $activeCount--;
+                                        $finishDevice($st, false);
+                                        continue;
+                                    }
+                                    $this->v3EngineCache[$engKey] = [
+                                        'engine_id' => $parsed['engine_id'],
+                                        'boots' => $parsed['boots'],
+                                        'time' => $parsed['time'],
+                                        'synced_at' => microtime(true),
+                                    ];
+                                    $st['phase'] = 'ports';
+                                    $st['retries'] = 0;
+                                    if ($pollPorts && ($st['dev']['ports_eligible'] ?? true) && $st['dev']['ports'] !== []) {
+                                        $sendStep($st);
+                                    } else {
+                                        $advanceScalarOrFinish($st);
+                                    }
+                                    continue;
+                                }
+
+                                // Refresh cached engine time/boots on every verified response so clocks never drift
+                                if ($parsed['engine_id'] !== '') {
+                                    $this->v3EngineCache[$engKey] = [
+                                        'engine_id' => $parsed['engine_id'],
+                                        'boots' => $parsed['boots'],
+                                        'time' => $parsed['time'],
+                                        'synced_at' => microtime(true),
+                                    ];
+                                }
+
+                                // Handle post-reboot / clock-drift Report PDUs (usmStatsNotInTimeWindows / usmStatsUnknownEngineIDs)
+                                if ($parsed['is_report']) {
+                                    if ($st['v3_resyncs'] < 2 && $parsed['engine_id'] !== '') {
+                                        $st['v3_resyncs']++;
+                                        $sendStep($st);
+                                    } else {
+                                        unset($this->v3EngineCache[$engKey]);
+                                        $activeCount--;
+                                        $finishDevice($st, false);
+                                    }
+                                    continue;
+                                }
+                                $pdu = $parsed['pdu'];
                             } else {
-                                $advanceScalarOrFinish($st);
+                                $commTlv = Ber::decTlv($buf, $verTlv[3], $mEnd);
+                                if ($commTlv === null || $commTlv[0] !== Ber::TAG_OCTET) {
+                                    continue;
+                                }
+                                $respComm = substr($buf, $commTlv[1], $commTlv[2]);
+                                $pdu = Ber::parsePdu($buf, $commTlv[3], $mEnd);
+                                if ($pdu === null) {
+                                    continue;
+                                }
+                                $reqId = $pdu['req_id'];
+                                if (! isset($inflightByReq[$reqId])) {
+                                    continue;
+                                }
+                                $st = $inflightByReq[$reqId];
+                                if (
+                                    ! self::matchesPeer($fromIp, $fromPort, $st['dev']['ip'], $st['dev']['port'])
+                                    || ! hash_equals((string) $st['dev']['community'], $respComm)
+                                ) {
+                                    continue;
+                                }
+                                unset($inflightByReq[$reqId]);
                             }
-                        }
-                    } else {
-                        // phase === "scalar_get"
-                        if ($errStatus !== 0) {
-                            $st['scalar_error'] = true;
-                            $activeCount--;
-                            $finishDevice($st, true);
-                            continue;
-                        }
-                        foreach ($pdu['varbinds'] as [$oid, $vTag, $val]) {
-                            if ($val !== null && $vTag !== Ber::TAG_NO_SUCH_OBJ && $vTag !== Ber::TAG_NO_SUCH_INST && $vTag !== Ber::TAG_END_OF_MIB) {
-                                $st['scalar_data'][$oid] = $val;
+
+                            $errStatus = array_key_exists('err_status', $pdu) ? (int) $pdu['err_status'] : -1;
+                            if ($st['phase'] === 'ports') {
+                                if ($errStatus !== 0) {
+                                    if ($errStatus === 1 && $st['max_rep'] > 5) {
+                                        $st['max_rep'] = max(5, intdiv($st['max_rep'], 2));
+                                        $sendStep($st);
+                                        continue;
+                                    }
+                                    $st['ports_error'] = true;
+                                    $advanceScalarOrFinish($st);
+                                    continue;
+                                }
+                                $bases = $st['bases'];
+                                $nCols = count($bases);
+                                $newCursors = [];
+                                $newBases = [];
+                                $lastOidPerCol = array_fill(0, $nCols, null);
+                                $stillInSubtree = array_fill(0, $nCols, false);
+                                $leftSubtree = array_fill(0, $nCols, false);
+
+                                foreach ($pdu['varbinds'] as $vbIdx => [$oid, $vTag, $val]) {
+                                    $colIdx = $vbIdx % $nCols;
+                                    if ($leftSubtree[$colIdx]) {
+                                        continue;
+                                    }
+                                    $base = $bases[$colIdx];
+                                    if ($vTag === Ber::TAG_END_OF_MIB || $val === null) {
+                                        $leftSubtree[$colIdx] = true;
+                                        $stillInSubtree[$colIdx] = false;
+                                        continue;
+                                    }
+                                    $prefix = $base . '.';
+                                    if (str_starts_with($oid, $prefix)) {
+                                        $ifIdx = (int) substr($oid, strlen($prefix));
+                                        $st['port_data'][$ifIdx][$base] = $val;
+                                        $lastOidPerCol[$colIdx] = $oid;
+                                        $stillInSubtree[$colIdx] = true;
+                                    } else {
+                                        $leftSubtree[$colIdx] = true;
+                                        $stillInSubtree[$colIdx] = false;
+                                    }
+                                }
+
+                                for ($c = 0; $c < $nCols; $c++) {
+                                    if (
+                                        $stillInSubtree[$c]
+                                        && $lastOidPerCol[$c] !== null
+                                        && Ber::compareOids($lastOidPerCol[$c], $st['cursors'][$c]) > 0
+                                    ) {
+                                        $newBases[] = $bases[$c];
+                                        $newCursors[] = $lastOidPerCol[$c];
+                                    }
+                                }
+
+                                $st['walk_steps']++;
+                                if ($newCursors !== [] && $st['walk_steps'] < self::MAX_WALK_STEPS) {
+                                    $st['bases'] = $newBases;
+                                    $st['cursors'] = $newCursors;
+                                    $st['retries'] = 0;
+                                    $sendStep($st);
+                                } else {
+                                    if ($newCursors !== [] && $st['walk_steps'] >= self::MAX_WALK_STEPS) {
+                                        $st['ports_error'] = true;
+                                        $advanceScalarOrFinish($st);
+                                        continue;
+                                    }
+                                    $st['group_idx']++;
+                                    if ($st['group_idx'] < count(self::PORT_GROUPS)) {
+                                        $st['bases'] = self::PORT_GROUPS[$st['group_idx']];
+                                        $st['cursors'] = self::PORT_GROUPS[$st['group_idx']];
+                                        $st['walk_steps'] = 0;
+                                        $st['retries'] = 0;
+                                        $sendStep($st);
+                                    } else {
+                                        $advanceScalarOrFinish($st);
+                                    }
+                                }
+                            } else {
+                                if ($errStatus !== 0) {
+                                    $st['scalar_error'] = true;
+                                    $activeCount--;
+                                    $finishDevice($st, true);
+                                    continue;
+                                }
+                                foreach ($pdu['varbinds'] as [$oid, $vTag, $val]) {
+                                    if ($val !== null && $vTag !== Ber::TAG_NO_SUCH_OBJ && $vTag !== Ber::TAG_NO_SUCH_INST && $vTag !== Ber::TAG_END_OF_MIB) {
+                                        $st['scalar_data'][$oid] = $val;
+                                    }
+                                }
+                                if ($st['get_rem'] !== []) {
+                                    $st['get_oids'] = array_slice($st['get_rem'], 0, $maxOidsPerGet);
+                                    $st['get_rem'] = array_slice($st['get_rem'], $maxOidsPerGet);
+                                    $st['retries'] = 0;
+                                    $sendStep($st);
+                                } else {
+                                    $activeCount--;
+                                    $finishDevice($st, true);
+                                }
                             }
-                        }
-                        if ($st['get_rem'] !== []) {
-                            $st['get_oids'] = array_slice($st['get_rem'], 0, 20);
-                            $st['get_rem'] = array_slice($st['get_rem'], 20);
-                            $st['retries'] = 0;
-                            $sendStep($st);
-                        } else {
-                            $activeCount--;
-                            $finishDevice($st, true);
                         }
                     }
                 }
-            }
 
-            // Check timeouts
-            $now = microtime(true);
-            $timedOut = [];
-            foreach ($inflightByReq as $rid => $st) {
-                if ($now >= $st['deadline']) {
-                    $timedOut[] = $rid;
+                // Check timeouts
+                $now = microtime(true);
+                $timedOut = [];
+                foreach ($inflightByReq as $rid => $st) {
+                    if ($now >= $st['deadline']) {
+                        $timedOut[] = $rid;
+                    }
+                }
+                foreach ($timedOut as $rid) {
+                    $st = $inflightByReq[$rid];
+                    unset($inflightByReq[$rid]);
+                    if ($st['retries'] < $maxRetries) {
+                        $st['retries']++;
+                        $retriesTotal++;
+                        $sendStep($st);
+                    } else {
+                        if ($st['dev']['version'] === 3) {
+                            unset($this->v3EngineCache["{$st['dev']['ip']}:{$st['dev']['port']}"]);
+                        }
+                        $activeCount--;
+                        $finishDevice($st, false);
+                    }
                 }
             }
-            foreach ($timedOut as $rid) {
-                $st = $inflightByReq[$rid];
-                unset($inflightByReq[$rid]);
-                if ($st['retries'] < $maxRetries) {
-                    $st['retries']++;
-                    $retriesTotal++;
-                    $sendStep($st);
-                } else {
-                    $activeCount--;
-                    $finishDevice($st, false);
-                }
+        } finally {
+            foreach ($activeSocks as $s) {
+                socket_close($s);
             }
         }
-
-        socket_close($sock);
 
         return [
             'ok_devices' => $okDevices,
@@ -729,6 +1011,8 @@ final class AsyncSnmpPoller
             'processors_polled' => $procsPolled,
             'mempools_polled' => $memsPolled,
             'sensors_polled' => $sensorsPolled,
+            'storages_polled' => $storagesPolled,
+            'bgp_polled' => $bgpPolled,
             'snmp_packets' => $packetsSent,
             'snmp_retries' => $retriesTotal,
             'port_updates' => $portUpdates,
@@ -736,11 +1020,88 @@ final class AsyncSnmpPoller
             'proc_updates' => $procUpdates,
             'mem_updates' => $memUpdates,
             'sensor_updates' => $sensorUpdates,
+            'storage_updates' => $storageUpdates,
+            'bgp_updates' => $bgpUpdates,
             'rrd_lines' => $rrdLines,
             'rrd_items' => $rrdItems,
             'tsdb_lines' => $tsdbLines,
             'redis_states' => $redisStates,
-            'ts' => $ts,
+            'ts' => time(),
         ];
+    }
+
+    private static function matchesPeer(string $fromIp, int $fromPort, string $expectedIp, int $expectedPort): bool
+    {
+        if ($fromPort !== $expectedPort) {
+            return false;
+        }
+        if ($fromIp === $expectedIp) {
+            return true;
+        }
+        $a = @inet_pton($fromIp);
+        $b = @inet_pton($expectedIp);
+
+        return $a !== false && $b !== false && $a === $b;
+    }
+
+    private static function safeRrdName(string $name): string
+    {
+        $sanitized = preg_replace('/[^a-zA-Z0-9,._\-]/', '_', $name);
+
+        return ($sanitized !== null && $sanitized !== '') ? $sanitized : '_';
+    }
+
+    private static function sanitizeUtf8(string $value, int $maxBytes): string
+    {
+        $clean = str_replace("\0", '', $value);
+        if (function_exists('mb_scrub')) {
+            $clean = mb_scrub($clean, 'UTF-8');
+        }
+        if (function_exists('mb_strcut')) {
+            return mb_strcut($clean, 0, $maxBytes, 'UTF-8');
+        }
+
+        return substr($clean, 0, $maxBytes);
+    }
+
+    private static function formatCounter(mixed $val): string
+    {
+        if (is_int($val)) {
+            return (string) max(0, $val);
+        }
+        $s = trim((string) $val);
+
+        return ctype_digit($s) ? $s : '0';
+    }
+
+    private static function extractNumber(mixed $raw): ?float
+    {
+        if ($raw === null) {
+            return null;
+        }
+        if (is_int($raw) || is_float($raw)) {
+            return (float) $raw;
+        }
+        $s = trim((string) $raw);
+        if (is_numeric($s)) {
+            return (float) $s;
+        }
+        if (preg_match('/-?\d+(?:\.\d+)?/', $s, $m) === 1) {
+            return (float) $m[0];
+        }
+
+        return null;
+    }
+
+    private static function correctSigned32Overflow(?float $val): ?float
+    {
+        if ($val === null) {
+            return null;
+        }
+        if ($val < 0.0 && $val >= -2147483648.0) {
+            return $val + 4294967296.0;
+        }
+
+        return $val;
     }
 }

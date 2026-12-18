@@ -77,4 +77,29 @@ final class PortActivityTrackerTest extends TestCase
         $this->assertSame('aa:bb:cc:dd:ee:02', $res['insert'][0]['mac_address']);
         $this->assertSame(102, $res['insert'][0]['port_id']);
     }
+
+    public function test_activity_tracks_first_seen_at_and_mac_delta_deduplicates_observed(): void
+    {
+        // Brand-new down port sets first_seen_at = nowTs
+        $init = PortActivityTracker::computeActivityDelta([
+            ['port_id' => 77, 'device_id' => 2, 'oper_status' => 'down', 'has_traffic' => false],
+        ], [], 2000, 3600);
+        $this->assertCount(1, $init);
+        $this->assertSame(2000, $init[0]['first_seen_at']);
+        $this->assertNull($init[0]['last_up_at']);
+
+        // Duplicate observed MAC entries in the same poll must produce only 1 insert and 1 touch
+        $active = [
+            ['id' => 10, 'device_id' => 2, 'port_id' => 77, 'mac_address' => '11:22:33:44:55:66', 'vlan_id' => 1, 'last_seen_at' => 1000],
+        ];
+        $res = PortActivityTracker::computeMacDelta([
+            ['device_id' => 2, 'port_id' => 77, 'mac_address' => '11:22:33:44:55:66', 'vlan_id' => 1],
+            ['device_id' => 2, 'port_id' => 77, 'mac_address' => '11-22-33-44-55-66', 'vlan_id' => 1],
+            ['device_id' => 2, 'port_id' => 77, 'mac_address' => 'aa:bb:cc:dd:ee:ff', 'vlan_id' => 1],
+            ['device_id' => 2, 'port_id' => 77, 'mac_address' => 'AABB.CCDD.EEFF', 'vlan_id' => 1],
+        ], $active, 5000, 3600);
+        $this->assertSame([10], $res['touch']);
+        $this->assertCount(1, $res['insert']);
+        $this->assertSame([], $res['close']);
+    }
 }

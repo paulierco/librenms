@@ -3,9 +3,9 @@
 namespace LibreNMS\Data\Store;
 
 use App\Facades\LibrenmsConfig;
+use App\Polling\Measure\Measurement;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
-use App\Polling\Measure\Measurement;
 
 class VictoriaMetrics extends BaseDatastore
 {
@@ -22,7 +22,7 @@ class VictoriaMetrics extends BaseDatastore
         return (bool) LibrenmsConfig::get('victoriametrics.enable', false);
     }
 
-    public function __destruct()
+    public function terminate(): void
     {
         $this->flush();
     }
@@ -35,13 +35,8 @@ class VictoriaMetrics extends BaseDatastore
     public function write(string $measurement, array $fields, array $tags = [], array $meta = []): void
     {
         $stat = Measurement::start('write');
-        if (! isset($tags['hostname'])) {
-            $hostname = $this->getDevice($meta)->hostname;
-            if ($hostname !== '') {
-                $tags['hostname'] = $hostname;
-            }
-        }
-        $line = self::formatLineProtocol($measurement, $fields, $tags, time());
+        $resolvedTags = $this->seriesTags($tags, $meta);
+        $line = self::formatLineProtocol($measurement, $fields, $resolvedTags, time());
         if ($line === null) {
             return;
         }
@@ -73,7 +68,7 @@ class VictoriaMetrics extends BaseDatastore
         $body = implode("\n", $lines) . "\n";
         $headers = ['Content-Type' => 'text/plain; charset=utf-8'];
         if ($token !== '') {
-            $headers['Authorization'] = 'Token ' . $token;
+            $headers['Authorization'] = 'Bearer ' . $token;
         }
         if ($useGzip && function_exists('gzencode')) {
             $encoded = gzencode($body, 1);
@@ -107,7 +102,18 @@ class VictoriaMetrics extends BaseDatastore
                 continue;
             }
             $fk = self::escapeKey((string) $k);
-            $cleanFields[] = $fk . '=' . (float) $v;
+            if ($fk === '') {
+                continue;
+            }
+            if (is_int($v) || (is_string($v) && preg_match('/^-?\d+$/', trim($v)) === 1)) {
+                $cleanFields[] = $fk . '=' . trim((string) $v);
+                continue;
+            }
+            $fv = (float) $v;
+            if (! is_finite($fv)) {
+                continue;
+            }
+            $cleanFields[] = $fk . '=' . sprintf('%.17g', $fv);
         }
         if ($cleanFields === []) {
             return null;
@@ -118,7 +124,7 @@ class VictoriaMetrics extends BaseDatastore
             if ($k === 'rrd_def' || $k === 'rrd_name' || $k === 'rrd_oldname' || is_array($v) || is_object($v)) {
                 continue;
             }
-            $val = trim((string) $v);
+            $val = trim(str_replace(["\r", "\n"], ' ', (string) $v));
             $tagParts[] = self::escapeKey((string) $k) . '=' . self::escapeTagValue($val === '' ? '_blank_' : $val);
         }
 
@@ -127,16 +133,22 @@ class VictoriaMetrics extends BaseDatastore
 
     private static function escapeMeasurement(string $s): string
     {
-        return str_replace([',', ' '], ['\\,', '\\ '], $s);
+        $clean = str_replace(["\r", "\n"], ' ', $s);
+
+        return str_replace(['\\', ',', ' '], ['\\\\', '\\,', '\\ '], $clean);
     }
 
     private static function escapeKey(string $s): string
     {
-        return str_replace(['\\', ',', ' ', '='], ['\\\\', '\\,', '\\ ', '\\='], $s);
+        $clean = str_replace(["\r", "\n"], '', $s);
+
+        return str_replace(['\\', ',', ' ', '='], ['\\\\', '\\,', '\\ ', '\\='], $clean);
     }
 
     private static function escapeTagValue(string $s): string
     {
-        return str_replace(['\\', ',', ' ', '='], ['\\\\', '\\,', '\\ ', '\\='], $s);
+        $clean = str_replace(["\r", "\n"], ' ', $s);
+
+        return str_replace(['\\', ',', ' ', '='], ['\\\\', '\\,', '\\ ', '\\='], $clean);
     }
 }

@@ -7,9 +7,13 @@ namespace LibreNMS\FastPoller;
 final class Db
 {
     public \PDO $pdo;
+    private string $dsn = '';
+    private string $dbUser = '';
+    private string $dbPass = '';
     private string $appKeyRaw = '';
-    public bool $hasPollingMethodsSecrets;
-    public bool $hasLegacySnmpCols;
+    public bool $hasPollingMethodsSecrets = false;
+    public bool $hasLegacySnmpCols = false;
+    public bool $hasMempoolPollingMethod = false;
 
     public function __construct(string $mysqlUrl, string $appKey = '')
     {
@@ -17,23 +21,86 @@ final class Db
         if ($u === false) {
             throw new \RuntimeException("Invalid database.url: {$mysqlUrl}");
         }
-        $host = $u['host'] ?? '127.0.0.1';
+        $host = trim((string) ($u['host'] ?? '127.0.0.1'), '[]');
         $port = $u['port'] ?? 3306;
         $db = ltrim($u['path'] ?? '/librenms', '/');
-        $user = urldecode($u['user'] ?? 'librenms');
-        $pass = urldecode($u['pass'] ?? '');
+        $this->dbUser = urldecode($u['user'] ?? 'librenms');
+        $this->dbPass = urldecode($u['pass'] ?? '');
 
-        $dsn = "mysql:host={$host};port={$port};dbname={$db};charset=utf8mb4";
-        $this->pdo = new \PDO($dsn, $user, $pass, [
-            \PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION,
-            \PDO::ATTR_DEFAULT_FETCH_MODE => \PDO::FETCH_ASSOC,
-            \PDO::ATTR_EMULATE_PREPARES => false,
-        ]);
+        $queryParams = [];
+        if (isset($u['query'])) {
+            parse_str($u['query'], $queryParams);
+        }
+        $unixSocket = isset($queryParams['unix_socket']) && is_string($queryParams['unix_socket'])
+            ? trim($queryParams['unix_socket'])
+            : '';
+
+        if ($unixSocket !== '') {
+            $this->dsn = "mysql:unix_socket={$unixSocket};dbname={$db};charset=utf8mb4";
+        } else {
+            $this->dsn = "mysql:host={$host};port={$port};dbname={$db};charset=utf8mb4";
+        }
+
+        $this->connect();
 
         if (trim($appKey) !== '') {
             $this->appKeyRaw = self::parseAppKey($appKey);
         }
         $this->detectSchema();
+    }
+
+    private function connect(): void
+    {
+        $this->pdo = new \PDO($this->dsn, $this->dbUser, $this->dbPass, [
+            \PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION,
+            \PDO::ATTR_DEFAULT_FETCH_MODE => \PDO::FETCH_ASSOC,
+            \PDO::ATTR_EMULATE_PREPARES => false,
+        ]);
+    }
+
+    /**
+     * Re-establish PDO connection if the server closed an idle connection (2006 / 2013).
+     */
+    public function reconnect(): void
+    {
+        $this->connect();
+        $this->detectSchema();
+    }
+
+    /**
+     * Execute a DB callback with automatic reconnect on lost connection (2006/2013)
+     * and bounded retry on InnoDB deadlock/lock-wait timeout (1213/1205).
+     *
+     * @template T
+     *
+     * @param  callable(): T  $fn
+     * @return T
+     */
+    private function withRetry(callable $fn, int $maxAttempts = 3): mixed
+    {
+        $attempt = 0;
+        while (true) {
+            $attempt++;
+            try {
+                return $fn();
+            } catch (\PDOException $e) {
+                $errNo = (int) ($e->errorInfo[1] ?? 0);
+                $msg = $e->getMessage();
+                $isLost = in_array($errNo, [2006, 2013], true)
+                    || str_contains($msg, 'server has gone away')
+                    || str_contains($msg, 'Lost connection');
+                $isDeadlock = in_array($errNo, [1205, 1213], true);
+
+                if ($attempt >= $maxAttempts || (! $isLost && ! $isDeadlock)) {
+                    throw $e;
+                }
+                if ($isLost) {
+                    $this->reconnect();
+                } else {
+                    usleep(50_000 * $attempt);
+                }
+            }
+        }
     }
 
     public static function parseAppKey(string $appKey): string
@@ -92,7 +159,7 @@ final class Db
     {
         $stmt = $this->pdo->query(
             'SELECT TABLE_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS '
-            . "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (\x27devices\x27,\x27device_polling_methods\x27,\x27secrets\x27)"
+            . "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('devices','device_polling_methods','secrets','mempools')"
         );
         $cols = [];
         foreach ($stmt->fetchAll() as $r) {
@@ -100,6 +167,12 @@ final class Db
         }
         $this->hasPollingMethodsSecrets = isset($cols['device_polling_methods']['secret_id'], $cols['secrets']['data']);
         $this->hasLegacySnmpCols = isset($cols['devices']['community'], $cols['devices']['snmpver']);
+        $this->hasMempoolPollingMethod = isset($cols['mempools']['polling_method']);
+    }
+
+    private static function isValidNumericOid(string $oid): bool
+    {
+        return preg_match('/^\.?\d+(?:\.\d+)+$/', trim($oid)) === 1;
     }
 
     /**
@@ -108,13 +181,22 @@ final class Db
      */
     public function loadInventory(array $pollerGroups): array
     {
+        return $this->withRetry(fn (): array => $this->doLoadInventory($pollerGroups));
+    }
+
+    /**
+     * @param  int[]  $pollerGroups
+     * @return array<int, array<string, mixed>>
+     */
+    private function doLoadInventory(array $pollerGroups): array
+    {
         $devices = [];
         $params = [];
         if ($this->hasPollingMethodsSecrets) {
-            $sql = 'SELECT d.device_id, d.hostname, d.overwrite_ip, d.ip, d.poller_group, '
+            $sql = 'SELECT d.device_id, d.hostname, d.overwrite_ip, d.ip, d.poller_group, d.os, d.hardware, '
                  . 'CAST(dpm.settings AS CHAR) AS snmp_settings, s.id AS secret_id, s.secret_type, s.data AS secret_data '
                  . 'FROM devices d '
-                 . "INNER JOIN device_polling_methods dpm ON dpm.device_id = d.device_id AND dpm.method_type = \x27snmp\x27 AND dpm.enabled = 1 "
+                 . "INNER JOIN device_polling_methods dpm ON dpm.device_id = d.device_id AND dpm.method_type = 'snmp' AND dpm.enabled = 1 "
                  . 'LEFT JOIN secrets s ON s.id = dpm.secret_id '
                  . 'WHERE d.disabled = 0';
             if ($pollerGroups !== []) {
@@ -132,18 +214,34 @@ final class Db
                 if (! is_array($settings)) {
                     $settings = [];
                 }
+                // Only UDP transports (udp / udp6) are supported by the async UDP poller; defer TCP/bulk=false devices to PHP
+                $transport = strtolower((string) ($settings['transport'] ?? 'udp'));
+                if (str_starts_with($transport, 'tcp')) {
+                    continue;
+                }
+                $bulkEnabled = ! array_key_exists('bulk', $settings) || (bool) $settings['bulk'];
+
                 $secretJson = null;
-                if ($r['secret_id'] !== null && ! empty($r['secret_data']) && $this->appKeyRaw !== '') {
+                $hasSecretRecord = $r['secret_id'] !== null && ! empty($r['secret_data']);
+                if ($hasSecretRecord && $this->appKeyRaw !== '') {
                     $sid = (string) $r['secret_id'];
                     if (! array_key_exists($sid, $secretCache)) {
                         $secretCache[$sid] = self::decryptLaravelSecret((string) $r['secret_data'], $this->appKeyRaw);
                     }
                     $secretJson = $secretCache[$sid];
                 }
+                // Never fall back to 'public' if a secret exists but could not be decrypted
+                if ($hasSecretRecord && ! is_array($secretJson)) {
+                    continue;
+                }
+
                 $isV3 = ($r['secret_type'] === 'snmp-v3') || (($settings['version'] ?? '') === 'v3');
                 $v3Creds = null;
                 $community = 'public';
-                if ($isV3 && is_array($secretJson)) {
+                if ($isV3) {
+                    if (! is_array($secretJson)) {
+                        continue;
+                    }
                     $v3Creds = [
                         'username' => (string) ($secretJson['authname'] ?? ''),
                         'auth_level' => (string) ($secretJson['authlevel'] ?? 'noAuthNoPriv'),
@@ -157,24 +255,46 @@ final class Db
                     $community = (string) $secretJson['community'];
                 }
 
-                $ip = self::resolveIp($r['overwrite_ip'], $r['ip'], (string) $r['hostname']);
+                $ip = self::resolveIp($r['overwrite_ip'], $r['ip'], (string) $r['hostname'], $transport === 'udp6');
+                if ($ip === '') {
+                    continue;
+                }
+                $portNum = (int) ($settings['port'] ?? 0);
+                $osName = (string) ($r['os'] ?? '');
+                $hardware = (string) ($r['hardware'] ?? '');
+                $portAssoc = (string) ($settings['port_association_mode'] ?? 'ifIndex');
+                $portsEligible = $bulkEnabled
+                    && ($portAssoc === '' || $portAssoc === '1' || strcasecmp($portAssoc, 'ifIndex') === 0)
+                    && ! self::requiresPhpPortsFast($osName, $hardware);
+
                 $devices[$did] = [
                     'device_id' => $did,
                     'hostname' => (string) $r['hostname'],
+                    'os' => $osName,
+                    'hardware' => $hardware,
                     'ip' => $ip,
-                    'port' => (int) ($settings['port'] ?? 161),
+                    'port' => $portNum > 0 ? $portNum : 161,
                     'version' => $isV3 ? 3 : ((($settings['version'] ?? 'v2c') === 'v1') ? 1 : 2),
                     'community' => $community,
                     'v3' => $v3Creds,
+                    'ports_eligible' => $portsEligible,
                     'ports' => [],
                     'processors' => [],
+                    'processors_complete' => true,
                     'mempools' => [],
+                    'mempools_complete' => true,
                     'sensors' => [],
                     'sensors_complete' => true,
+                    'storages' => [],
+                    'storage_complete' => true,
+                    'bgp_peers' => [],
+                    'bgp_complete' => true,
                 ];
             }
         } else {
-            $sql = 'SELECT device_id, hostname, overwrite_ip, ip, snmpver, community, port FROM devices WHERE disabled = 0 AND snmp_disable = 0';
+            $sql = 'SELECT device_id, hostname, overwrite_ip, ip, os, hardware, snmpver, community, port, transport, '
+                 . 'authlevel, authname, authpass, authalgo, cryptopass, cryptoalgo, context_name '
+                 . 'FROM devices WHERE disabled = 0 AND snmp_disable = 0';
             if ($pollerGroups !== []) {
                 $sql .= ' AND poller_group IN (' . implode(',', array_fill(0, count($pollerGroups), '?')) . ')';
                 $params = array_values($pollerGroups);
@@ -182,20 +302,49 @@ final class Db
             $stmt = $this->pdo->prepare($sql);
             $stmt->execute($params);
             while ($r = $stmt->fetch()) {
+                $transport = strtolower((string) ($r['transport'] ?? 'udp'));
+                if (str_starts_with($transport, 'tcp')) {
+                    continue;
+                }
                 $did = (int) $r['device_id'];
+                $isV3 = strtolower((string) ($r['snmpver'] ?? '')) === 'v3';
+                $v3Creds = $isV3 ? [
+                    'username' => (string) ($r['authname'] ?? ''),
+                    'auth_level' => (string) ($r['authlevel'] ?? 'noAuthNoPriv'),
+                    'auth_algo' => (string) ($r['authalgo'] ?? 'MD5'),
+                    'auth_pass' => (string) ($r['authpass'] ?? ''),
+                    'priv_algo' => (string) ($r['cryptoalgo'] ?? 'AES'),
+                    'priv_pass' => (string) ($r['cryptopass'] ?? ''),
+                    'context_name' => (string) ($r['context_name'] ?? ''),
+                ] : null;
+                $ip = self::resolveIp($r['overwrite_ip'], $r['ip'], (string) $r['hostname'], $transport === 'udp6');
+                if ($ip === '') {
+                    continue;
+                }
+                $osName = (string) ($r['os'] ?? '');
+                $hardware = (string) ($r['hardware'] ?? '');
                 $devices[$did] = [
                     'device_id' => $did,
                     'hostname' => (string) $r['hostname'],
-                    'ip' => self::resolveIp($r['overwrite_ip'], $r['ip'], (string) $r['hostname']),
+                    'os' => $osName,
+                    'hardware' => $hardware,
+                    'ip' => $ip,
                     'port' => (int) ($r['port'] ?: 161),
-                    'version' => ($r['snmpver'] === 'v1') ? 1 : 2,
+                    'version' => $isV3 ? 3 : ((($r['snmpver'] ?? 'v2c') === 'v1') ? 1 : 2),
                     'community' => (string) ($r['community'] ?? 'public'),
-                    'v3' => null,
+                    'v3' => $v3Creds,
+                    'ports_eligible' => ! self::requiresPhpPortsFast($osName, $hardware),
                     'ports' => [],
                     'processors' => [],
+                    'processors_complete' => true,
                     'mempools' => [],
+                    'mempools_complete' => true,
                     'sensors' => [],
                     'sensors_complete' => true,
+                    'storages' => [],
+                    'storage_complete' => true,
+                    'bgp_peers' => [],
+                    'bgp_complete' => true,
                 ];
             }
         }
@@ -204,10 +353,10 @@ final class Db
             return [];
         }
 
-        // Load ports, processors, mempools filtered to selected devices
+        // Load ports, processors, mempools, sensors, storage, and BGP peers filtered to enabled devices
         $filterSql = $pollerGroups !== []
             ? ' INNER JOIN devices d ON d.device_id = t.device_id WHERE d.disabled = 0 AND d.poller_group IN (' . implode(',', array_fill(0, count($pollerGroups), '?')) . ')'
-            : ' WHERE 1=1';
+            : ' INNER JOIN devices d ON d.device_id = t.device_id WHERE d.disabled = 0';
 
         // Load per-port alias (`ifName:<ifName>`) and speed (`ifSpeed:<ifName>`) overrides from devices_attribs
         $portOverrides = [];
@@ -237,12 +386,13 @@ final class Db
         $pStmt->execute($params);
         while ($r = $pStmt->fetch()) {
             $did = (int) $r['device_id'];
-            if (isset($devices[$did])) {
+            if (isset($devices[$did]) && $devices[$did]['ports_eligible']) {
                 $ifName = (string) ($r['ifName'] ?? '');
                 $devices[$did]['ports'][(int) $r['ifIndex']] = [
                     'port_id' => (int) $r['port_id'],
                     'ifIndex' => (int) $r['ifIndex'],
                     'ifName' => $ifName,
+                    'ifDescr' => (string) ($r['ifDescr'] ?? ''),
                     'ifAlias' => (string) ($r['ifAlias'] ?? ''),
                     'ifOperStatus' => (string) ($r['ifOperStatus'] ?? ''),
                     'ifAdminStatus' => (string) ($r['ifAdminStatus'] ?? ''),
@@ -260,40 +410,86 @@ final class Db
         $prStmt->execute($params);
         while ($r = $prStmt->fetch()) {
             $did = (int) $r['device_id'];
-            if (isset($devices[$did])) {
-                $devices[$did]['processors'][] = [
-                    'processor_id' => (int) $r['processor_id'],
-                    'oid' => (string) $r['processor_oid'],
-                    'index' => (string) $r['processor_index'],
-                    'type' => (string) $r['processor_type'],
-                    'precision' => max(1, (int) ($r['processor_precision'] ?: 1)),
-                ];
+            if (! isset($devices[$did])) {
+                continue;
             }
+            $oid = trim((string) ($r['processor_oid'] ?? ''));
+            if (! self::isValidNumericOid($oid)) {
+                $devices[$did]['processors_complete'] = false;
+                continue;
+            }
+            // Preserve negative processor_precision (e.g. -1 for idle-CPU OIDs: usage = 100 + raw / precision)
+            $precision = (int) ($r['processor_precision'] ?? 1);
+            if ($precision === 0) {
+                $precision = 1;
+            }
+            $devices[$did]['processors'][] = [
+                'processor_id' => (int) $r['processor_id'],
+                'oid' => '.' . ltrim($oid, '.'),
+                'index' => (string) $r['processor_index'],
+                'type' => (string) $r['processor_type'],
+                'precision' => $precision,
+            ];
         }
 
+        $mpSelect = $this->hasMempoolPollingMethod
+            ? 't.mempool_id, t.device_id, t.mempool_index, t.mempool_type, t.mempool_class, t.mempool_precision, t.mempool_total, t.mempool_used_oid, t.mempool_free_oid, t.mempool_total_oid, t.mempool_perc_oid, t.polling_method'
+            : "t.mempool_id, t.device_id, t.mempool_index, t.mempool_type, t.mempool_class, t.mempool_precision, t.mempool_total, t.mempool_used_oid, t.mempool_free_oid, t.mempool_total_oid, t.mempool_perc_oid, 'snmp' AS polling_method";
         $mStmt = $this->pdo->prepare(
-            'SELECT t.mempool_id, t.device_id, t.mempool_index, t.mempool_type, t.mempool_class, t.mempool_precision, t.mempool_used_oid, t.mempool_total_oid '
-            . 'FROM mempools t' . $filterSql
+            "SELECT {$mpSelect} FROM mempools t" . $filterSql . ' AND t.mempool_deleted = 0'
         );
         $mStmt->execute($params);
         while ($r = $mStmt->fetch()) {
             $did = (int) $r['device_id'];
-            if (isset($devices[$did])) {
-                $devices[$did]['mempools'][] = [
-                    'mempool_id' => (int) $r['mempool_id'],
-                    'index' => (string) $r['mempool_index'],
-                    'type' => (string) $r['mempool_type'],
-                    'class' => (string) ($r['mempool_class'] ?? ''),
-                    'precision' => max(1, (int) ($r['mempool_precision'] ?: 1)),
-                    'used_oid' => (string) ($r['mempool_used_oid'] ?? ''),
-                    'total_oid' => (string) ($r['mempool_total_oid'] ?? ''),
-                ];
+            if (! isset($devices[$did])) {
+                continue;
             }
+            $pollingMethod = strtolower((string) ($r['polling_method'] ?? 'snmp'));
+            $mpClass = strtolower((string) ($r['mempool_class'] ?? 'system'));
+            // Non-SNMP mempools or Linux buffers/cached/shared pools requiring Mempools::calculateAvailable() stay on PHP
+            if ($pollingMethod !== 'snmp' || in_array($mpClass, ['buffers', 'cached', 'shared'], true)) {
+                $devices[$did]['mempools_complete'] = false;
+                continue;
+            }
+
+            $uOid = trim((string) ($r['mempool_used_oid'] ?? ''));
+            $fOid = trim((string) ($r['mempool_free_oid'] ?? ''));
+            $tOid = trim((string) ($r['mempool_total_oid'] ?? ''));
+            $pOid = trim((string) ($r['mempool_perc_oid'] ?? ''));
+            $staticTotal = (int) ($r['mempool_total'] ?? 0);
+
+            // Never fabricate hrStorage OIDs for non-hrstorage mempools; require valid numeric OIDs
+            $validOid = static fn (string $o): bool => $o === '' || self::isValidNumericOid($o);
+            if (! $validOid($uOid) || ! $validOid($fOid) || ! $validOid($tOid) || ! $validOid($pOid)) {
+                $devices[$did]['mempools_complete'] = false;
+                continue;
+            }
+            if ($uOid === '' && $fOid === '' && $pOid === '') {
+                $devices[$did]['mempools_complete'] = false;
+                continue;
+            }
+            if ($tOid === '' && $staticTotal <= 0 && ! ($uOid !== '' && $fOid !== '')) {
+                $devices[$did]['mempools_complete'] = false;
+                continue;
+            }
+
+            $devices[$did]['mempools'][] = [
+                'mempool_id' => (int) $r['mempool_id'],
+                'index' => (string) $r['mempool_index'],
+                'type' => (string) $r['mempool_type'],
+                'class' => (string) ($r['mempool_class'] ?? ''),
+                'precision' => max(1, (int) ($r['mempool_precision'] ?: 1)),
+                'total_static' => $staticTotal,
+                'used_oid' => $uOid !== '' ? '.' . ltrim($uOid, '.') : '',
+                'free_oid' => $fOid !== '' ? '.' . ltrim($fOid, '.') : '',
+                'total_oid' => $tOid !== '' ? '.' . ltrim($tOid, '.') : '',
+                'perc_oid' => $pOid !== '' ? '.' . ltrim($pOid, '.') : '',
+            ];
         }
 
         $sStmt = $this->pdo->prepare(
             'SELECT t.sensor_id, t.device_id, t.sensor_class, t.sensor_type, t.sensor_index, t.sensor_oid, t.poller_type, t.sensor_divisor, t.sensor_multiplier, t.user_func '
-            . 'FROM sensors t' . $filterSql
+            . 'FROM sensors t' . $filterSql . ' AND t.sensor_deleted = 0'
         );
         $sStmt->execute($params);
         while ($r = $sStmt->fetch()) {
@@ -304,8 +500,9 @@ final class Db
             $oid = trim((string) ($r['sensor_oid'] ?? ''));
             $pollerType = strtolower((string) ($r['poller_type'] ?? 'snmp'));
             $userFunc = trim((string) ($r['user_func'] ?? ''));
-            if ($pollerType !== 'snmp' || $userFunc !== '' || preg_match("/^\.?1(\.\d+)+$/", $oid) !== 1) {
-                // Device has IPMI / custom user_func / non-numeric sensor; keep PHP Sensors active for it
+            $sensorClass = strtolower((string) ($r['sensor_class'] ?? ''));
+            if ($pollerType !== 'snmp' || $userFunc !== '' || $sensorClass === 'state' || ! self::isValidNumericOid($oid)) {
+                // Device has IPMI / state / custom user_func / non-numeric sensor; keep PHP Sensors active for it
                 $devices[$did]['sensors_complete'] = false;
                 continue;
             }
@@ -328,10 +525,86 @@ final class Db
             ];
         }
 
+        // Load numeric storage inventory for StorageBgpOffload
+        try {
+            $stStmt = $this->pdo->prepare(
+                'SELECT t.storage_id, t.device_id, t.type, t.storage_descr, t.storage_units, t.storage_size, '
+                . 't.storage_size_oid, t.storage_used_oid, t.storage_free_oid, t.storage_perc_oid '
+                . 'FROM storage t' . $filterSql
+            );
+            $stStmt->execute($params);
+            while ($r = $stStmt->fetch()) {
+                $did = (int) $r['device_id'];
+                if (! isset($devices[$did])) {
+                    continue;
+                }
+                $row = [
+                    'storage_id' => (int) $r['storage_id'],
+                    'type' => (string) ($r['type'] ?? ''),
+                    'storage_descr' => (string) ($r['storage_descr'] ?? ''),
+                    'storage_size_oid' => $r['storage_size_oid'] !== null ? (string) $r['storage_size_oid'] : null,
+                    'storage_used_oid' => $r['storage_used_oid'] !== null ? (string) $r['storage_used_oid'] : null,
+                    'storage_free_oid' => $r['storage_free_oid'] !== null ? (string) $r['storage_free_oid'] : null,
+                    'storage_perc_oid' => $r['storage_perc_oid'] !== null ? (string) $r['storage_perc_oid'] : null,
+                    'storage_units' => max(1, (int) ($r['storage_units'] ?: 1)),
+                    'storage_size' => (int) ($r['storage_size'] ?? 0),
+                ];
+                if (StorageBgpOffload::buildStorageOids([$row]) === []) {
+                    $devices[$did]['storage_complete'] = false;
+                    continue;
+                }
+                $devices[$did]['storages'][] = $row;
+            }
+        } catch (\Throwable) {
+            // Optional table; leave storage offload inactive
+        }
+
+        // Load IPv4 global-context BGP peers for StorageBgpOffload (IPv6 or VRF-context devices stay on PHP)
+        try {
+            $bgpStmt = $this->pdo->prepare(
+                'SELECT t.bgpPeer_id, t.device_id, t.bgpPeerIdentifier, t.context_name, t.vrf_id '
+                . 'FROM bgpPeers t' . $filterSql
+            );
+            $bgpStmt->execute($params);
+            while ($r = $bgpStmt->fetch()) {
+                $did = (int) $r['device_id'];
+                if (! isset($devices[$did])) {
+                    continue;
+                }
+                $peerIp = trim((string) ($r['bgpPeerIdentifier'] ?? ''));
+                $ctx = trim((string) ($r['context_name'] ?? ''));
+                if ($ctx !== '' || $r['vrf_id'] !== null || filter_var($peerIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
+                    $devices[$did]['bgp_complete'] = false;
+                    continue;
+                }
+                $devices[$did]['bgp_peers'][] = [
+                    'bgpPeer_id' => (int) $r['bgpPeer_id'],
+                    'bgpPeerIdentifier' => $peerIp,
+                ];
+            }
+        } catch (\Throwable) {
+            // Optional table; leave BGP offload inactive
+        }
+
         return $devices;
     }
 
-    private static function resolveIp(mixed $overwrite, mixed $rawIp, string $hostname): string
+    private static function requiresPhpPortsFast(string $os, string $hardware): bool
+    {
+        if ($os === 'f5' || $os === 'exalink-fusion') {
+            return true;
+        }
+        if ($os !== '' && preg_match('/^[A-Za-z0-9_.-]+$/', $os) === 1) {
+            $osHandler = dirname(__DIR__, 2) . "/includes/polling/ports/os/{$os}.inc.php";
+            if (is_file($osHandler)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static function resolveIp(mixed $overwrite, mixed $rawIp, string $hostname, bool $preferIpv6 = false): string
     {
         if (is_string($overwrite) && filter_var($overwrite, FILTER_VALIDATE_IP)) {
             return $overwrite;
@@ -346,191 +619,296 @@ final class Db
             return $hostname;
         }
 
-        return gethostbyname($hostname);
+        if ($preferIpv6) {
+            $aaaa = @dns_get_record($hostname, DNS_AAAA);
+            if (is_array($aaaa) && isset($aaaa[0]['ipv6']) && filter_var($aaaa[0]['ipv6'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false) {
+                return (string) $aaaa[0]['ipv6'];
+            }
+        }
+
+        $resolved = gethostbyname($hostname);
+        if (filter_var($resolved, FILTER_VALIDATE_IP) !== false) {
+            return $resolved;
+        }
+
+        $aaaa = @dns_get_record($hostname, DNS_AAAA);
+        if (is_array($aaaa) && isset($aaaa[0]['ipv6']) && filter_var($aaaa[0]['ipv6'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false) {
+            return (string) $aaaa[0]['ipv6'];
+        }
+
+        return '';
     }
 
     /**
-     * Ghost-safe sorted batched UPDATE ... INNER JOIN for dirty ports, processors, mempools, and sensors.
+     * Ghost-safe sorted batched UPDATE ... INNER JOIN for dirty ports, processors, mempools, sensors, storage, and BGP peers.
      * Preserves previous status/speed values and optionally records LibreNMS interface eventlog transitions.
      *
      * @param  array<int, array{device_id?:int, port_id:int, ifName?:string, oper:string, prev_oper?:string, admin:string, prev_admin?:string, speed:int, prev_speed?:int, alias:string}>  $portUpdates
      * @param  array<int, array{device_id?:int, id:int, usage:int}>  $procUpdates
      * @param  array<int, array{device_id?:int, id:int, perc:int, used:int, total:int, free:int}>  $memUpdates
      * @param  array<int, array{device_id?:int, id:int, val:float}>  $sensorUpdates
+     * @param  array<int, array{device_id?:int, storage_id:int, storage_size:int, storage_used:int, storage_free:int, storage_perc:int}>  $storageUpdates
+     * @param  array<int, array{device_id?:int, bgpPeer_id:int, bgpPeerState:string, bgpPeerAdminStatus:string, bgpPeerInUpdates:int, bgpPeerOutUpdates:int, bgpPeerInTotalMessages:int, bgpPeerOutTotalMessages:int, bgpPeerFsmEstablishedTime:int}>  $bgpUpdates
      */
-    public function flushBatchedUpdates(array $portUpdates, array $procUpdates, array $memUpdates, int $batchSize = 1000, array $sensorUpdates = [], bool $emitEventlog = true): int
-    {
+    public function flushBatchedUpdates(
+        array $portUpdates,
+        array $procUpdates,
+        array $memUpdates,
+        int $batchSize = 1000,
+        array $sensorUpdates = [],
+        bool $emitEventlog = true,
+        array $storageUpdates = [],
+        array $bgpUpdates = [],
+    ): int {
+        // Stay comfortably below MySQL's 65,535 prepared-statement placeholder limit (worst case: 15 params/row)
+        $safeBatch = max(50, min($batchSize, 2000));
         $written = 0;
 
         if ($portUpdates !== []) {
             usort($portUpdates, fn (array $a, array $b): int => $a['port_id'] <=> $b['port_id']);
-            foreach (array_chunk($portUpdates, $batchSize) as $chunk) {
-                $this->pdo->beginTransaction();
-                try {
-                    // Lock and re-read eligible rows inside the transaction so transitions are derived from persisted state
-                    $ids = array_column($chunk, 'port_id');
-                    $inPh = implode(',', array_fill(0, count($ids), '?'));
-                    $selStmt = $this->pdo->prepare(
-                        'SELECT port_id, device_id, ifName, ifOperStatus, ifAdminStatus, ifSpeed, ifAlias '
-                        . "FROM ports WHERE port_id IN ({$inPh}) AND deleted = 0 AND disabled = 0 FOR UPDATE"
-                    );
-                    $selStmt->execute($ids);
-                    $persisted = [];
-                    while ($row = $selStmt->fetch()) {
-                        $persisted[(int) $row['port_id']] = $row;
-                    }
-
-                    $union = [];
-                    $params = [];
-                    $events = [];
-                    $eligibleCount = 0;
-                    foreach ($chunk as $u) {
-                        $pid = $u['port_id'];
-                        if (! isset($persisted[$pid])) {
-                            continue;
-                        }
-                        $cur = $persisted[$pid];
-                        if (isset($u['device_id']) && $u['device_id'] > 0 && (int) $cur['device_id'] !== $u['device_id']) {
-                            continue;
+            foreach (array_chunk($portUpdates, $safeBatch) as $chunk) {
+                $written += $this->withRetry(function () use ($chunk, $emitEventlog): int {
+                    $this->pdo->beginTransaction();
+                    try {
+                        // Lock and re-read eligible rows inside the transaction so transitions are derived from persisted state
+                        $ids = array_column($chunk, 'port_id');
+                        $inPh = implode(',', array_fill(0, count($ids), '?'));
+                        $selStmt = $this->pdo->prepare(
+                            'SELECT port_id, device_id, ifName, ifOperStatus, ifAdminStatus, ifSpeed, ifAlias '
+                            . "FROM ports WHERE port_id IN ({$inPh}) AND deleted = 0 AND disabled = 0 FOR UPDATE"
+                        );
+                        $selStmt->execute($ids);
+                        $persisted = [];
+                        while ($row = $selStmt->fetch()) {
+                            $persisted[(int) $row['port_id']] = $row;
                         }
 
-                        $union[] = $eligibleCount === 0
-                            ? 'SELECT CAST(? AS UNSIGNED) AS port_id, CAST(? AS CHAR(16)) AS ifOperStatus, CAST(? AS CHAR(16)) AS ifAdminStatus, CAST(? AS SIGNED) AS ifSpeed, CAST(? AS CHAR(255)) AS ifAlias'
-                            : 'SELECT ?, ?, ?, ?, ?';
-                        array_push($params, $pid, $u['oper'], $u['admin'], $u['speed'], $u['alias']);
-                        $eligibleCount++;
-
-                        if ($emitEventlog) {
-                            $did = (int) $cur['device_id'];
-                            $ifName = (string) ($cur['ifName'] !== '' ? $cur['ifName'] : ($u['ifName'] ?? "port#{$pid}"));
-                            $curOper = (string) ($cur['ifOperStatus'] ?? '');
-                            $curAdmin = (string) ($cur['ifAdminStatus'] ?? '');
-                            $curSpeed = (int) ($cur['ifSpeed'] ?? 0);
-                            if ($curOper !== '' && $curOper !== $u['oper']) {
-                                $sev = $u['oper'] === 'down' ? 4 : 3;
-                                $events[] = [$did, "Interface {$ifName} changed oper status: {$curOper} -> {$u['oper']}", $pid, $sev];
+                        $union = [];
+                        $params = [];
+                        $events = [];
+                        $eligibleCount = 0;
+                        foreach ($chunk as $u) {
+                            $pid = $u['port_id'];
+                            if (! isset($persisted[$pid])) {
+                                continue;
                             }
-                            if ($curAdmin !== '' && $curAdmin !== $u['admin']) {
-                                $events[] = [$did, "Interface {$ifName} changed admin status: {$curAdmin} -> {$u['admin']}", $pid, 3];
+                            $cur = $persisted[$pid];
+                            if (isset($u['device_id']) && $u['device_id'] > 0 && (int) $cur['device_id'] !== $u['device_id']) {
+                                continue;
                             }
-                            if ($curSpeed > 0 && $u['speed'] > 0 && $curSpeed !== $u['speed']) {
-                                $events[] = [$did, "Interface {$ifName} changed speed: {$curSpeed} -> {$u['speed']}", $pid, 3];
-                            }
-                        }
-                    }
 
-                    if ($eligibleCount > 0) {
-                        $sql = 'UPDATE ports p INNER JOIN (' . implode(' UNION ALL ', $union) . ') v ON p.port_id = v.port_id '
-                             . 'SET p.ifOperStatus_prev = IF(CAST(p.ifOperStatus AS BINARY) <> CAST(v.ifOperStatus AS BINARY), p.ifOperStatus, p.ifOperStatus_prev), '
-                             . 'p.ifAdminStatus_prev = IF(CAST(p.ifAdminStatus AS BINARY) <> CAST(v.ifAdminStatus AS BINARY), p.ifAdminStatus, p.ifAdminStatus_prev), '
-                             . 'p.ifSpeed_prev = IF(p.ifSpeed <> v.ifSpeed, p.ifSpeed, p.ifSpeed_prev), '
-                             . 'p.ifOperStatus = v.ifOperStatus, p.ifAdminStatus = v.ifAdminStatus, p.ifSpeed = v.ifSpeed, p.ifAlias = v.ifAlias '
-                             . 'WHERE p.deleted = 0 AND p.disabled = 0';
-                        $stmt = $this->pdo->prepare($sql);
-                        $stmt->execute($params);
+                            $union[] = $eligibleCount === 0
+                                ? 'SELECT CAST(? AS UNSIGNED) AS port_id, CAST(? AS CHAR(16)) AS ifOperStatus, CAST(? AS CHAR(16)) AS ifAdminStatus, CAST(? AS SIGNED) AS ifSpeed, CAST(? AS CHAR(255)) AS ifAlias'
+                                : 'SELECT ?, ?, ?, ?, ?';
+                            array_push($params, $pid, $u['oper'], $u['admin'], $u['speed'], $u['alias']);
+                            $eligibleCount++;
 
-                        if ($events !== []) {
-                            $nowStr = gmdate('Y-m-d H:i:s');
-                            foreach (array_chunk($events, 200) as $evChunk) {
-                                $ph = implode(',', array_fill(0, count($evChunk), "(?, ?, ?, 'interface', ?, '', ?)"));
-                                $evParams = [];
-                                foreach ($evChunk as [$did, $msg, $pid, $sev]) {
-                                    array_push($evParams, $nowStr, $did, $msg, (string) $pid, $sev);
+                            if ($emitEventlog) {
+                                $did = (int) $cur['device_id'];
+                                $ifName = (string) ($cur['ifName'] !== '' ? $cur['ifName'] : ($u['ifName'] ?? "port#{$pid}"));
+                                $curOper = (string) ($cur['ifOperStatus'] ?? '');
+                                $curAdmin = (string) ($cur['ifAdminStatus'] ?? '');
+                                $curSpeed = (int) ($cur['ifSpeed'] ?? 0);
+                                if ($curOper !== '' && $curOper !== $u['oper']) {
+                                    $sev = $u['oper'] === 'down' ? 4 : 3;
+                                    $events[] = [$did, "Interface {$ifName} changed oper status: {$curOper} -> {$u['oper']}", $pid, $sev];
                                 }
-                                $evStmt = $this->pdo->prepare("INSERT INTO eventlog (datetime, device_id, message, type, reference, username, severity) VALUES {$ph}");
-                                $evStmt->execute($evParams);
+                                if ($curAdmin !== '' && $curAdmin !== $u['admin']) {
+                                    $events[] = [$did, "Interface {$ifName} changed admin status: {$curAdmin} -> {$u['admin']}", $pid, 3];
+                                }
+                                if ($curSpeed > 0 && $u['speed'] > 0 && $curSpeed !== $u['speed']) {
+                                    $events[] = [$did, "ifSpeed: {$curSpeed} -> {$u['speed']} ({$ifName})", $pid, 3];
+                                }
                             }
                         }
-                        $written += $eligibleCount;
-                    }
 
-                    $this->pdo->commit();
-                } catch (\Throwable $e) {
-                    if ($this->pdo->inTransaction()) {
-                        $this->pdo->rollBack();
+                        if ($eligibleCount > 0) {
+                            $sql = 'UPDATE ports p INNER JOIN (' . implode(' UNION ALL ', $union) . ') v ON p.port_id = v.port_id '
+                                 . 'SET p.ifOperStatus_prev = IF(CAST(p.ifOperStatus AS BINARY) <> CAST(v.ifOperStatus AS BINARY), p.ifOperStatus, p.ifOperStatus_prev), '
+                                 . 'p.ifAdminStatus_prev = IF(CAST(p.ifAdminStatus AS BINARY) <> CAST(v.ifAdminStatus AS BINARY), p.ifAdminStatus, p.ifAdminStatus_prev), '
+                                 . 'p.ifSpeed_prev = IF(p.ifSpeed <> v.ifSpeed, p.ifSpeed, p.ifSpeed_prev), '
+                                 . 'p.ifOperStatus = v.ifOperStatus, p.ifAdminStatus = v.ifAdminStatus, p.ifSpeed = v.ifSpeed, p.ifAlias = v.ifAlias '
+                                 . 'WHERE p.deleted = 0 AND p.disabled = 0';
+                            $stmt = $this->pdo->prepare($sql);
+                            $stmt->execute($params);
+
+                            if ($events !== []) {
+                                // Use local server/app timezone matching EventLogDbHandler (Date::now())
+                                $nowStr = date('Y-m-d H:i:s');
+                                foreach (array_chunk($events, 200) as $evChunk) {
+                                    $ph = implode(',', array_fill(0, count($evChunk), "(?, ?, ?, 'interface', ?, '', ?)"));
+                                    $evParams = [];
+                                    foreach ($evChunk as [$did, $msg, $pid, $sev]) {
+                                        array_push($evParams, $nowStr, $did, $msg, (string) $pid, $sev);
+                                    }
+                                    $evStmt = $this->pdo->prepare("INSERT INTO eventlog (datetime, device_id, message, type, reference, username, severity) VALUES {$ph}");
+                                    $evStmt->execute($evParams);
+                                }
+                            }
+                        }
+
+                        $this->pdo->commit();
+
+                        return $eligibleCount;
+                    } catch (\Throwable $e) {
+                        if ($this->pdo->inTransaction()) {
+                            $this->pdo->rollBack();
+                        }
+                        throw $e;
                     }
-                    throw $e;
-                }
+                });
             }
         }
 
         if ($procUpdates !== []) {
             usort($procUpdates, fn (array $a, array $b): int => $a['id'] <=> $b['id']);
-            foreach (array_chunk($procUpdates, $batchSize) as $chunk) {
-                $cases = [];
-                $ids = [];
-                $params = [];
-                foreach ($chunk as $u) {
-                    $cases[] = 'WHEN ? THEN ?';
-                    $params[] = $u['id'];
-                    $params[] = $u['usage'];
-                    $ids[] = $u['id'];
-                }
-                $in = implode(',', array_fill(0, count($ids), '?'));
-                $sql = 'UPDATE processors SET processor_usage = CASE processor_id ' . implode(' ', $cases) . " END WHERE processor_id IN ({$in})";
-                $stmt = $this->pdo->prepare($sql);
-                $stmt->execute(array_merge($params, $ids));
-                $written += count($chunk);
+            foreach (array_chunk($procUpdates, $safeBatch) as $chunk) {
+                $written += $this->withRetry(function () use ($chunk): int {
+                    $cases = [];
+                    $ids = [];
+                    $params = [];
+                    foreach ($chunk as $u) {
+                        $cases[] = 'WHEN ? THEN ?';
+                        $params[] = $u['id'];
+                        $params[] = $u['usage'];
+                        $ids[] = $u['id'];
+                    }
+                    $in = implode(',', array_fill(0, count($ids), '?'));
+                    $sql = 'UPDATE processors SET processor_usage = CASE processor_id ' . implode(' ', $cases) . " END WHERE processor_id IN ({$in})";
+                    $stmt = $this->pdo->prepare($sql);
+                    $stmt->execute(array_merge($params, $ids));
+
+                    return count($chunk);
+                });
             }
         }
 
         if ($memUpdates !== []) {
             usort($memUpdates, fn (array $a, array $b): int => $a['id'] <=> $b['id']);
-            foreach (array_chunk($memUpdates, $batchSize) as $chunk) {
-                $cPerc = [];
-                $cUsed = [];
-                $cTot = [];
-                $cFree = [];
-                $pPerc = [];
-                $pUsed = [];
-                $pTot = [];
-                $pFree = [];
-                $ids = [];
-                foreach ($chunk as $u) {
-                    $cPerc[] = 'WHEN ? THEN ?';
-                    $pPerc[] = $u['id'];
-                    $pPerc[] = $u['perc'];
-                    $cUsed[] = 'WHEN ? THEN ?';
-                    $pUsed[] = $u['id'];
-                    $pUsed[] = $u['used'];
-                    $cTot[] = 'WHEN ? THEN ?';
-                    $pTot[] = $u['id'];
-                    $pTot[] = $u['total'];
-                    $cFree[] = 'WHEN ? THEN ?';
-                    $pFree[] = $u['id'];
-                    $pFree[] = $u['free'];
-                    $ids[] = $u['id'];
-                }
-                $in = implode(',', array_fill(0, count($ids), '?'));
-                $sql = 'UPDATE mempools SET '
-                     . 'mempool_perc = CASE mempool_id ' . implode(' ', $cPerc) . ' END, '
-                     . 'mempool_used = CASE mempool_id ' . implode(' ', $cUsed) . ' END, '
-                     . 'mempool_total = CASE mempool_id ' . implode(' ', $cTot) . ' END, '
-                     . 'mempool_free = CASE mempool_id ' . implode(' ', $cFree) . ' END '
-                     . "WHERE mempool_id IN ({$in})";
-                $stmt = $this->pdo->prepare($sql);
-                $stmt->execute(array_merge($pPerc, $pUsed, $pTot, $pFree, $ids));
-                $written += count($chunk);
+            foreach (array_chunk($memUpdates, $safeBatch) as $chunk) {
+                $written += $this->withRetry(function () use ($chunk): int {
+                    $cPerc = [];
+                    $cUsed = [];
+                    $cTot = [];
+                    $cFree = [];
+                    $pPerc = [];
+                    $pUsed = [];
+                    $pTot = [];
+                    $pFree = [];
+                    $ids = [];
+                    foreach ($chunk as $u) {
+                        $cPerc[] = 'WHEN ? THEN ?';
+                        $pPerc[] = $u['id'];
+                        $pPerc[] = $u['perc'];
+                        $cUsed[] = 'WHEN ? THEN ?';
+                        $pUsed[] = $u['id'];
+                        $pUsed[] = $u['used'];
+                        $cTot[] = 'WHEN ? THEN ?';
+                        $pTot[] = $u['id'];
+                        $pTot[] = $u['total'];
+                        $cFree[] = 'WHEN ? THEN ?';
+                        $pFree[] = $u['id'];
+                        $pFree[] = $u['free'];
+                        $ids[] = $u['id'];
+                    }
+                    $in = implode(',', array_fill(0, count($ids), '?'));
+                    $sql = 'UPDATE mempools SET '
+                         . 'mempool_perc = CASE mempool_id ' . implode(' ', $cPerc) . ' END, '
+                         . 'mempool_used = CASE mempool_id ' . implode(' ', $cUsed) . ' END, '
+                         . 'mempool_total = CASE mempool_id ' . implode(' ', $cTot) . ' END, '
+                         . 'mempool_free = CASE mempool_id ' . implode(' ', $cFree) . ' END '
+                         . "WHERE mempool_id IN ({$in})";
+                    $stmt = $this->pdo->prepare($sql);
+                    $stmt->execute(array_merge($pPerc, $pUsed, $pTot, $pFree, $ids));
+
+                    return count($chunk);
+                });
             }
         }
 
         if ($sensorUpdates !== []) {
             usort($sensorUpdates, fn (array $a, array $b): int => $a['id'] <=> $b['id']);
-            foreach (array_chunk($sensorUpdates, $batchSize) as $chunk) {
-                $cases = [];
-                $ids = [];
-                $params = [];
-                foreach ($chunk as $u) {
-                    $cases[] = 'WHEN ? THEN ?';
-                    $params[] = $u['id'];
-                    $params[] = $u['val'];
-                    $ids[] = $u['id'];
-                }
-                $in = implode(',', array_fill(0, count($ids), '?'));
-                $sql = 'UPDATE sensors SET sensor_prev = sensor_current, sensor_current = CASE sensor_id ' . implode(' ', $cases) . " END WHERE sensor_id IN ({$in})";
-                $stmt = $this->pdo->prepare($sql);
-                $stmt->execute(array_merge($params, $ids));
-                $written += count($chunk);
+            foreach (array_chunk($sensorUpdates, $safeBatch) as $chunk) {
+                $written += $this->withRetry(function () use ($chunk): int {
+                    $union = [];
+                    $params = [];
+                    foreach ($chunk as $i => $u) {
+                        $union[] = $i === 0
+                            ? 'SELECT CAST(? AS UNSIGNED) AS sensor_id, CAST(? AS DOUBLE) AS new_val'
+                            : 'SELECT ?, ?';
+                        $params[] = $u['id'];
+                        $params[] = $u['val'];
+                    }
+                    // Preserve sensor_prev unless sensor_current actually changed
+                    $sql = 'UPDATE sensors s INNER JOIN (' . implode(' UNION ALL ', $union) . ') v ON s.sensor_id = v.sensor_id '
+                         . 'SET s.sensor_prev = IF(s.sensor_current IS NULL OR s.sensor_current <> v.new_val, s.sensor_current, s.sensor_prev), '
+                         . 's.sensor_current = v.new_val '
+                         . 'WHERE s.sensor_deleted = 0';
+                    $stmt = $this->pdo->prepare($sql);
+                    $stmt->execute($params);
+
+                    return count($chunk);
+                });
+            }
+        }
+
+        if ($storageUpdates !== []) {
+            usort($storageUpdates, fn (array $a, array $b): int => $a['storage_id'] <=> $b['storage_id']);
+            foreach (array_chunk($storageUpdates, $safeBatch) as $chunk) {
+                $written += $this->withRetry(function () use ($chunk): int {
+                    $union = [];
+                    $params = [];
+                    foreach ($chunk as $i => $u) {
+                        $union[] = $i === 0
+                            ? 'SELECT CAST(? AS UNSIGNED) AS storage_id, CAST(? AS SIGNED) AS storage_size, CAST(? AS SIGNED) AS storage_used, CAST(? AS SIGNED) AS storage_free, CAST(? AS SIGNED) AS storage_perc'
+                            : 'SELECT ?, ?, ?, ?, ?';
+                        array_push($params, $u['storage_id'], $u['storage_size'], $u['storage_used'], $u['storage_free'], $u['storage_perc']);
+                    }
+                    $sql = 'UPDATE storage s INNER JOIN (' . implode(' UNION ALL ', $union) . ') v ON s.storage_id = v.storage_id '
+                         . 'SET s.storage_size = v.storage_size, s.storage_used = v.storage_used, s.storage_free = v.storage_free, s.storage_perc = v.storage_perc';
+                    $stmt = $this->pdo->prepare($sql);
+                    $stmt->execute($params);
+
+                    return count($chunk);
+                });
+            }
+        }
+
+        if ($bgpUpdates !== []) {
+            usort($bgpUpdates, fn (array $a, array $b): int => $a['bgpPeer_id'] <=> $b['bgpPeer_id']);
+            foreach (array_chunk($bgpUpdates, $safeBatch) as $chunk) {
+                $written += $this->withRetry(function () use ($chunk): int {
+                    $union = [];
+                    $params = [];
+                    foreach ($chunk as $i => $u) {
+                        $union[] = $i === 0
+                            ? 'SELECT CAST(? AS UNSIGNED) AS bgpPeer_id, CAST(? AS CHAR(32)) AS bgpPeerState, CAST(? AS CHAR(32)) AS bgpPeerAdminStatus, '
+                              . 'CAST(? AS UNSIGNED) AS bgpPeerInUpdates, CAST(? AS UNSIGNED) AS bgpPeerOutUpdates, '
+                              . 'CAST(? AS UNSIGNED) AS bgpPeerInTotalMessages, CAST(? AS UNSIGNED) AS bgpPeerOutTotalMessages, '
+                              . 'CAST(? AS UNSIGNED) AS bgpPeerFsmEstablishedTime'
+                            : 'SELECT ?, ?, ?, ?, ?, ?, ?, ?';
+                        array_push(
+                            $params,
+                            $u['bgpPeer_id'],
+                            $u['bgpPeerState'],
+                            $u['bgpPeerAdminStatus'],
+                            $u['bgpPeerInUpdates'],
+                            $u['bgpPeerOutUpdates'],
+                            $u['bgpPeerInTotalMessages'],
+                            $u['bgpPeerOutTotalMessages'],
+                            $u['bgpPeerFsmEstablishedTime'],
+                        );
+                    }
+                    $sql = 'UPDATE bgpPeers b INNER JOIN (' . implode(' UNION ALL ', $union) . ') v ON b.bgpPeer_id = v.bgpPeer_id '
+                         . 'SET b.bgpPeerState = v.bgpPeerState, b.bgpPeerAdminStatus = v.bgpPeerAdminStatus, '
+                         . 'b.bgpPeerInUpdates = v.bgpPeerInUpdates, b.bgpPeerOutUpdates = v.bgpPeerOutUpdates, '
+                         . 'b.bgpPeerInTotalMessages = v.bgpPeerInTotalMessages, b.bgpPeerOutTotalMessages = v.bgpPeerOutTotalMessages, '
+                         . 'b.bgpPeerFsmEstablishedTime = v.bgpPeerFsmEstablishedTime';
+                    $stmt = $this->pdo->prepare($sql);
+                    $stmt->execute($params);
+
+                    return count($chunk);
+                });
             }
         }
 
@@ -550,38 +928,43 @@ final class Db
             return 0;
         }
         usort($rateUpdates, fn (array $a, array $b): int => $a['port_id'] <=> $b['port_id']);
+        $safeBatch = max(50, min($batchSize, 2000));
         $written = 0;
-        foreach (array_chunk($rateUpdates, max(50, $batchSize)) as $chunk) {
-            $union = [];
-            $params = [];
-            foreach ($chunk as $i => $u) {
-                $union[] = $i === 0
-                    ? 'SELECT CAST(? AS UNSIGNED) AS port_id, '
-                    . 'CAST(? AS UNSIGNED) AS ifInOctets_rate, CAST(? AS UNSIGNED) AS ifOutOctets_rate, '
-                    . 'CAST(? AS SIGNED) AS ifInUcastPkts_rate, CAST(? AS SIGNED) AS ifOutUcastPkts_rate, '
-                    . 'CAST(? AS SIGNED) AS ifInErrors_rate, CAST(? AS SIGNED) AS ifOutErrors_rate'
-                    : 'SELECT ?, ?, ?, ?, ?, ?, ?';
-                array_push(
-                    $params,
-                    $u['port_id'],
-                    $u['in_oct_rate'],
-                    $u['out_oct_rate'],
-                    $u['in_pkt_rate'] ?? -1,
-                    $u['out_pkt_rate'] ?? -1,
-                    $u['in_err_rate'] ?? -1,
-                    $u['out_err_rate'] ?? -1
-                );
-            }
-            $sql = 'UPDATE ports p INNER JOIN (' . implode(' UNION ALL ', $union) . ') v ON p.port_id = v.port_id '
-                 . 'SET p.ifInOctets_rate = v.ifInOctets_rate, p.ifOutOctets_rate = v.ifOutOctets_rate, '
-                 . 'p.ifInUcastPkts_rate = IF(v.ifInUcastPkts_rate >= 0, v.ifInUcastPkts_rate, NULL), '
-                 . 'p.ifOutUcastPkts_rate = IF(v.ifOutUcastPkts_rate >= 0, v.ifOutUcastPkts_rate, NULL), '
-                 . 'p.ifInErrors_rate = IF(v.ifInErrors_rate >= 0, v.ifInErrors_rate, NULL), '
-                 . 'p.ifOutErrors_rate = IF(v.ifOutErrors_rate >= 0, v.ifOutErrors_rate, NULL) '
-                 . 'WHERE p.deleted = 0 AND p.disabled = 0';
-            $stmt = $this->pdo->prepare($sql);
-            $stmt->execute($params);
-            $written += count($chunk);
+        foreach (array_chunk($rateUpdates, $safeBatch) as $chunk) {
+            $written += $this->withRetry(function () use ($chunk): int {
+                $union = [];
+                $params = [];
+                foreach ($chunk as $i => $u) {
+                    $union[] = $i === 0
+                        ? 'SELECT CAST(? AS UNSIGNED) AS port_id, '
+                        . 'CAST(? AS UNSIGNED) AS ifInOctets_rate, CAST(? AS UNSIGNED) AS ifOutOctets_rate, '
+                        . 'CAST(? AS SIGNED) AS ifInUcastPkts_rate, CAST(? AS SIGNED) AS ifOutUcastPkts_rate, '
+                        . 'CAST(? AS SIGNED) AS ifInErrors_rate, CAST(? AS SIGNED) AS ifOutErrors_rate'
+                        : 'SELECT ?, ?, ?, ?, ?, ?, ?';
+                    array_push(
+                        $params,
+                        $u['port_id'],
+                        $u['in_oct_rate'],
+                        $u['out_oct_rate'],
+                        $u['in_pkt_rate'] ?? -1,
+                        $u['out_pkt_rate'] ?? -1,
+                        $u['in_err_rate'] ?? -1,
+                        $u['out_err_rate'] ?? -1
+                    );
+                }
+                // Preserve existing optional rates when counter wrapped or was absent (-1) instead of wiping to NULL
+                $sql = 'UPDATE ports p INNER JOIN (' . implode(' UNION ALL ', $union) . ') v ON p.port_id = v.port_id '
+                     . 'SET p.ifInOctets_rate = v.ifInOctets_rate, p.ifOutOctets_rate = v.ifOutOctets_rate, '
+                     . 'p.ifInUcastPkts_rate = IF(v.ifInUcastPkts_rate >= 0, v.ifInUcastPkts_rate, p.ifInUcastPkts_rate), '
+                     . 'p.ifOutUcastPkts_rate = IF(v.ifOutUcastPkts_rate >= 0, v.ifOutUcastPkts_rate, p.ifOutUcastPkts_rate), '
+                     . 'p.ifInErrors_rate = IF(v.ifInErrors_rate >= 0, v.ifInErrors_rate, p.ifInErrors_rate), '
+                     . 'p.ifOutErrors_rate = IF(v.ifOutErrors_rate >= 0, v.ifOutErrors_rate, p.ifOutErrors_rate) '
+                     . 'WHERE p.deleted = 0 AND p.disabled = 0';
+                $stmt = $this->pdo->prepare($sql);
+                $stmt->execute($params);
+
+                return count($chunk);
+            });
         }
 
         return $written;

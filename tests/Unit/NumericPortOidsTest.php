@@ -42,7 +42,9 @@ final class NumericPortOidsTest extends TestCase
 
         $cli = new NetSnmpOptions()->buildCli('snmpget', '192.0.2.10', ['.1.3.6.1.2.1.25.3.3.1.2.1'], $config, $options);
 
-        $this->assertNotContains('-M', $cli);
+        $dirIdx = array_search('-M', $cli, true);
+        $this->assertNotFalse($dirIdx);
+        $this->assertSame('', $cli[$dirIdx + 1]);
         $mIdx = array_search('-m', $cli, true);
         $this->assertNotFalse($mIdx);
         $this->assertSame('', $cli[$mIdx + 1]);

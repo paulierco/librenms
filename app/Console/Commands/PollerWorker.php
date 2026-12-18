@@ -7,7 +7,10 @@ namespace App\Console\Commands;
 use App\Console\LnmsCommand;
 use App\Facades\LibrenmsConfig;
 use App\Jobs\PollDevice;
+use App\Providers\DatastoreServiceProvider;
 use Illuminate\Contracts\Bus\Dispatcher;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Facade;
 use LibreNMS\Util\ModuleList;
 use Symfony\Component\Console\Input\InputOption;
@@ -26,6 +29,8 @@ class PollerWorker extends LnmsCommand
 
     protected $description = 'Run a persistent warm PHP poller worker reading device IDs from STDIN';
 
+    private bool $running = true;
+
     public function __construct()
     {
         parent::__construct();
@@ -42,11 +47,11 @@ class PollerWorker extends LnmsCommand
         $workerStartedAt = time();
         $moduleList = new ModuleList();
 
-        $running = true;
+        $this->running = true;
         if (function_exists('pcntl_async_signals') && function_exists('pcntl_signal')) {
             pcntl_async_signals(true);
-            $stop = static function () use (&$running): void {
-                $running = false;
+            $stop = function (): void {
+                $this->running = false;
             };
             pcntl_signal(SIGTERM, $stop);
             pcntl_signal(SIGINT, $stop);
@@ -59,7 +64,27 @@ class PollerWorker extends LnmsCommand
         $jobs = 0;
         $lastConfigReload = time();
 
-        while ($running) {
+        while ($this->running) {
+            // Check maxUptime periodically even while idle on STDIN (prevents MySQL wait_timeout & RrdProcess 1200s expiry)
+            if ((time() - $workerStartedAt) >= $maxUptime) {
+                break;
+            }
+
+            $read = [STDIN];
+            $write = null;
+            $except = null;
+            $ready = @stream_select($read, $write, $except, 5, 0);
+            if ($ready === false) {
+                // @phpstan-ignore booleanNot.alwaysFalse (mutated asynchronously by POSIX signal handler)
+                if (! $this->running) {
+                    break;
+                }
+                continue;
+            }
+            if ($ready === 0) {
+                continue;
+            }
+
             $line = fgets(STDIN);
             if ($line === false) {
                 break;
@@ -82,14 +107,23 @@ class PollerWorker extends LnmsCommand
             $ok = true;
             $error = null;
 
+            // Buffer stdout during device poll so legacy echo/notices without trailing newline never corrupt IPC framing
+            $obLevel = ob_get_level();
+            ob_start();
             try {
                 // Reset per-device scoped bindings & facade caches just like PerDeviceProcess
                 app()->forgetScopedInstances();
                 Facade::clearResolvedInstances();
+                try {
+                    Cache::driver('array')->flush();
+                } catch (\Throwable) {
+                    // Best effort
+                }
 
                 $now = time();
                 if (($now - $lastConfigReload) >= 60) {
                     LibrenmsConfig::reload();
+                    DatastoreServiceProvider::reset(app());
                     $lastConfigReload = $now;
                 }
 
@@ -98,13 +132,26 @@ class PollerWorker extends LnmsCommand
                 $ok = false;
                 $error = $throwable->getMessage();
             } finally {
-                // Flush buffered time-series datastores (e.g. VictoriaMetrics) after every device so points never sit stale in memory
-                $vmClass = \LibreNMS\Data\Store\VictoriaMetrics::class;
-                if (app()->bound($vmClass)) {
-                    $vm = app($vmClass);
-                    if (is_object($vm) && method_exists($vm, 'flush')) {
-                        $vm->flush();
+                while (ob_get_level() > $obLevel) {
+                    ob_end_clean();
+                }
+
+                // Roll back any leaked DB transactions so subsequent devices start cleanly
+                try {
+                    while (DB::transactionLevel() > 0) {
+                        DB::rollBack();
                     }
+                } catch (\Throwable) {
+                    // Best effort
+                }
+
+                // Flush all enabled/resolved buffered datastores (VictoriaMetrics, InfluxDB, InfluxDBv2, Kafka)
+                try {
+                    if (app()->resolved('Datastore')) {
+                        app('Datastore')->terminate();
+                    }
+                } catch (\Throwable) {
+                    // Best effort
                 }
             }
 
@@ -127,7 +174,8 @@ class PollerWorker extends LnmsCommand
                 $payload['error'] = mb_substr($error, 0, 200);
             }
 
-            fwrite(STDOUT, self::DONE_PREFIX . json_encode($payload) . "\n");
+            $encoded = json_encode($payload, JSON_INVALID_UTF8_SUBSTITUTE) ?: '{"ok":false}';
+            fwrite(STDOUT, "\n" . self::DONE_PREFIX . $encoded . "\n");
             fflush(STDOUT);
 
             if ($jobs >= $maxJobs || $memMb >= $maxMemoryMb || (time() - $workerStartedAt) >= $maxUptime) {

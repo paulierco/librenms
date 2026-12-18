@@ -72,14 +72,24 @@ abstract class AbstractSeriesGraph extends AbstractGraph
         return $this->attempt(function (): GraphData {
             $series = $this->series();
             $reqBackend = request()->input('backend');
-            $backendOverride = is_string($reqBackend) ? $reqBackend : null;
-            $data = app(VictoriaMetricsSeriesReader::class)->tryRead(
+            $backendOverride = is_string($reqBackend) && in_array($reqBackend, ['auto', 'victoriametrics', 'rrd'], true)
+                ? $reqBackend
+                : null;
+            $effectiveBackend = $backendOverride ?? (string) LibrenmsConfig::get('graph.backend', 'rrd');
+            $vmData = app(VictoriaMetricsSeriesReader::class)->tryRead(
                 $series,
                 $this->params->from,
                 $this->params->to,
                 $this->params->width,
                 $backendOverride,
-            ) ?? app(RrdSeriesReader::class)->read($series, $this->params->from, $this->params->to, $this->params->width);
+            );
+            if ($vmData !== null) {
+                $data = $vmData;
+            } elseif ($effectiveBackend === 'victoriametrics' && (bool) LibrenmsConfig::get('victoriametrics.enable', false)) {
+                throw new NoGraphData(__('graph.errors.no_data_files'));
+            } else {
+                $data = app(RrdSeriesReader::class)->read($series, $this->params->from, $this->params->to, $this->params->width);
+            }
 
             if ($data->series === []) {
                 throw new NoGraphData(__('graph.errors.no_data_files'));

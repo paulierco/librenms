@@ -113,13 +113,13 @@ final class WorkerPool
             $elapsed = $now - $job['started_at'];
 
             if ($status['running']) {
-                if ($elapsed >= $job['timeout']) {
-                    if ($job['killed_at'] === null) {
-                        @proc_terminate($job['proc'], 15);
-                        $job['killed_at'] = $now;
-                    } elseif (($now - $job['killed_at']) >= 5.0) {
+                if ($job['killed_at'] !== null) {
+                    if (($now - $job['killed_at']) >= 5.0) {
                         @proc_terminate($job['proc'], 9);
                     }
+                } elseif ($elapsed >= $job['timeout']) {
+                    @proc_terminate($job['proc'], 15);
+                    $job['killed_at'] = $now;
                 }
                 continue;
             }
@@ -164,9 +164,14 @@ final class WorkerPool
 
     public function terminateAll(): void
     {
-        foreach ($this->active as $job) {
+        $now = microtime(true);
+        foreach ($this->active as &$job) {
             @proc_terminate($job['proc'], 15);
+            if ($job['killed_at'] === null) {
+                $job['killed_at'] = $now;
+            }
         }
+        unset($job);
     }
 
     /**

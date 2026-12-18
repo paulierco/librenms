@@ -66,6 +66,8 @@ class GraphsPageController extends Controller
         $backendParam = $request->query('backend');
         if (is_string($backendParam) && in_array($backendParam, ['auto', 'victoriametrics', 'rrd'], true)) {
             $dataVars['backend'] = $backendParam;
+        } else {
+            unset($dataVars['backend']);
         }
 
         return view('graphs.show', [

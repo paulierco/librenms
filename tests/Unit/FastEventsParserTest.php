@@ -50,4 +50,32 @@ final class FastEventsParserTest extends TestCase
         $this->assertSame(['ports'], $trap['trigger_modules']);
         $this->assertSame(7, $trap['varbinds']['.1.3.6.1.2.1.2.2.1.1.7']);
     }
+
+    public function test_cisco_program_tag_truncation_multi_sd_and_rfc4273_bgp_trap(): void
+    {
+        // Cisco %LINK-3-UPDOWN extracts program, truncates tag <= 10 bytes, maps facility/severity names, and triggers ports
+        $cisco = EventParser::parseSyslog('<187>Dec 17 21:00:01 sw01 %LINK-3-UPDOWN: Interface Gi1/0/5 down', '192.0.2.10');
+        $this->assertSame('%LINK-3-UPDOWN', $cisco['program']);
+        $this->assertLessThanOrEqual(10, strlen($cisco['tag']));
+        $this->assertSame('local7', $cisco['facility_name']);
+        $this->assertSame('err', $cisco['severity_name']);
+        $this->assertContains('ports', $cisco['trigger_modules']);
+
+        // Multi-SD-ELEMENT RFC 5424 and out-of-range <PRI>
+        $multiSd = EventParser::parseSyslog('<999>1 2026-12-17T21:00:00Z rtr01 verylongdaemonname 123 - [meta a="1"][extra b="2"] %BGP-5-ADJCHANGE: Down', '192.0.2.20');
+        $this->assertSame(1, $multiSd['facility']); // invalid PRI ignored -> default user(1)
+        $this->assertSame(6, $multiSd['severity']); // default info(6)
+        $this->assertSame('verylongdaemonname', $multiSd['program']);
+        $this->assertSame('verylongda', $multiSd['tag']);
+        $this->assertSame('%BGP-5-ADJCHANGE: Down', $multiSd['message']);
+        $this->assertSame(['bgp-peers'], $multiSd['trigger_modules']);
+
+        // RFC 4273 bgpEstablished (.1.3.6.1.2.1.15.0.1)
+        $vb = Ber::encTlv(Ber::TAG_SEQ, Ber::encOid(EventParser::OID_SNMP_TRAP_OID) . Ber::encOid('.1.3.6.1.2.1.15.0.1'));
+        $pduBody = Ber::encInt(1) . Ber::encInt(0) . Ber::encInt(0) . Ber::encTlv(Ber::TAG_SEQ, $vb);
+        $pkt = Ber::wrapV2c('public', Ber::encTlv(EventParser::PDU_TRAP_V2, $pduBody));
+        $trap = EventParser::parseSnmpTrap($pkt, '192.0.2.30');
+        $this->assertNotNull($trap);
+        $this->assertSame(['bgp-peers'], $trap['trigger_modules']);
+    }
 }

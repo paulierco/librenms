@@ -58,7 +58,7 @@ LUA;
         string $ownerId = '',
         bool $requireDistributed = false,
     ): self {
-        $owner = $ownerId !== '' ? $ownerId : (gethostname() ?: 'node') . ':' . getmypid();
+        $owner = $ownerId !== '' ? $ownerId : (gethostname() ?: 'node') . ':' . getmypid() . ':' . bin2hex(random_bytes(6));
 
         try {
             $conn = Redis::connection($connection);
@@ -83,12 +83,15 @@ LUA;
         $this->lastReconnectAttempt = $now;
 
         try {
+            Redis::purge($this->connectionName);
             $conn = Redis::connection($this->connectionName);
             $conn->command('PING');
             $this->redis = $conn;
 
             return true;
         } catch (\Throwable) {
+            $this->redis = null;
+
             return false;
         }
     }
@@ -138,6 +141,10 @@ LUA;
 
                 return $ok ? self::STATUS_ACQUIRED : self::STATUS_BUSY;
             } catch (\Throwable) {
+                if ($this->requireDistributed) {
+                    $this->redis = null;
+                }
+
                 return self::STATUS_UNAVAILABLE;
             }
         }

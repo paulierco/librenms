@@ -51,5 +51,25 @@ final class AsyncIcmpBurstSlaTest extends TestCase
 
         LibrenmsConfig::set('victoriametrics.host', 'https://vm.example.com');
         $this->assertSame('https://vm.example.com/write?precision=s', FastPingRun::resolveVictoriaMetricsWriteUrl());
+
+        // Explicit victoriametrics.url takes precedence over legacy host/port
+        LibrenmsConfig::set('victoriametrics.url', 'https://vm-primary.example.com:8428/');
+        $this->assertSame('https://vm-primary.example.com:8428/write?precision=s', FastPingRun::resolveVictoriaMetricsWriteUrl());
+
+        // Newlines in hostname must be stripped from Influx line protocol
+        $sanitized = AsyncIcmpPinger::formatVictoriaMetricsLine([
+            'device_id' => 7,
+            'hostname' => "rtr01\ninjected=1",
+            'ip' => '192.0.2.7',
+            'xmt' => 3,
+            'rcv' => 3,
+            'up' => true,
+            'min_ms' => 1.0,
+            'avg_ms' => 1.0,
+            'max_ms' => 1.0,
+            'jitter_ms' => 0.0,
+            'loss_pct' => 0.0,
+        ], 1700000000);
+        $this->assertStringNotContainsString("\n", $sanitized);
     }
 }

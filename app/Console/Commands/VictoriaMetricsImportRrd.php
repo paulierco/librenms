@@ -11,8 +11,12 @@ use App\Models\Mempool;
 use App\Models\Port;
 use App\Models\Processor;
 use App\Models\Sensor;
+use App\Models\Storage;
 use Illuminate\Support\Facades\Http;
+use LibreNMS\Data\Store\Rrd;
+use LibreNMS\RRD\RrdPath;
 use Symfony\Component\Console\Input\InputOption;
+use Symfony\Component\Process\Process;
 
 class VictoriaMetricsImportRrd extends LnmsCommand
 {
@@ -39,21 +43,24 @@ class VictoriaMetricsImportRrd extends LnmsCommand
         $dryRun = (bool) $this->option('dry-run');
 
         $rrdDir = rtrim((string) LibrenmsConfig::get('rrd_dir', base_path('rrd')), '/');
-        $rrdtool = (string) LibrenmsConfig::get('rrdtool', 'rrdtool');
+        $rrdtool = trim((string) LibrenmsConfig::get('rrdtool', 'rrdtool')) ?: 'rrdtool';
+        $rrdcached = trim((string) LibrenmsConfig::get('rrdcached', ''));
+        $remoteRrdcached = $rrdcached !== '' && ! str_starts_with($rrdcached, 'unix:');
         $vmUrl = rtrim((string) LibrenmsConfig::get('victoriametrics.url', 'http://127.0.0.1:8428'), '/') . '/api/v2/write?precision=s';
         $vmToken = (string) LibrenmsConfig::get('victoriametrics.token', '');
         $timeout = max(5, (int) LibrenmsConfig::get('victoriametrics.timeout', 15));
 
         $end = time();
         $start = $end - ($hours * 3600);
+        $ranges = self::buildTieredRanges($start, $end);
 
         $query = Device::query()->where('disabled', 0);
         if (is_string($hostnameFilter) && $hostnameFilter !== '') {
             $query->where('hostname', $hostnameFilter);
         }
-        $devices = $query->get(['device_id', 'hostname']);
 
-        if ($devices->isEmpty()) {
+        $totalDevices = (clone $query)->count();
+        if ($totalDevices === 0) {
             $this->warn('No matching enabled devices found.');
 
             return self::SUCCESS;
@@ -62,7 +69,7 @@ class VictoriaMetricsImportRrd extends LnmsCommand
         $this->info(sprintf(
             'Backfilling last %dh of RRD history into VictoriaMetrics (%d devices, %s, read-only on RRD%s)...',
             $hours,
-            $devices->count(),
+            $totalDevices,
             $includeAll ? 'core+extended' : 'core',
             $dryRun ? ', dry-run' : ''
         ));
@@ -75,227 +82,286 @@ class VictoriaMetricsImportRrd extends LnmsCommand
         $batchesSent = 0;
         $errors = 0;
 
-        foreach ($devices as $device) {
-            $host = (string) $device->hostname;
-            $hostDir = $rrdDir . '/' . $host;
-            if (! is_dir($hostDir)) {
-                continue;
-            }
-            $hostTag = self::escapeTag($host);
-
-            // 1. ICMP latency
-            $icmpFile = $hostDir . '/icmp-perf.rrd';
-            if (is_file($icmpFile)) {
-                $filesRead++;
-                foreach (self::fetchRrd($rrdtool, $icmpFile, $start, $end) as $row) {
-                    $avg = $row['values']['avg'] ?? null;
-                    $max = $row['values']['max'] ?? null;
-                    if ($avg !== null) {
-                        $fields = 'avg=' . $avg;
-                        if ($max !== null) {
-                            $fields .= ',max=' . $max;
-                        }
-                        $buffer[] = "icmp_perf,hostname={$hostTag} {$fields} {$row['ts']}";
-                        if (count($buffer) >= $batchSize) {
-                            $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
-                        }
-                    }
-                }
-            }
-
-            // 2. Ports (RRD DERIVE values are already rates in bytes/sec)
-            $ports = Port::query()
-                ->where('device_id', $device->device_id)
-                ->where('deleted', 0)
-                ->get(['port_id', 'ifName', 'ifIndex']);
-
-            foreach ($ports as $port) {
-                $file = $hostDir . '/port-id' . $port->port_id . '.rrd';
-                if (! is_file($file)) {
+        $query->select(['device_id', 'hostname'])->chunkById(200, function ($devices) use (
+            $rrdDir,
+            $rrdtool,
+            $rrdcached,
+            $remoteRrdcached,
+            $ranges,
+            $includeAll,
+            $batchSize,
+            $dryRun,
+            $vmUrl,
+            $vmToken,
+            $timeout,
+            &$buffer,
+            &$filesRead,
+            &$pointsSent,
+            &$batchesSent,
+            &$errors,
+        ): void {
+            foreach ($devices as $device) {
+                $host = (string) $device->hostname;
+                $hostPath = RrdPath::make($host);
+                $hostDir = $rrdDir . '/' . $hostPath->relativePath();
+                if (! $remoteRrdcached && ! is_dir($hostDir)) {
                     continue;
                 }
-                $filesRead++;
-                $ifNameTag = self::escapeTag(($port->ifName !== null && $port->ifName !== '') ? (string) $port->ifName : 'if' . $port->ifIndex);
-                foreach (self::fetchRrd($rrdtool, $file, $start, $end) as $row) {
-                    $inOct = $row['values']['INOCTETS'] ?? null;
-                    $outOct = $row['values']['OUTOCTETS'] ?? null;
-                    if ($inOct === null && $outOct === null) {
-                        continue;
-                    }
-                    $fields = [];
-                    if ($inOct !== null) {
-                        $fields[] = 'ifInOctets_rate=' . $inOct;
-                    }
-                    if ($outOct !== null) {
-                        $fields[] = 'ifOutOctets_rate=' . $outOct;
-                    }
-                    if (isset($row['values']['INERRORS'])) {
-                        $fields[] = 'ifInErrors_rate=' . $row['values']['INERRORS'];
-                    }
-                    if (isset($row['values']['OUTERRORS'])) {
-                        $fields[] = 'ifOutErrors_rate=' . $row['values']['OUTERRORS'];
-                    }
-                    $buffer[] = "ports,hostname={$hostTag},port_id={$port->port_id},ifName={$ifNameTag} " . implode(',', $fields) . " {$row['ts']}";
+                $hostTag = self::escapeTag($host);
+
+                $enqueue = function (string $line) use (
+                    &$buffer,
+                    $batchSize,
+                    &$pointsSent,
+                    &$batchesSent,
+                    &$errors,
+                    $dryRun,
+                    $vmUrl,
+                    $vmToken,
+                    $timeout,
+                ): void {
+                    $buffer[] = $line;
                     if (count($buffer) >= $batchSize) {
                         $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
                     }
-                }
-            }
+                };
 
-            // 3. Processors
-            $procs = Processor::query()
-                ->where('device_id', $device->device_id)
-                ->get(['processor_id', 'processor_type', 'processor_index']);
-
-            foreach ($procs as $proc) {
-                $file = $hostDir . '/processor-' . $proc->processor_type . '-' . $proc->processor_index . '.rrd';
-                if (! is_file($file)) {
-                    continue;
-                }
-                $filesRead++;
-                foreach (self::fetchRrd($rrdtool, $file, $start, $end) as $row) {
-                    $usage = $row['values']['usage'] ?? null;
-                    if ($usage !== null) {
-                        $buffer[] = "processors,hostname={$hostTag},processor_id={$proc->processor_id} usage={$usage} {$row['ts']}";
-                        if (count($buffer) >= $batchSize) {
-                            $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
-                        }
-                    }
-                }
-            }
-
-            // 4. Mempools
-            $mems = Mempool::query()
-                ->where('device_id', $device->device_id)
-                ->get(['mempool_id', 'mempool_type', 'mempool_class', 'mempool_index']);
-
-            foreach ($mems as $mp) {
-                $cls = (string) ($mp->mempool_class ?? '');
-                $file = $cls !== ''
-                    ? $hostDir . '/mempool-' . $mp->mempool_type . '-' . $cls . '-' . $mp->mempool_index . '.rrd'
-                    : $hostDir . '/mempool-' . $mp->mempool_type . '-' . $mp->mempool_index . '.rrd';
-                if (! is_file($file) && $cls !== '') {
-                    $file = $hostDir . '/mempool-' . $mp->mempool_type . '-' . $mp->mempool_index . '.rrd';
-                }
-                if (! is_file($file)) {
-                    continue;
-                }
-                $filesRead++;
-                foreach (self::fetchRrd($rrdtool, $file, $start, $end) as $row) {
-                    $used = $row['values']['used'] ?? null;
-                    $free = $row['values']['free'] ?? null;
-                    if ($used === null) {
-                        continue;
-                    }
-                    $total = $used + ($free ?? 0.0);
-                    $perc = $total > 0.0 ? round(($used / $total) * 100.0, 2) : 0.0;
-                    $freeVal = $free ?? 0.0;
-                    $buffer[] = "mempools,hostname={$hostTag},mempool_id={$mp->mempool_id} used={$used},free={$freeVal},perc={$perc} {$row['ts']}";
-                    if (count($buffer) >= $batchSize) {
-                        $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
-                    }
-                }
-            }
-
-            // 5. Sensors
-            $sensors = Sensor::query()
-                ->where('device_id', $device->device_id)
-                ->get(['sensor_id', 'sensor_class', 'sensor_type', 'sensor_index']);
-
-            foreach ($sensors as $sensor) {
-                $file = $hostDir . '/sensor-' . $sensor->sensor_class . '-' . $sensor->sensor_type . '-' . $sensor->sensor_index . '.rrd';
-                if (! is_file($file)) {
-                    continue;
-                }
-                $filesRead++;
-                $sCls = self::escapeTag((string) $sensor->sensor_class);
-                $sType = self::escapeTag((string) $sensor->sensor_type);
-                $sIdx = self::escapeTag((string) $sensor->sensor_index);
-                foreach (self::fetchRrd($rrdtool, $file, $start, $end) as $row) {
-                    $val = $row['values']['sensor'] ?? null;
-                    if ($val !== null) {
-                        $buffer[] = "sensor,hostname={$hostTag},sensor_id={$sensor->sensor_id},sensor_class={$sCls},sensor_type={$sType},sensor_index={$sIdx} sensor={$val} {$row['ts']}";
-                        if (count($buffer) >= $batchSize) {
-                            $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
-                        }
-                    }
-                }
-            }
-
-            if ($includeAll) {
-                // 6. Uptime
-                $uptimeFile = $hostDir . '/uptime.rrd';
-                if (is_file($uptimeFile)) {
+                // 1. ICMP latency (canonical `icmp-perf` measurement with all present DS)
+                $icmpRrd = RrdPath::make($host, 'icmp-perf.rrd');
+                if ($this->rrdExists($rrdDir, $icmpRrd, $remoteRrdcached)) {
                     $filesRead++;
-                    foreach (self::fetchRrd($rrdtool, $uptimeFile, $start, $end) as $row) {
-                        $up = $row['values']['uptime'] ?? null;
-                        if ($up !== null) {
-                            $buffer[] = "uptime,hostname={$hostTag} uptime={$up} {$row['ts']}";
-                            if (count($buffer) >= $batchSize) {
-                                $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
+                    foreach ($this->fetchRrdTiered($rrdtool, $rrdDir, $icmpRrd, $ranges, $rrdcached, $errors) as $row) {
+                        $fields = [];
+                        foreach (['min', 'avg', 'max', 'xmt', 'rcv'] as $ds) {
+                            if (isset($row['values'][$ds]) && is_finite($row['values'][$ds])) {
+                                $fields[] = $ds . '=' . self::formatNumber($row['values'][$ds]);
                             }
                         }
-                    }
-                }
-
-                // 7. Poller performance (overall + per-module)
-                $pollerFile = $hostDir . '/poller-perf.rrd';
-                if (is_file($pollerFile)) {
-                    $filesRead++;
-                    foreach (self::fetchRrd($rrdtool, $pollerFile, $start, $end) as $row) {
-                        $val = $row['values']['poller'] ?? null;
-                        if ($val !== null) {
-                            $buffer[] = "poller-perf,hostname={$hostTag} poller={$val} {$row['ts']}";
-                            if (count($buffer) >= $batchSize) {
-                                $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
-                            }
+                        if ($fields !== []) {
+                            $enqueue("icmp-perf,hostname={$hostTag} " . implode(',', $fields) . " {$row['ts']}");
                         }
                     }
                 }
 
-                $moduleFiles = glob($hostDir . '/poller-perf-*.rrd') ?: [];
-                foreach ($moduleFiles as $modFile) {
-                    $base = basename($modFile, '.rrd');
-                    $moduleName = substr($base, strlen('poller-perf-'));
-                    if ($moduleName === '') {
+                // 2. Ports (RRD DERIVE values are already rates in bytes/sec or packets/sec)
+                $ports = Port::query()
+                    ->where('device_id', $device->device_id)
+                    ->where('deleted', 0)
+                    ->get(['port_id', 'ifName', 'ifIndex']);
+
+                foreach ($ports as $port) {
+                    $portRrd = RrdPath::make($host, 'port-id' . $port->port_id . '.rrd');
+                    if (! $this->rrdExists($rrdDir, $portRrd, $remoteRrdcached)) {
                         continue;
                     }
                     $filesRead++;
-                    $modTag = self::escapeTag($moduleName);
-                    foreach (self::fetchRrd($rrdtool, $modFile, $start, $end) as $row) {
-                        $val = $row['values']['poller'] ?? null;
-                        if ($val !== null) {
-                            $buffer[] = "poller-perf,hostname={$hostTag},module={$modTag} poller={$val} {$row['ts']}";
-                            if (count($buffer) >= $batchSize) {
-                                $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
+                    $ifNameTag = self::escapeTag(($port->ifName !== null && $port->ifName !== '') ? (string) $port->ifName : 'if' . $port->ifIndex);
+                    foreach ($this->fetchRrdTiered($rrdtool, $rrdDir, $portRrd, $ranges, $rrdcached, $errors) as $row) {
+                        $fields = [];
+                        $fieldMap = [
+                            'INOCTETS' => 'ifInOctets_rate',
+                            'OUTOCTETS' => 'ifOutOctets_rate',
+                            'INERRORS' => 'ifInErrors_rate',
+                            'OUTERRORS' => 'ifOutErrors_rate',
+                            'INDISCARDS' => 'ifInDiscards_rate',
+                            'OUTDISCARDS' => 'ifOutDiscards_rate',
+                        ];
+                        foreach ($fieldMap as $ds => $metricField) {
+                            if (isset($row['values'][$ds]) && is_finite($row['values'][$ds])) {
+                                $fields[] = $metricField . '=' . self::formatNumber($row['values'][$ds]);
                             }
+                        }
+                        if ($fields !== []) {
+                            $enqueue("ports,hostname={$hostTag},port_id={$port->port_id},ifName={$ifNameTag} " . implode(',', $fields) . " {$row['ts']}");
                         }
                     }
                 }
 
-                // 8. Storage
-                $storageFiles = glob($hostDir . '/storage-*.rrd') ?: [];
-                foreach ($storageFiles as $stFile) {
-                    $base = basename($stFile, '.rrd');
-                    $stTag = self::escapeTag(substr($base, strlen('storage-')));
+                // 3. Processors (canonical `processor` tags + `processor_id`)
+                $procs = Processor::query()
+                    ->where('device_id', $device->device_id)
+                    ->get(['processor_id', 'processor_type', 'processor_index']);
+
+                foreach ($procs as $proc) {
+                    $procRrd = RrdPath::make($host, Rrd::safeName('processor-' . $proc->processor_type . '-' . $proc->processor_index) . '.rrd');
+                    if (! $this->rrdExists($rrdDir, $procRrd, $remoteRrdcached)) {
+                        continue;
+                    }
                     $filesRead++;
-                    foreach (self::fetchRrd($rrdtool, $stFile, $start, $end) as $row) {
+                    $pType = self::escapeTag((string) $proc->processor_type);
+                    $pIdx = self::escapeTag((string) $proc->processor_index);
+                    foreach ($this->fetchRrdTiered($rrdtool, $rrdDir, $procRrd, $ranges, $rrdcached, $errors) as $row) {
+                        $usage = $row['values']['usage'] ?? null;
+                        if ($usage !== null && is_finite($usage)) {
+                            $enqueue("processor,hostname={$hostTag},type={$pType},index={$pIdx},processor_id={$proc->processor_id} usage=" . self::formatNumber($usage) . " {$row['ts']}");
+                        }
+                    }
+                }
+
+                // 4. Mempools (canonical `mempool` measurement + tags)
+                $mems = Mempool::query()
+                    ->where('device_id', $device->device_id)
+                    ->get(['mempool_id', 'mempool_type', 'mempool_class', 'mempool_index']);
+
+                foreach ($mems as $mp) {
+                    $cls = (string) ($mp->mempool_class ?? '');
+                    $memRrd = $cls !== ''
+                        ? RrdPath::make($host, Rrd::safeName('mempool-' . $mp->mempool_type . '-' . $cls . '-' . $mp->mempool_index) . '.rrd')
+                        : RrdPath::make($host, Rrd::safeName('mempool-' . $mp->mempool_type . '-' . $mp->mempool_index) . '.rrd');
+                    if (! $this->rrdExists($rrdDir, $memRrd, $remoteRrdcached) && $cls !== '') {
+                        $memRrd = RrdPath::make($host, Rrd::safeName('mempool-' . $mp->mempool_type . '-' . $mp->mempool_index) . '.rrd');
+                    }
+                    if (! $this->rrdExists($rrdDir, $memRrd, $remoteRrdcached)) {
+                        continue;
+                    }
+                    $filesRead++;
+                    $mType = self::escapeTag((string) $mp->mempool_type);
+                    $mClass = self::escapeTag($cls !== '' ? $cls : 'system');
+                    $mIdx = self::escapeTag((string) $mp->mempool_index);
+                    foreach ($this->fetchRrdTiered($rrdtool, $rrdDir, $memRrd, $ranges, $rrdcached, $errors) as $row) {
                         $used = $row['values']['used'] ?? null;
                         $free = $row['values']['free'] ?? null;
-                        if ($used === null) {
+                        if ($used === null || ! is_finite($used)) {
                             continue;
                         }
-                        $freeVal = $free ?? 0.0;
+                        $freeVal = ($free !== null && is_finite($free)) ? $free : 0.0;
                         $total = $used + $freeVal;
                         $perc = $total > 0.0 ? round(($used / $total) * 100.0, 2) : 0.0;
-                        $buffer[] = "storage,hostname={$hostTag},storage_descr={$stTag} used={$used},free={$freeVal},perc={$perc} {$row['ts']}";
-                        if (count($buffer) >= $batchSize) {
-                            $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
+                        $enqueue(sprintf(
+                            'mempool,hostname=%s,type=%s,class=%s,index=%s,mempool_id=%d used=%s,free=%s,perc=%s %d',
+                            $hostTag,
+                            $mType,
+                            $mClass,
+                            $mIdx,
+                            (int) $mp->mempool_id,
+                            self::formatNumber($used),
+                            self::formatNumber($freeVal),
+                            self::formatNumber($perc),
+                            $row['ts']
+                        ));
+                    }
+                }
+
+                // 5. Sensors (canonical `sensor` tags + `sensor_id`)
+                $sensors = Sensor::query()
+                    ->where('device_id', $device->device_id)
+                    ->get(['sensor_id', 'sensor_class', 'sensor_type', 'sensor_index', 'sensor_descr', 'poller_type']);
+
+                foreach ($sensors as $sensor) {
+                    $keyPart = $sensor->poller_type === 'ipmi' ? (string) $sensor->sensor_descr : (string) $sensor->sensor_index;
+                    $sensorRrd = RrdPath::make($host, Rrd::safeName('sensor-' . $sensor->sensor_class . '-' . $sensor->sensor_type . '-' . $keyPart) . '.rrd');
+                    if (! $this->rrdExists($rrdDir, $sensorRrd, $remoteRrdcached)) {
+                        continue;
+                    }
+                    $filesRead++;
+                    $sCls = self::escapeTag((string) $sensor->sensor_class);
+                    $sType = self::escapeTag((string) $sensor->sensor_type);
+                    $keyTag = $sensor->poller_type === 'ipmi'
+                        ? 'descr=' . self::escapeTag((string) $sensor->sensor_descr)
+                        : 'index=' . self::escapeTag((string) $sensor->sensor_index);
+                    foreach ($this->fetchRrdTiered($rrdtool, $rrdDir, $sensorRrd, $ranges, $rrdcached, $errors) as $row) {
+                        $val = $row['values']['sensor'] ?? null;
+                        if ($val !== null && is_finite($val)) {
+                            $enqueue(sprintf(
+                                'sensor,hostname=%s,class=%s,type=%s,%s,sensor_id=%d sensor=%s %d',
+                                $hostTag,
+                                $sCls,
+                                $sType,
+                                $keyTag,
+                                (int) $sensor->sensor_id,
+                                self::formatNumber($val),
+                                $row['ts']
+                            ));
+                        }
+                    }
+                }
+
+                if ($includeAll) {
+                    // 6. Uptime
+                    $uptimeRrd = RrdPath::make($host, 'uptime.rrd');
+                    if ($this->rrdExists($rrdDir, $uptimeRrd, $remoteRrdcached)) {
+                        $filesRead++;
+                        foreach ($this->fetchRrdTiered($rrdtool, $rrdDir, $uptimeRrd, $ranges, $rrdcached, $errors) as $row) {
+                            $up = $row['values']['uptime'] ?? null;
+                            if ($up !== null && is_finite($up)) {
+                                $enqueue("uptime,hostname={$hostTag} uptime=" . self::formatNumber($up) . " {$row['ts']}");
+                            }
+                        }
+                    }
+
+                    // 7. Poller performance (overall `module=ALL` + per-module)
+                    $pollerRrd = RrdPath::make($host, 'poller-perf.rrd');
+                    if ($this->rrdExists($rrdDir, $pollerRrd, $remoteRrdcached)) {
+                        $filesRead++;
+                        foreach ($this->fetchRrdTiered($rrdtool, $rrdDir, $pollerRrd, $ranges, $rrdcached, $errors) as $row) {
+                            $val = $row['values']['poller'] ?? null;
+                            if ($val !== null && is_finite($val)) {
+                                $enqueue("poller-perf,hostname={$hostTag},module=ALL poller=" . self::formatNumber($val) . " {$row['ts']}");
+                            }
+                        }
+                    }
+
+                    if (is_dir($hostDir)) {
+                        $moduleFiles = glob($hostDir . '/poller-perf-*.rrd') ?: [];
+                        foreach ($moduleFiles as $modFile) {
+                            $base = basename($modFile, '.rrd');
+                            $moduleName = substr($base, strlen('poller-perf-'));
+                            if ($moduleName === '') {
+                                continue;
+                            }
+                            $modRrd = RrdPath::make($host, basename($modFile));
+                            $filesRead++;
+                            $modTag = self::escapeTag($moduleName);
+                            foreach ($this->fetchRrdTiered($rrdtool, $rrdDir, $modRrd, $ranges, $rrdcached, $errors) as $row) {
+                                $val = $row['values']['poller'] ?? null;
+                                if ($val !== null && is_finite($val)) {
+                                    $enqueue("poller-perf,hostname={$hostTag},module={$modTag} poller=" . self::formatNumber($val) . " {$row['ts']}");
+                                }
+                            }
+                        }
+                    }
+
+                    // 8. Storage (canonical `type`, `descr`, `storage_id` tags from Storage model)
+                    $storages = Storage::query()
+                        ->where('device_id', $device->device_id)
+                        ->get(['storage_id', 'type', 'storage_descr']);
+
+                    foreach ($storages as $st) {
+                        $stRrd = RrdPath::make($host, Rrd::safeName('storage-' . $st->type . '-' . $st->storage_descr) . '.rrd');
+                        if (! $this->rrdExists($rrdDir, $stRrd, $remoteRrdcached)) {
+                            $stRrd = RrdPath::make($host, Rrd::safeName('storage-' . $st->storage_descr) . '.rrd');
+                        }
+                        if (! $this->rrdExists($rrdDir, $stRrd, $remoteRrdcached)) {
+                            continue;
+                        }
+                        $filesRead++;
+                        $stType = self::escapeTag((string) $st->type);
+                        $stDescr = self::escapeTag((string) $st->storage_descr);
+                        foreach ($this->fetchRrdTiered($rrdtool, $rrdDir, $stRrd, $ranges, $rrdcached, $errors) as $row) {
+                            $used = $row['values']['used'] ?? null;
+                            $free = $row['values']['free'] ?? null;
+                            if ($used === null || ! is_finite($used)) {
+                                continue;
+                            }
+                            $freeVal = ($free !== null && is_finite($free)) ? $free : 0.0;
+                            $total = $used + $freeVal;
+                            $perc = $total > 0.0 ? round(($used / $total) * 100.0, 2) : 0.0;
+                            $enqueue(sprintf(
+                                'storage,hostname=%s,type=%s,descr=%s,storage_id=%d used=%s,free=%s,perc=%s %d',
+                                $hostTag,
+                                $stType,
+                                $stDescr,
+                                (int) $st->storage_id,
+                                self::formatNumber($used),
+                                self::formatNumber($freeVal),
+                                self::formatNumber($perc),
+                                $row['ts']
+                            ));
                         }
                     }
                 }
             }
-        }
+        }, 'device_id');
 
         $this->flushBatch($buffer, $pointsSent, $batchesSent, $errors, $dryRun, $vmUrl, $vmToken, $timeout);
         $elapsed = round(microtime(true) - $t0, 2);
@@ -310,6 +376,50 @@ class VictoriaMetricsImportRrd extends LnmsCommand
         ));
 
         return $errors === 0 ? self::SUCCESS : self::FAILURE;
+    }
+
+    /**
+     * Split long backfill intervals into non-overlapping ranges aligned with LibreNMS RRA tiers
+     * (last 48h high-res, 2d-14d medium-res, >14d coarse-res) so `rrdtool fetch` does not
+     * downsample the recent window to the coarsest RRA resolution.
+     *
+     * @return list<array{0: int, 1: int}>
+     */
+    public static function buildTieredRanges(int $start, int $end): array
+    {
+        if ($end <= $start) {
+            return [];
+        }
+
+        $cutoffs = [$end - (14 * 86400), $end - (48 * 3600)];
+        $points = [$start];
+        foreach ($cutoffs as $c) {
+            if ($c > $start && $c < $end) {
+                $points[] = $c;
+            }
+        }
+        $points[] = $end;
+
+        $ranges = [];
+        $count = count($points);
+        for ($i = 0; $i < $count - 1; $i++) {
+            $segStart = $i === 0 ? $points[$i] : $points[$i] + 1;
+            $segEnd = $points[$i + 1];
+            if ($segEnd >= $segStart) {
+                $ranges[] = [$segStart, $segEnd];
+            }
+        }
+
+        return $ranges;
+    }
+
+    private function rrdExists(string $rrdDir, RrdPath $path, bool $remoteRrdcached): bool
+    {
+        if ($remoteRrdcached) {
+            return true;
+        }
+
+        return is_file($rrdDir . '/' . $path->relativePath());
     }
 
     /**
@@ -342,7 +452,7 @@ class VictoriaMetricsImportRrd extends LnmsCommand
 
         $headers = ['Content-Type' => 'text/plain; charset=utf-8'];
         if ($vmToken !== '') {
-            $headers['Authorization'] = 'Token ' . $vmToken;
+            $headers['Authorization'] = 'Bearer ' . $vmToken;
         }
 
         $gz = function_exists('gzencode') ? gzencode($payload, 1) : false;
@@ -360,26 +470,86 @@ class VictoriaMetricsImportRrd extends LnmsCommand
                 $batchesSent++;
             } else {
                 $errors++;
+                $this->warn(sprintf('VictoriaMetrics write failed (HTTP %d): %s', $resp->status(), substr($resp->body(), 0, 200)));
             }
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
             $errors++;
+            $this->warn('VictoriaMetrics write error: ' . $e->getMessage());
         }
     }
 
     /**
-     * Read numeric AVERAGE samples from an RRD file in read-only mode.
+     * @param  list<array{0: int, 1: int}>  $ranges
+     * @return list<array{ts: int, values: array<string, float>}>
+     */
+    private function fetchRrdTiered(
+        string $rrdtool,
+        string $rrdDir,
+        RrdPath $rrdPath,
+        array $ranges,
+        string $rrdcached,
+        int &$errors,
+    ): array {
+        $seenTs = [];
+        $all = [];
+        foreach ($ranges as [$segStart, $segEnd]) {
+            foreach ($this->fetchRrd($rrdtool, $rrdDir, $rrdPath, $segStart, $segEnd, $rrdcached, $errors) as $row) {
+                if (isset($seenTs[$row['ts']])) {
+                    continue;
+                }
+                $seenTs[$row['ts']] = true;
+                $all[] = $row;
+            }
+        }
+
+        return $all;
+    }
+
+    /**
+     * Read numeric AVERAGE samples from an RRD file in read-only mode via Symfony Process.
      *
      * @return list<array{ts: int, values: array<string, float>}>
      */
-    private static function fetchRrd(string $rrdtool, string $path, int $start, int $end): array
-    {
-        $cmd = escapeshellcmd($rrdtool)
-            . ' fetch ' . escapeshellarg($path)
-            . ' AVERAGE -s ' . $start . ' -e ' . $end . ' 2>/dev/null';
-        $output = [];
-        $rc = 0;
-        exec($cmd, $output, $rc);
-        if ($rc !== 0 || count($output) < 3) {
+    private function fetchRrd(
+        string $rrdtool,
+        string $rrdDir,
+        RrdPath $rrdPath,
+        int $start,
+        int $end,
+        string $rrdcached,
+        int &$errors,
+    ): array {
+        $args = [$rrdtool, 'fetch'];
+        if ($rrdcached !== '') {
+            $args[] = '--daemon';
+            $args[] = $rrdcached;
+            $args[] = $rrdPath->relativePath();
+        } else {
+            $args[] = $rrdDir . '/' . $rrdPath->relativePath();
+        }
+        $args[] = 'AVERAGE';
+        $args[] = '-s';
+        $args[] = (string) $start;
+        $args[] = '-e';
+        $args[] = (string) $end;
+
+        $proc = new Process($args, is_dir($rrdDir) ? $rrdDir : null);
+        $proc->setTimeout(60);
+        $proc->run();
+
+        if (! $proc->isSuccessful()) {
+            $stderr = trim($proc->getErrorOutput());
+            // Ignore benign "No such file" when probing remote rrdcached
+            if ($rrdcached === '' || ! str_contains(strtolower($stderr), 'no such file')) {
+                $errors++;
+                $this->warn("rrdtool fetch failed for {$rrdPath->relativePath()}: {$stderr}");
+            }
+
+            return [];
+        }
+
+        $output = preg_split('/\r?\n/', trim($proc->getOutput())) ?: [];
+        if (count($output) < 3) {
             return [];
         }
 
@@ -405,7 +575,10 @@ class VictoriaMetricsImportRrd extends LnmsCommand
             foreach ($headers as $idx => $ds) {
                 $raw = $parts[$idx] ?? '';
                 if ($raw !== '' && ! str_contains(strtolower($raw), 'nan') && is_numeric($raw)) {
-                    $values[$ds] = (float) $raw;
+                    $num = (float) $raw;
+                    if (is_finite($num)) {
+                        $values[$ds] = $num;
+                    }
                 }
             }
             if ($values !== []) {
@@ -416,9 +589,14 @@ class VictoriaMetricsImportRrd extends LnmsCommand
         return $rows;
     }
 
+    private static function formatNumber(float $val): string
+    {
+        return sprintf('%.17g', $val);
+    }
+
     private static function escapeTag(string $val): string
     {
-        $clean = trim($val);
+        $clean = trim(str_replace(["\r", "\n"], ' ', $val));
         if ($clean === '') {
             return '_blank_';
         }

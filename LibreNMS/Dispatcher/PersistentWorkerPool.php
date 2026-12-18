@@ -19,6 +19,7 @@ final class PersistentWorkerPool
      *     stdout: resource,
      *     buf: string,
      *     busy: bool,
+     *     device_id: ?int,
      *     job_id: ?string,
      *     started_at: float,
      *     timeout: float,
@@ -26,6 +27,8 @@ final class PersistentWorkerPool
      * }>
      */
     private array $workers = [];
+
+    private const int MAX_STDOUT_BUF_BYTES = 1_048_576;
 
     /**
      * Workers sent SIGTERM that are being reaped non-blockingly with a bounded SIGKILL grace period.
@@ -135,6 +138,7 @@ final class PersistentWorkerPool
         @fflush($this->workers[$slotId]['stdin']);
 
         $this->workers[$slotId]['busy'] = true;
+        $this->workers[$slotId]['device_id'] = $deviceId;
         $this->workers[$slotId]['job_id'] = $jobId;
         $this->workers[$slotId]['started_at'] = microtime(true);
         $this->workers[$slotId]['timeout'] = $timeout;
@@ -159,20 +163,29 @@ final class PersistentWorkerPool
                 continue;
             }
 
-            // Drain any available stdout lines non-blockingly
+            // Drain any available stdout lines non-blockingly (bounded to prevent OOM on runaway output)
             while (($chunk = @fread($this->workers[$slotId]['stdout'], 65536)) !== false && $chunk !== '') {
                 $this->workers[$slotId]['buf'] .= $chunk;
+                if (strlen($this->workers[$slotId]['buf']) > self::MAX_STDOUT_BUF_BYTES) {
+                    $this->workers[$slotId]['buf'] = substr($this->workers[$slotId]['buf'], -65536);
+                }
             }
 
             while (($nlPos = strpos($this->workers[$slotId]['buf'], "\n")) !== false) {
                 $line = trim(substr($this->workers[$slotId]['buf'], 0, $nlPos));
                 $this->workers[$slotId]['buf'] = substr($this->workers[$slotId]['buf'], $nlPos + 1);
 
-                if (str_starts_with($line, PollerWorker::DONE_PREFIX)) {
-                    $json = substr($line, strlen(PollerWorker::DONE_PREFIX));
+                // Only accept DONE_PREFIX when worker is actually busy and JSON device_id matches the dispatched job
+                $markerPos = strpos($line, PollerWorker::DONE_PREFIX);
+                if ($markerPos !== false && $this->workers[$slotId]['busy']) {
+                    $json = substr($line, $markerPos + strlen(PollerWorker::DONE_PREFIX));
                     $decoded = json_decode($json, true);
-                    $ok = is_array($decoded) && (bool) ($decoded['ok'] ?? false);
-                    $duration = is_array($decoded) && isset($decoded['duration'])
+                    $expectedDid = $this->workers[$slotId]['device_id'];
+                    if (! is_array($decoded) || ($expectedDid !== null && (int) ($decoded['device_id'] ?? -1) !== $expectedDid)) {
+                        continue;
+                    }
+                    $ok = (bool) ($decoded['ok'] ?? false);
+                    $duration = isset($decoded['duration'])
                         ? (float) $decoded['duration']
                         : ($now - $this->workers[$slotId]['started_at']);
 
@@ -180,6 +193,7 @@ final class PersistentWorkerPool
                     $cb = $this->workers[$slotId]['on_complete'];
 
                     $this->workers[$slotId]['busy'] = false;
+                    $this->workers[$slotId]['device_id'] = null;
                     $this->workers[$slotId]['job_id'] = null;
                     $this->workers[$slotId]['on_complete'] = null;
 
@@ -352,6 +366,7 @@ final class PersistentWorkerPool
             'stdout' => $pipes[1],
             'buf' => '',
             'busy' => false,
+            'device_id' => null,
             'job_id' => null,
             'started_at' => 0.0,
             'timeout' => 300.0,

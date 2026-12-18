@@ -12,6 +12,7 @@ use LibreNMS\Util\Debug;
 use LibreNMS\Util\FastPoller;
 use LibreNMS\Util\Mac;
 use LibreNMS\Util\Number;
+use LibreNMS\Util\PortActivityTracker;
 
 if (FastPoller::shouldSkipPhpPorts((int) ($device['device_id'] ?? 0), device: $device)) {
     Log::info('Skipping PHP ports polling: freshly handled by librenms-fast-poller');
@@ -484,6 +485,7 @@ $device_global_ports = [
 ];
 
 $globally_updated_port_ids = [];
+$port_activity_observed = [];
 
 // Loop ports in the DB and update where necessary
 foreach ($ports as $port) {
@@ -892,6 +894,12 @@ foreach ($ports as $port) {
             $globally_updated_port_ids[] = $port_id;
         }
         // End Update Database
+        $port_activity_observed[] = [
+            'port_id' => (int) $port_id,
+            'device_id' => (int) $device['device_id'],
+            'oper_status' => (string) ($this_port['ifOperStatus'] ?? $port['ifOperStatus'] ?? 'down'),
+            'has_traffic' => ((int) ($port['update']['ifInOctets_delta'] ?? 0) > 0) || ((int) ($port['update']['ifOutOctets_delta'] ?? 0) > 0),
+        ];
     }
 
     Log::info($port_info_string);
@@ -906,6 +914,9 @@ $updated = DB::table('ports')->whereIntegerInRaw('port_id', $globally_updated_po
 d_echo("$updated updated\n");
 
 FastPoller::markPhpPortsSynced((int) ($device['device_id'] ?? 0));
+if ($port_activity_observed !== []) {
+    PortActivityTracker::recordPortActivity((int) ($device['device_id'] ?? 0), $port_activity_observed);
+}
 
 // Clear Variables Here
-unset($port_stats, $ports_found, $data_oids, $stat_oids, $stat_oids_db, $stat_oids_db_extended, $cisco_oids, $pagp_oids, $ifmib_oids, $hc_test, $ports_mapped, $ports, $_stat_oids, $rrd_def);
+unset($port_stats, $ports_found, $data_oids, $stat_oids, $stat_oids_db, $stat_oids_db_extended, $cisco_oids, $pagp_oids, $ifmib_oids, $hc_test, $ports_mapped, $ports, $_stat_oids, $rrd_def, $port_activity_observed);

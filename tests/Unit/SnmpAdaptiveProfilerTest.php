@@ -351,6 +351,31 @@ final class SnmpAdaptiveProfilerTest extends TestCase
         $this->assertInstanceOf(SnmpAdaptiveProfile::class, $profile);
         $this->assertSame(25, $profile->optimalMaxRep);
         $this->assertSame(0, $profile->cleanCycles);
+        // Slow walk must not inflate real SNMP timeout counter
+        $this->assertSame(0, $profile->timeouts);
+    }
+
+    public function testHealthyLargeBulkWalkOnLowRttDeviceDoesNotHalveMaxRepeaters(): void
+    {
+        LibrenmsConfig::set('snmp.adaptive.enable', true);
+
+        $device = $this->makeDevice(109);
+        Cache::forget('snmp:adaptive:device:109');
+
+        $this->profiler->recordQuery($this->makeEvent($device, 'snmpget', 0.015, new SnmpResponse(['sysUpTime.0' => '12345'])));
+
+        // Healthy large switch table walk returning 25 OIDs over 4.2s must NOT halve max_repeaters
+        $largeWalkValues = [];
+        for ($i = 1; $i <= 25; $i++) {
+            $largeWalkValues["ifHCInOctets.{$i}"] = (string) ($i * 1000);
+        }
+        $this->profiler->recordQuery($this->makeEvent($device, 'snmpbulkwalk', 4.200, new SnmpResponse($largeWalkValues, '', 0)));
+
+        $profile = $this->profiler->finalizePoll($device, 1_750_000_000);
+        $this->assertInstanceOf(SnmpAdaptiveProfile::class, $profile);
+        $this->assertSame(50, $profile->optimalMaxRep);
+        $this->assertSame(1, $profile->cleanCycles);
+        $this->assertSame(0, $profile->timeouts);
     }
 
     private function makeDevice(int $id): Device

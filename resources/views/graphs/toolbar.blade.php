@@ -195,7 +195,14 @@
 
                         @if (\App\Facades\LibrenmsConfig::get('victoriametrics.enable', false))
                             @php
-                                $selectedBackend = request()->query('backend', (string) \App\Facades\LibrenmsConfig::get('graph.backend', 'auto'));
+                                $defaultBackend = (string) \App\Facades\LibrenmsConfig::get('graph.backend', 'rrd');
+                                if (! in_array($defaultBackend, ['auto', 'victoriametrics', 'rrd'], true)) {
+                                    $defaultBackend = 'rrd';
+                                }
+                                $queryBackend = request()->query('backend');
+                                $selectedBackend = (is_string($queryBackend) && in_array($queryBackend, ['auto', 'victoriametrics', 'rrd'], true))
+                                    ? $queryBackend
+                                    : $defaultBackend;
                             @endphp
                             <div class="{{ $row }}">
                                 <span id="graph-data-backend" class="{{ $rowLabel }}">Data source</span>

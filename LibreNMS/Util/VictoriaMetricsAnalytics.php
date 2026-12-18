@@ -19,11 +19,18 @@ final class VictoriaMetricsAnalytics
     /** @var (callable(string): list<array{metric:array<string, string>, value:float}>)|null */
     private static $queryRunner = null;
 
+    private static ?string $lastError = null;
+
     public static function sanitizeWindow(string $window): string
     {
         $trimmed = trim($window);
 
-        return preg_match('/^\d+[smhdw]$/', $trimmed) === 1 ? $trimmed : '24h';
+        return preg_match('/^[1-9]\d*[smhdw]$/', $trimmed) === 1 ? $trimmed : '24h';
+    }
+
+    public static function lastError(): ?string
+    {
+        return self::$lastError;
     }
 
     /**
@@ -36,8 +43,10 @@ final class VictoriaMetricsAnalytics
         $w = self::sanitizeWindow($window);
         $k = max(1, min(500, $limit));
         $promql = sprintf(
-            'topk(%d, ((rate(ports_INOCTETS[%s]) + rate(ports_OUTOCTETS[%s])) or (rate(ports_ifInOctets[%s]) + rate(ports_ifOutOctets[%s]))) * 8)',
+            'topk(%d, max by (hostname, ifName) (((rate(ports_INOCTETS[%s]) + rate(ports_OUTOCTETS[%s])) or (rate(ports_ifInOctets[%s]) + rate(ports_ifOutOctets[%s])) or (avg_over_time(ports_ifInOctets_rate[%s]) + avg_over_time(ports_ifOutOctets_rate[%s]))) * 8))',
             $k,
+            $w,
+            $w,
             $w,
             $w,
             $w,
@@ -50,6 +59,9 @@ final class VictoriaMetricsAnalytics
     /**
      * Interfaces with the highest total errors + discards over `$window`.
      *
+     * Uses `sum by (hostname, ifName)` over `or`-unioned metrics instead of `+` so interfaces
+     * missing discard counters are not dropped by PromQL label-join semantics.
+     *
      * @return list<array{hostname:string, ifName:string, value:float, unit:string}>
      */
     public static function errorHotspots(string $window = '24h', int $limit = 25): array
@@ -57,10 +69,8 @@ final class VictoriaMetricsAnalytics
         $w = self::sanitizeWindow($window);
         $k = max(1, min(500, $limit));
         $promql = sprintf(
-            'topk(%d, (increase(ports_INERRORS[%s]) + increase(ports_OUTERRORS[%s]) + increase(ports_INDISCARDS[%s]) + increase(ports_OUTDISCARDS[%s])) > 0)',
+            'topk(%d, ((sum by (hostname, ifName) (increase({__name__=~"ports_INERRORS|ports_OUTERRORS|ports_INDISCARDS|ports_OUTDISCARDS"}[%s]))) or (sum by (hostname, ifName) (increase({__name__=~"ports_ifInErrors|ports_ifOutErrors|ports_ifInDiscards|ports_ifOutDiscards"}[%s])))) > 0)',
             $k,
-            $w,
-            $w,
             $w,
             $w
         );
@@ -69,7 +79,7 @@ final class VictoriaMetricsAnalytics
     }
 
     /**
-     * Devices with the highest average ICMP RTT over `$window` (requires `icmp_sla` metrics).
+     * Devices with the highest average ICMP RTT over `$window` (supports `icmp_sla` and `icmp-perf`).
      *
      * @return list<array{hostname:string, target:string, value:float, unit:string}>
      */
@@ -77,7 +87,12 @@ final class VictoriaMetricsAnalytics
     {
         $w = self::sanitizeWindow($window);
         $k = max(1, min(500, $limit));
-        $promql = sprintf('topk(%d, avg_over_time(icmp_sla_rtt_avg[%s]) > 0)', $k, $w);
+        $promql = sprintf(
+            'topk(%d, (avg_over_time(icmp_sla_rtt_avg[%s]) or avg_over_time({__name__=~"icmp[-_]perf_avg"}[%s])) > 0)',
+            $k,
+            $w,
+            $w
+        );
 
         return self::formatDeviceResults(self::runInstantQuery($promql), 'ms');
     }
@@ -111,16 +126,22 @@ final class VictoriaMetricsAnalytics
      */
     public static function runInstantQuery(string $promql): array
     {
+        self::$lastError = null;
+
         if (self::$queryRunner !== null) {
             return (self::$queryRunner)($promql);
         }
 
         if (! (bool) LibrenmsConfig::get('victoriametrics.enable', false)) {
+            self::$lastError = 'VictoriaMetrics is disabled (victoriametrics.enable=false).';
+
             return [];
         }
 
         $baseUrl = self::resolveBaseUrl();
         if ($baseUrl === '') {
+            self::$lastError = 'VictoriaMetrics URL is not configured.';
+
             return [];
         }
 
@@ -129,17 +150,22 @@ final class VictoriaMetricsAnalytics
         if ($token !== '') {
             $headers['Authorization'] = 'Bearer ' . $token;
         }
+        $timeout = max(2, (int) LibrenmsConfig::get('victoriametrics.timeout', 10));
 
         try {
-            $resp = Http::timeout(10)->withHeaders($headers)->get($baseUrl . '/api/v1/query', [
+            $resp = Http::timeout($timeout)->withHeaders($headers)->get($baseUrl . '/api/v1/query', [
                 'query' => $promql,
             ]);
             if (! $resp->successful()) {
+                self::$lastError = 'VictoriaMetrics query failed with HTTP ' . $resp->status();
+
                 return [];
             }
 
             $json = $resp->json();
             if (! is_array($json) || ($json['status'] ?? '') !== 'success') {
+                self::$lastError = (string) ($json['error'] ?? 'VictoriaMetrics returned an error response.');
+
                 return [];
             }
 
@@ -153,18 +179,24 @@ final class VictoriaMetricsAnalytics
                 if (! is_array($item) || ! isset($item['value'][1]) || ! is_numeric($item['value'][1])) {
                     continue;
                 }
+                $val = (float) $item['value'][1];
+                if (! is_finite($val)) {
+                    continue;
+                }
                 $metric = [];
                 foreach ((array) ($item['metric'] ?? []) as $mk => $mv) {
                     $metric[(string) $mk] = (string) $mv;
                 }
                 $parsed[] = [
                     'metric' => $metric,
-                    'value' => (float) $item['value'][1],
+                    'value' => $val,
                 ];
             }
 
             return $parsed;
-        } catch (\Throwable) {
+        } catch (\Throwable $e) {
+            self::$lastError = 'VictoriaMetrics query error: ' . $e->getMessage();
+
             return [];
         }
     }
@@ -211,14 +243,27 @@ final class VictoriaMetricsAnalytics
         return $out;
     }
 
-    private static function resolveBaseUrl(): string
+    public static function resolveBaseUrl(): string
     {
-        $host = trim((string) LibrenmsConfig::get('victoriametrics.host', '127.0.0.1'));
+        $configuredUrl = trim((string) LibrenmsConfig::get('victoriametrics.url', ''));
+        $host = trim((string) LibrenmsConfig::get('victoriametrics.host', ''));
+
+        if ($configuredUrl !== '' && ($configuredUrl !== 'http://127.0.0.1:8428' || $host === '')) {
+            if (! str_starts_with($configuredUrl, 'http://') && ! str_starts_with($configuredUrl, 'https://')) {
+                $configuredUrl = 'http://' . $configuredUrl;
+            }
+
+            return rtrim($configuredUrl, '/');
+        }
+
         if ($host === '') {
-            return '';
+            return 'http://127.0.0.1:8428';
         }
         $port = (int) LibrenmsConfig::get('victoriametrics.port', 8428);
         $scheme = str_starts_with($host, 'http://') || str_starts_with($host, 'https://') ? '' : 'http://';
+        if ($scheme !== '' && filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false) {
+            return "http://[{$host}]:{$port}";
+        }
         $base = rtrim($scheme . $host, '/');
         if ($scheme !== '' && ! str_contains($host, ':')) {
             $base .= ':' . $port;

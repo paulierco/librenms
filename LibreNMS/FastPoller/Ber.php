@@ -75,22 +75,40 @@ final class Ber
         if (isset(self::$oidCache[$oidStr])) {
             return self::$oidCache[$oidStr];
         }
-        $parts = explode('.', ltrim($oidStr, '.'));
+        $trimmed = ltrim(trim($oidStr), '.');
+        $parts = $trimmed === '' ? [] : explode('.', $trimmed);
         $count = count($parts);
-        $out = chr(((int) $parts[0]) * 40 + ((int) $parts[1]));
-        for ($i = 2; $i < $count; $i++) {
-            $arc = (int) $parts[$i];
-            if ($arc < 0x80) {
-                $out .= chr($arc);
-            } else {
-                $buf = chr($arc & 0x7F);
-                $arc >>= 7;
-                while ($arc > 0) {
-                    $buf = chr(0x80 | ($arc & 0x7F)) . $buf;
-                    $arc >>= 7;
-                }
-                $out .= $buf;
+        if ($count < 2) {
+            throw new \InvalidArgumentException("Invalid numeric OID: {$oidStr}");
+        }
+        foreach ($parts as $p) {
+            if ($p === '' || ! ctype_digit($p)) {
+                throw new \InvalidArgumentException("Invalid numeric OID arc in: {$oidStr}");
             }
+        }
+        $arc0 = (int) $parts[0];
+        $arc1 = (int) $parts[1];
+        if ($arc0 > 2 || ($arc0 < 2 && $arc1 >= 40)) {
+            throw new \InvalidArgumentException("Invalid OID root arcs in: {$oidStr}");
+        }
+
+        $encodeArc = static function (int $arc): string {
+            if ($arc < 0x80) {
+                return chr($arc);
+            }
+            $buf = chr($arc & 0x7F);
+            $arc >>= 7;
+            while ($arc > 0) {
+                $buf = chr(0x80 | ($arc & 0x7F)) . $buf;
+                $arc >>= 7;
+            }
+
+            return $buf;
+        };
+
+        $out = $encodeArc($arc0 * 40 + $arc1);
+        for ($i = 2; $i < $count; $i++) {
+            $out .= $encodeArc((int) $parts[$i]);
         }
         $res = self::encTlv(self::TAG_OID, $out);
         if (count(self::$oidCache) < 8192) {
@@ -147,10 +165,15 @@ final class Ber
     public static function decUint(string $buf, int $start, int $len): int
     {
         $v = 0;
+        $sigBytes = 0;
         for ($i = 0; $i < $len; $i++) {
             $b = ord($buf[$start + $i]);
-            if ($i === 0 && $b === 0 && $len > 1) {
+            if ($sigBytes === 0 && $b === 0 && $i < $len - 1) {
                 continue;
+            }
+            $sigBytes++;
+            if ($sigBytes > 8 || ($sigBytes === 8 && $v > (PHP_INT_MAX >> 8))) {
+                return PHP_INT_MAX;
             }
             $v = ($v << 8) | $b;
         }
@@ -158,22 +181,119 @@ final class Ber
         return $v;
     }
 
+    /**
+     * Decode an unsigned BER integer (Counter32/Gauge32/TimeTicks/Counter64) without signed 64-bit overflow.
+     * Returns `int` when value <= PHP_INT_MAX, or exact unsigned decimal `string` for Counter64 >= 2^63.
+     */
+    public static function decUintExact(string $buf, int $start, int $len): int|string
+    {
+        $firstNonZero = $start;
+        $end = $start + $len;
+        while ($firstNonZero < $end - 1 && ord($buf[$firstNonZero]) === 0) {
+            $firstNonZero++;
+        }
+        $sigLen = $end - $firstNonZero;
+        if ($sigLen <= 0) {
+            return 0;
+        }
+        // Fits cleanly in non-negative signed 64-bit PHP int if < 8 bytes or 8 bytes with MSB 0
+        if ($sigLen < 8 || ($sigLen === 8 && (ord($buf[$firstNonZero]) & 0x80) === 0)) {
+            $v = 0;
+            for ($i = $firstNonZero; $i < $end; $i++) {
+                $v = ($v << 8) | ord($buf[$i]);
+            }
+
+            return $v;
+        }
+
+        // Pure-PHP arbitrary-precision base-256 -> base-10 conversion (zero ext-bcmath/gmp required)
+        $digits = [0];
+        for ($i = $firstNonZero; $i < $end; $i++) {
+            $carry = ord($buf[$i]);
+            for ($d = count($digits) - 1; $d >= 0; $d--) {
+                $val = $digits[$d] * 256 + $carry;
+                $digits[$d] = $val % 10;
+                $carry = intdiv($val, 10);
+            }
+            while ($carry > 0) {
+                array_unshift($digits, $carry % 10);
+                $carry = intdiv($carry, 10);
+            }
+        }
+
+        return implode('', $digits);
+    }
+
+    /**
+     * Compare two dotted numeric OIDs lexicographically by arc value (RFC 2578).
+     */
+    public static function compareOids(string $a, string $b): int
+    {
+        $pa = explode('.', ltrim($a, '.'));
+        $pb = explode('.', ltrim($b, '.'));
+        $min = min(count($pa), count($pb));
+        for ($i = 0; $i < $min; $i++) {
+            $ia = (int) $pa[$i];
+            $ib = (int) $pb[$i];
+            if ($ia !== $ib) {
+                return $ia <=> $ib;
+            }
+        }
+
+        return count($pa) <=> count($pb);
+    }
+
     public static function decOid(string $buf, int $start, int $len): string
     {
-        if ($len === 0) {
+        if ($len <= 0) {
             return '';
         }
-        $b0 = ord($buf[$start]);
-        $out = '.' . intdiv($b0, 40) . '.' . ($b0 % 40);
-        $val = 0;
         $end = $start + $len;
-        for ($i = $start + 1; $i < $end; $i++) {
+        // Decode first subidentifier as base-128 VLQ (handles 2.40+ and 2.48+ per X.690 §8.19.4)
+        $first = 0;
+        $i = $start;
+        $terminated = false;
+        while ($i < $end) {
             $byte = ord($buf[$i]);
+            $i++;
+            if ($first > (PHP_INT_MAX >> 7)) {
+                return '';
+            }
+            $first = ($first << 7) | ($byte & 0x7F);
+            if (($byte & 0x80) === 0) {
+                $terminated = true;
+                break;
+            }
+        }
+        if (! $terminated) {
+            return '';
+        }
+
+        if ($first < 40) {
+            $out = '.0.' . $first;
+        } elseif ($first < 80) {
+            $out = '.1.' . ($first - 40);
+        } else {
+            $out = '.2.' . ($first - 80);
+        }
+
+        $val = 0;
+        $inArc = false;
+        for (; $i < $end; $i++) {
+            $byte = ord($buf[$i]);
+            if ($val > (PHP_INT_MAX >> 7)) {
+                return '';
+            }
             $val = ($val << 7) | ($byte & 0x7F);
+            $inArc = true;
             if (($byte & 0x80) === 0) {
                 $out .= '.' . $val;
                 $val = 0;
+                $inArc = false;
             }
+        }
+        if ($inArc) {
+            return '';
         }
 
         return $out;
@@ -223,22 +343,22 @@ final class Ber
         $pEnd = $p + $pLen;
 
         $r = self::decTlv($buf, $p, $pEnd);
-        if ($r === null) {
+        if ($r === null || $r[0] !== self::TAG_INT) {
             return null;
         }
         $reqId = self::decInt($buf, $r[1], $r[2]);
         $es = self::decTlv($buf, $r[3], $pEnd);
-        if ($es === null) {
+        if ($es === null || $es[0] !== self::TAG_INT) {
             return null;
         }
         $errStatus = self::decInt($buf, $es[1], $es[2]);
         $ei = self::decTlv($buf, $es[3], $pEnd);
-        if ($ei === null) {
+        if ($ei === null || $ei[0] !== self::TAG_INT) {
             return null;
         }
         $errIndex = self::decInt($buf, $ei[1], $ei[2]);
         $vbl = self::decTlv($buf, $ei[3], $pEnd);
-        if ($vbl === null) {
+        if ($vbl === null || $vbl[0] !== self::TAG_SEQ) {
             return null;
         }
 
@@ -247,13 +367,13 @@ final class Ber
         $vEnd = $vbl[1] + $vbl[2];
         while ($vp < $vEnd) {
             $vb = self::decTlv($buf, $vp, $vEnd);
-            if ($vb === null) {
+            if ($vb === null || $vb[0] !== self::TAG_SEQ) {
                 break;
             }
             $vp = $vb[3];
             $vbEnd = $vb[1] + $vb[2];
             $oTlv = self::decTlv($buf, $vb[1], $vbEnd);
-            if ($oTlv === null) {
+            if ($oTlv === null || $oTlv[0] !== self::TAG_OID) {
                 continue;
             }
             $vTlv = self::decTlv($buf, $oTlv[3], $vbEnd);
@@ -261,10 +381,14 @@ final class Ber
                 continue;
             }
             $oid = self::decOid($buf, $oTlv[1], $oTlv[2]);
+            if ($oid === '') {
+                continue;
+            }
             $vTag = $vTlv[0];
             $val = match ($vTag) {
                 self::TAG_INT => self::decInt($buf, $vTlv[1], $vTlv[2]),
-                self::TAG_COUNTER32, self::TAG_GAUGE32, self::TAG_TIMETICKS, self::TAG_COUNTER64 => self::decUint($buf, $vTlv[1], $vTlv[2]),
+                self::TAG_COUNTER32, self::TAG_GAUGE32, self::TAG_TIMETICKS, self::TAG_COUNTER64 => self::decUintExact($buf, $vTlv[1], $vTlv[2]),
+                self::TAG_IPADDR => $vTlv[2] === 4 ? (@inet_ntop(substr($buf, $vTlv[1], 4)) ?: substr($buf, $vTlv[1], 4)) : substr($buf, $vTlv[1], $vTlv[2]),
                 self::TAG_OCTET => substr($buf, $vTlv[1], $vTlv[2]),
                 self::TAG_OID => self::decOid($buf, $vTlv[1], $vTlv[2]),
                 self::TAG_NULL, self::TAG_NO_SUCH_OBJ, self::TAG_NO_SUCH_INST, self::TAG_END_OF_MIB => null,

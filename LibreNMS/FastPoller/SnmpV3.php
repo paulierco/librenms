@@ -6,11 +6,22 @@ namespace LibreNMS\FastPoller;
 
 final class SnmpV3
 {
+    private const int MAX_CACHE_ENTRIES = 4096;
+
     /** @var array<string, string> Cached Ku by algo|password */
     private static array $kuCache = [];
     /** @var array<string, string> Cached Kul by algo|password|engineId */
     private static array $kulCache = [];
-    private static int $saltCounter = 1;
+    private static ?int $saltCounter = null;
+
+    private static function nextSalt(): int
+    {
+        if (self::$saltCounter === null) {
+            self::$saltCounter = random_int(1, 0x7FFFFFFF);
+        }
+
+        return self::$saltCounter++;
+    }
 
     /** @return array{hash:string, mac_len:int} */
     public static function authSpec(string $algo): array
@@ -28,14 +39,17 @@ final class SnmpV3
 
     public static function passwordToKu(string $password, string $hashAlgo): string
     {
+        $plen = strlen($password);
+        if ($plen === 0) {
+            throw new \InvalidArgumentException('SNMPv3 password must not be empty');
+        }
         $key = $hashAlgo . '|' . $password;
         if (isset(self::$kuCache[$key])) {
             return self::$kuCache[$key];
         }
         $ctx = hash_init($hashAlgo);
-        $plen = strlen($password);
         // Build a 64 KiB repeating chunk for fast hashing
-        $reps = max(1, intdiv(65536, max(1, $plen)));
+        $reps = max(1, intdiv(65536, $plen));
         $chunk = str_repeat($password, $reps);
         $clen = strlen($chunk);
         $remaining = 1048576;
@@ -45,6 +59,9 @@ final class SnmpV3
             $remaining -= $take;
         }
         $ku = hash_final($ctx, true);
+        if (count(self::$kuCache) >= self::MAX_CACHE_ENTRIES) {
+            self::$kuCache = [];
+        }
         self::$kuCache[$key] = $ku;
 
         return $ku;
@@ -58,6 +75,9 @@ final class SnmpV3
         }
         $ku = self::passwordToKu($password, $hashAlgo);
         $kul = hash($hashAlgo, $ku . $engineId . $ku, true);
+        if (count(self::$kulCache) >= self::MAX_CACHE_ENTRIES) {
+            self::$kulCache = [];
+        }
         self::$kulCache[$key] = $kul;
 
         return $kul;
@@ -142,6 +162,13 @@ final class SnmpV3
             . $pdu
         );
 
+        if ($useAuth && $creds['auth_pass'] === '') {
+            throw new \InvalidArgumentException('SNMPv3 auth_pass is required for authNoPriv/authPriv');
+        }
+        if ($usePriv && $creds['priv_pass'] === '') {
+            throw new \InvalidArgumentException('SNMPv3 priv_pass is required for authPriv');
+        }
+
         $privParams = '';
         $scopedWire = $scopedPlain;
         if ($usePriv) {
@@ -150,7 +177,7 @@ final class SnmpV3
             if ($pSpec['mode'] === 'des') {
                 $desKey = substr($privKey, 0, 8);
                 $preIv = substr($privKey, 8, 8);
-                $salt = pack('NN', $boots, self::$saltCounter++);
+                $salt = pack('NN', $boots, self::nextSalt());
                 $iv = $preIv ^ $salt;
                 $pad = 8 - (strlen($scopedPlain) % 8);
                 $padded = $scopedPlain . str_repeat(chr($pad), $pad);
@@ -158,7 +185,7 @@ final class SnmpV3
             } elseif ($pSpec['mode'] === '3des') {
                 $tDesKey = substr($privKey, 0, 24);
                 $preIv = substr($privKey, 24, 8);
-                $salt = pack('NN', $boots, self::$saltCounter++);
+                $salt = pack('NN', $boots, self::nextSalt());
                 $iv = $preIv ^ $salt;
                 $pad = 8 - (strlen($scopedPlain) % 8);
                 $padded = $scopedPlain . str_repeat(chr($pad), $pad);
@@ -167,7 +194,7 @@ final class SnmpV3
                     throw new \RuntimeException('3DES-EDE-CBC encryption failed');
                 }
             } else {
-                $salt = pack('J', self::$saltCounter++);
+                $salt = pack('J', self::nextSalt());
                 $iv = pack('NN', $boots, $engTime) . $salt;
                 $cipher = openssl_encrypt($scopedPlain, $pSpec['cipher'], $privKey, OPENSSL_RAW_DATA, $iv);
                 if ($cipher === false) {
@@ -181,29 +208,33 @@ final class SnmpV3
         $flags = 0x04 | ($useAuth ? 0x01 : 0) | ($usePriv ? 0x02 : 0);
         $zeroMac = $useAuth ? str_repeat("\x00", $spec['mac_len']) : '';
 
-        $usm = Ber::encTlv(
-            Ber::TAG_SEQ,
-            Ber::encTlv(Ber::TAG_OCTET, $engId)
+        $usmPrefix = Ber::encTlv(Ber::TAG_OCTET, $engId)
             . Ber::encInt($boots)
             . Ber::encInt($engTime)
-            . Ber::encTlv(Ber::TAG_OCTET, $creds['username'])
-            . Ber::encTlv(Ber::TAG_OCTET, $zeroMac)
-            . Ber::encTlv(Ber::TAG_OCTET, $privParams)
-        );
+            . Ber::encTlv(Ber::TAG_OCTET, $creds['username']);
+        $authTlv = Ber::encTlv(Ber::TAG_OCTET, $zeroMac);
+        $usmBody = $usmPrefix . $authTlv . Ber::encTlv(Ber::TAG_OCTET, $privParams);
+        $usm = Ber::encTlv(Ber::TAG_SEQ, $usmBody);
+        $usmOctet = Ber::encTlv(Ber::TAG_OCTET, $usm);
+
+        $verTlv = Ber::encInt(3);
         $hdr = Ber::encTlv(
             Ber::TAG_SEQ,
             Ber::encInt($msgId) . Ber::encInt(65507) . Ber::encTlv(Ber::TAG_OCTET, chr($flags)) . Ber::encInt(3)
         );
-        $full = Ber::encTlv(Ber::TAG_SEQ, Ber::encInt(3) . $hdr . Ber::encTlv(Ber::TAG_OCTET, $usm) . $scopedWire);
+        $outerBody = $verTlv . $hdr . $usmOctet . $scopedWire;
+        $outerHeaderLen = 1 + strlen(Ber::encLen(strlen($outerBody)));
+        $full = Ber::encTlv(Ber::TAG_SEQ, $outerBody);
 
         if ($useAuth) {
             $authKul = self::localizeKey($creds['auth_pass'], $spec['hash'], $engId);
             $mac = substr(hash_hmac($spec['hash'], $full, $authKul, true), 0, $spec['mac_len']);
-            $needle = Ber::encTlv(Ber::TAG_OCTET, $zeroMac);
-            $pos = strpos($full, $needle);
-            if ($pos !== false) {
-                $full = substr_replace($full, $mac, $pos + 2, $spec['mac_len']);
-            }
+            // Compute exact byte offset of msgAuthenticationParameters value bytes (never strpos)
+            $usmOctetHdrLen = 1 + strlen(Ber::encLen(strlen($usm)));
+            $usmSeqHdrLen = 1 + strlen(Ber::encLen(strlen($usmBody)));
+            $authValHdrLen = 1 + strlen(Ber::encLen($spec['mac_len']));
+            $macOffset = $outerHeaderLen + strlen($verTlv) + strlen($hdr) + $usmOctetHdrLen + $usmSeqHdrLen + strlen($usmPrefix) + $authValHdrLen;
+            $full = substr_replace($full, $mac, $macOffset, $spec['mac_len']);
         }
 
         return $full;
@@ -211,11 +242,12 @@ final class SnmpV3
 
     /**
      * Parse incoming SNMPv3 message (either Report for engine discovery or authenticated/encrypted Response).
+     * Enforces RFC 3414/7860 security level, username, and HMAC verification on non-discovery messages.
      *
      * @param  array{username:string, auth_level:string, auth_algo:string, auth_pass:string, priv_algo:string, priv_pass:string, context_name:string}|null  $creds
-     * @return array{msg_id:int, engine_id:string, boots:int, time:int, pdu:array<string,mixed>}|null
+     * @return array{msg_id:int, engine_id:string, boots:int, time:int, pdu:array<string,mixed>, has_auth:bool, has_priv:bool, is_report:bool}|null
      */
-    public static function parseResponse(string $buf, int $pos, int $end, ?array $creds): ?array
+    public static function parseResponse(string $buf, int $pos, int $end, ?array $creds, bool $allowUnauthReport = false): ?array
     {
         $hdr = Ber::decTlv($buf, $pos, $end);
         if ($hdr === null) {
@@ -237,6 +269,7 @@ final class SnmpV3
             return null;
         }
         $flags = $flagsTlv[2] > 0 ? ord($buf[$flagsTlv[1]]) : 0;
+        $hasAuth = ($flags & 0x01) !== 0;
         $hasPriv = ($flags & 0x02) !== 0;
 
         $secOct = Ber::decTlv($buf, $hdr[3], $end);
@@ -267,15 +300,34 @@ final class SnmpV3
         if ($userTlv === null) {
             return null;
         }
+        $msgUser = substr($buf, $userTlv[1], $userTlv[2]);
         $authTlv = Ber::decTlv($buf, $userTlv[3], $uEnd);
         if ($authTlv === null) {
             return null;
         }
+        $receivedMac = substr($buf, $authTlv[1], $authTlv[2]);
         $privTlv = Ber::decTlv($buf, $authTlv[3], $uEnd);
         if ($privTlv === null) {
             return null;
         }
         $privParams = substr($buf, $privTlv[1], $privTlv[2]);
+
+        // Verify HMAC whenever authFlag is set and credentials are available
+        if ($hasAuth && $creds !== null) {
+            if ($creds['auth_pass'] === '') {
+                return null;
+            }
+            $spec = self::authSpec($creds['auth_algo']);
+            if (strlen($receivedMac) !== $spec['mac_len']) {
+                return null;
+            }
+            $authKul = self::localizeKey($creds['auth_pass'], $spec['hash'], $engineId);
+            $zeroed = substr_replace(substr($buf, 0, $end), str_repeat("\x00", $spec['mac_len']), $authTlv[1], $authTlv[2]);
+            $expectedMac = substr(hash_hmac($spec['hash'], $zeroed, $authKul, true), 0, $spec['mac_len']);
+            if (! hash_equals($expectedMac, $receivedMac)) {
+                return null;
+            }
+        }
 
         $scopedTlv = Ber::decTlv($buf, $secOct[3], $end);
         if ($scopedTlv === null) {
@@ -283,7 +335,7 @@ final class SnmpV3
         }
 
         if ($hasPriv) {
-            if ($creds === null || strlen($privParams) !== 8) {
+            if ($creds === null || $creds['priv_pass'] === '' || strlen($privParams) !== 8) {
                 return null;
             }
             $spec = self::authSpec($creds['auth_algo']);
@@ -336,12 +388,34 @@ final class SnmpV3
             return null;
         }
 
+        $isReport = $pdu['tag'] === Ber::PDU_REPORT;
+
+        // Enforce required security level & username on all non-report responses (and reports unless explicitly allowed)
+        if ($creds !== null && ! ($isReport && $allowUnauthReport)) {
+            $level = strtolower($creds['auth_level']);
+            $reqAuth = $level === 'authnopriv' || $level === 'authpriv';
+            $reqPriv = $level === 'authpriv';
+            if ($reqAuth && ! $hasAuth) {
+                return null;
+            }
+            // RFC 3414: agents may send authenticated but unencrypted Report PDUs (e.g. usmStatsNotInTimeWindows)
+            if (! $isReport && $reqPriv && ! $hasPriv) {
+                return null;
+            }
+            if ($creds['username'] !== '' && $msgUser !== $creds['username']) {
+                return null;
+            }
+        }
+
         return [
             'msg_id' => $msgId,
             'engine_id' => $engineId,
             'boots' => $boots,
             'time' => $engTime,
             'pdu' => $pdu,
+            'has_auth' => $hasAuth,
+            'has_priv' => $hasPriv,
+            'is_report' => $isReport,
         ];
     }
 
@@ -429,6 +503,9 @@ final class SnmpV3
             $c = (($c << $s) | ($c >> (28 - $s))) & 0x0FFFFFFF;
             $d = (($d << $s) | ($d >> (28 - $s))) & 0x0FFFFFFF;
             $sk[] = self::desPermute(($c << 28) | $d, 56, self::DES_PC2);
+        }
+        if (count(self::$desSubkeyCache) >= self::MAX_CACHE_ENTRIES) {
+            self::$desSubkeyCache = [];
         }
         self::$desSubkeyCache[$key8] = $sk;
 

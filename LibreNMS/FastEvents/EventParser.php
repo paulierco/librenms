@@ -17,31 +17,86 @@ final class EventParser
     public const int PDU_TRAP_V2 = 0xA7;
     public const string OID_SNMP_TRAP_OID = '.1.3.6.1.6.3.1.1.4.1.0';
 
+    /** @var array<int, string> */
+    private const array FACILITY_NAMES = [
+        0 => 'kern',
+        1 => 'user',
+        2 => 'mail',
+        3 => 'daemon',
+        4 => 'auth',
+        5 => 'syslog',
+        6 => 'lpr',
+        7 => 'news',
+        8 => 'uucp',
+        9 => 'cron',
+        10 => 'authpriv',
+        11 => 'ftp',
+        12 => 'ntp',
+        13 => 'security',
+        14 => 'console',
+        15 => 'solaris-cron',
+        16 => 'local0',
+        17 => 'local1',
+        18 => 'local2',
+        19 => 'local3',
+        20 => 'local4',
+        21 => 'local5',
+        22 => 'local6',
+        23 => 'local7',
+    ];
+
+    /** @var array<int, string> */
+    private const array SEVERITY_NAMES = [
+        0 => 'emerg',
+        1 => 'alert',
+        2 => 'crit',
+        3 => 'err',
+        4 => 'warning',
+        5 => 'notice',
+        6 => 'info',
+        7 => 'debug',
+    ];
+
     /** @var array<string, list<string>> */
     private const array TRAP_OID_TRIGGERS = [
         '.1.3.6.1.6.3.1.1.5.1' => ['discovery', 'core'],      // coldStart
         '.1.3.6.1.6.3.1.1.5.2' => ['discovery', 'core'],      // warmStart
         '.1.3.6.1.6.3.1.1.5.3' => ['ports'],                  // linkDown
         '.1.3.6.1.6.3.1.1.5.4' => ['ports'],                  // linkUp
-        '.1.3.6.1.2.1.15.7.1' => ['bgp-peers'],               // bgpEstablished
-        '.1.3.6.1.2.1.15.7.2' => ['bgp-peers'],               // bgpBackwardTransition
+        '.1.3.6.1.2.1.15.0.1' => ['bgp-peers'],               // RFC 4273 bgpEstablished
+        '.1.3.6.1.2.1.15.0.2' => ['bgp-peers'],               // RFC 4273 bgpBackwardTransition
+        '.1.3.6.1.2.1.15.7.1' => ['bgp-peers'],               // bgpTraps legacy bgpEstablished
+        '.1.3.6.1.2.1.15.7.2' => ['bgp-peers'],               // bgpTraps legacy bgpBackwardTransition
     ];
+
+    public static function facilityName(int $facility): string
+    {
+        return self::FACILITY_NAMES[$facility] ?? 'user';
+    }
+
+    public static function severityName(int $severity): string
+    {
+        return self::SEVERITY_NAMES[$severity] ?? 'info';
+    }
 
     /**
      * Parse an RFC 3164 or RFC 5424 UDP syslog packet.
      *
-     * @return array{source_ip:string, facility:int, severity:int, program:string, message:string, trigger_modules:list<string>}
+     * @return array{source_ip:string, facility:int, severity:int, facility_name:string, severity_name:string, program:string, tag:string, message:string, trigger_modules:list<string>}
      */
     public static function parseSyslog(string $raw, string $sourceIp): array
     {
-        $text = trim($raw);
+        $clean = function_exists('mb_scrub') ? mb_scrub($raw, 'UTF-8') : $raw;
+        $text = trim(str_replace("\0", '', $clean));
         $facility = 1; // user-level
         $severity = 6; // info
 
         if (preg_match('/^<(\d{1,3})>(.*)$/s', $text, $m) === 1) {
             $pri = (int) $m[1];
-            $facility = $pri >> 3;
-            $severity = $pri & 7;
+            if ($pri >= 0 && $pri <= 191) {
+                $facility = $pri >> 3;
+                $severity = $pri & 7;
+            }
             $text = ltrim($m[2]);
         }
 
@@ -49,21 +104,30 @@ final class EventParser
         $message = $text;
 
         // RFC 5424: VERSION SP TIMESTAMP SP HOSTNAME SP APP-NAME SP PROCID SP MSGID SP SD SP MSG
-        if (preg_match('/^1\s+\S+\s+\S+\s+(\S+)\s+\S+\s+\S+\s+(?:\[.*?\]|-)\s*(.*)$/s', $text, $m5424) === 1) {
+        // Supports one or more [SD-ID k="v"] elements or "-"
+        if (preg_match('/^1\s+\S+\s+\S+\s+(\S+)\s+\S+\s+\S+\s+(?:(?:\[(?:\\\\.|[^\]])*\])+|-)\s*(.*)$/s', $text, $m5424) === 1) {
             $program = $m5424[1] !== '-' ? $m5424[1] : 'syslog';
             $message = trim($m5424[2]);
-        } elseif (preg_match('/^(?:[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+)?(?:\S+\s+)?([A-Za-z0-9_.\/-]+)(?:\[\d+\])?:\s*(.*)$/s', $text, $m3164) === 1) {
+        } elseif (preg_match('/^(?:[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+)?(?:\S+\s+)?([A-Za-z0-9_.\/%-]+)(?:\[\d+\])?:\s*(.*)$/s', $text, $m3164) === 1) {
             $program = $m3164[1];
             $message = trim($m3164[2]);
         }
+
+        $programCut = self::utf8ByteCut($program, 32);
+        $tagCut = self::utf8ByteCut($program, 10);
+        $messageCut = self::utf8ByteCut($message, 1024);
 
         return [
             'source_ip' => $sourceIp,
             'facility' => $facility,
             'severity' => $severity,
-            'program' => substr($program, 0, 32),
-            'message' => substr($message, 0, 1024),
-            'trigger_modules' => self::classifySyslogTriggers($message),
+            'facility_name' => self::facilityName($facility),
+            'severity_name' => self::severityName($severity),
+            'program' => $programCut,
+            'tag' => $tagCut,
+            'message' => $messageCut,
+            // Classify across both program (e.g. Cisco `%LINK-3-UPDOWN`) and message body
+            'trigger_modules' => self::classifySyslogTriggers($program . ' ' . $message),
         ];
     }
 
@@ -157,5 +221,14 @@ final class EventParser
         }
 
         return array_values(array_unique($triggers));
+    }
+
+    private static function utf8ByteCut(string $value, int $maxBytes): string
+    {
+        if (function_exists('mb_strcut')) {
+            return mb_strcut($value, 0, $maxBytes, 'UTF-8');
+        }
+
+        return substr($value, 0, $maxBytes);
     }
 }

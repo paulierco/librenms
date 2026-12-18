@@ -114,23 +114,51 @@
             document.getElementById('page-graph')?.timeSeriesGraph?.refresh();
         }
         (function () {
-            if (window.__lnmsVmFetchHooked) return;
-            window.__lnmsVmFetchHooked = true;
-            const origFetch = window.fetch.bind(window);
-            window.fetch = function (input, init) {
-                const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-                return origFetch(input, init).then(function (resp) {
+            function updateActiveBackend(backend) {
+                const el = document.getElementById('graph-active-backend');
+                if (!el || !backend) return;
+                const normalized = String(backend).toLowerCase();
+                el.textContent = normalized === 'victoriametrics' ? 'VictoriaMetrics' : 'RRD';
+                el.style.color = normalized === 'victoriametrics' ? '#16a34a' : '';
+            }
+
+            function readHeader(headers, name) {
+                if (!headers) return null;
+                if (typeof headers.get === 'function') {
+                    return headers.get(name) || headers.get(name.toLowerCase());
+                }
+                return headers[name.toLowerCase()] || headers[name] || null;
+            }
+
+            function installAxiosHook() {
+                if (window.__lnmsVmAxiosHooked || !window.axios || !window.axios.interceptors) return;
+                window.__lnmsVmAxiosHooked = true;
+                window.axios.interceptors.response.use(function (resp) {
+                    const url = (resp && resp.config && resp.config.url) ? String(resp.config.url) : '';
                     if (url.indexOf('graph-data') !== -1) {
-                        const backend = resp.headers.get('X-Graph-Backend');
-                        const el = document.getElementById('graph-active-backend');
-                        if (el && backend) {
-                            el.textContent = backend === 'victoriametrics' ? 'VictoriaMetrics' : 'RRD';
-                            el.style.color = backend === 'victoriametrics' ? '#16a34a' : '';
-                        }
+                        updateActiveBackend(readHeader(resp.headers, 'X-Graph-Backend'));
                     }
                     return resp;
                 });
-            };
+            }
+
+            installAxiosHook();
+            document.addEventListener('alpine:init', installAxiosHook);
+            document.addEventListener('DOMContentLoaded', installAxiosHook);
+
+            if (!window.__lnmsVmFetchHooked && typeof window.fetch === 'function') {
+                window.__lnmsVmFetchHooked = true;
+                const origFetch = window.fetch.bind(window);
+                window.fetch = function (input, init) {
+                    const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+                    return origFetch(input, init).then(function (resp) {
+                        if (url.indexOf('graph-data') !== -1) {
+                            updateActiveBackend(readHeader(resp.headers, 'X-Graph-Backend'));
+                        }
+                        return resp;
+                    });
+                };
+            }
         })();
     @endif
 

@@ -13,6 +13,7 @@ use LibreNMS\Data\Source\Icmp\FpingResponse;
 use LibreNMS\Enum\AddressFamily;
 use LibreNMS\Enum\FpingExitCode;
 use LibreNMS\Enum\PollingMethodType;
+use LibreNMS\Polling\Method\Methods\IcmpPollingMethod;
 
 /**
  * Reads high-frequency reachability and RTT published to Redis by `misc/fast-ping`.
@@ -110,11 +111,8 @@ final class FastPingGate
             return false;
         }
 
-        $addressFamily = match ($icmpMethod->settings['ip_version'] ?? 'default') {
-            'ipv4' => AddressFamily::IPv4,
-            'ipv6' => AddressFamily::IPv6,
-            default => null,
-        };
+        $icmpPolling = new IcmpPollingMethod();
+        $addressFamily = $icmpPolling->resolveAddressFamily($device, $icmpPolling->config($device, $icmpMethod));
         $response = self::readFpingResponse($device, $now, $addressFamily);
 
         return $response instanceof FpingResponse && ! $response->isAlive();
@@ -193,11 +191,14 @@ final class FastPingGate
             }
         }
 
-        if ($recorded !== '') {
+        if ($recorded !== '' && filter_var($recorded, FILTER_VALIDATE_IP) !== false) {
+            $recordedBin = @inet_pton($recorded);
             $expected = trim($device->pollerTarget(), " \t\n\r\0\x0B[]");
-            if (filter_var($expected, FILTER_VALIDATE_IP) !== false && filter_var($recorded, FILTER_VALIDATE_IP) !== false) {
+            if (filter_var($expected, FILTER_VALIDATE_IP) === false && ! empty($device->ip)) {
+                $expected = trim((string) $device->ip, " \t\n\r\0\x0B[]");
+            }
+            if (filter_var($expected, FILTER_VALIDATE_IP) !== false) {
                 $expectedBin = @inet_pton($expected);
-                $recordedBin = @inet_pton($recorded);
                 if ($expectedBin !== false && $recordedBin !== false && $expectedBin !== $recordedBin) {
                     return false;
                 }

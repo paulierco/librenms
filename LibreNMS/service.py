@@ -137,9 +137,10 @@ class ServiceConfig(DBConfig):
             "DISPATCHER_MEMORY_PRESSURE_PERCENT",
             ServiceConfig.memory_pressure_percent,
         )
-        self.poller_renew_locks = os.getenv(
-            "DISPATCHER_RENEW_LOCKS",
-            os.getenv("LIBRENMS_POLLER_RENEW_LOCKS", ServiceConfig.poller_renew_locks),
+        self.poller_renew_locks = (
+            os.getenv("DISPATCHER_RENEW_LOCKS")
+            or os.getenv("LIBRENMS_POLLER_RENEW_LOCKS")
+            or ServiceConfig.poller_renew_locks
         )
 
         self.master_timeout = config.get(

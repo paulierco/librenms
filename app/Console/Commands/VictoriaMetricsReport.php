@@ -44,6 +44,13 @@ class VictoriaMetricsReport extends LnmsCommand
             return self::INVALID;
         }
 
+        $queryError = VictoriaMetricsAnalytics::lastError();
+        if ($queryError !== null) {
+            $this->error($queryError);
+
+            return self::FAILURE;
+        }
+
         if ((bool) $this->option('json')) {
             $this->line((string) json_encode([
                 'report' => $type,

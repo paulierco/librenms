@@ -81,5 +81,21 @@ final class VictoriaMetricsAnalyticsTest extends TestCase
         LibrenmsConfig::set('victoriametrics.enable', false);
 
         $this->assertSame([], VictoriaMetricsAnalytics::topTraffic('24h', 10));
+        $this->assertNotNull(VictoriaMetricsAnalytics::lastError());
+    }
+
+    public function test_zero_window_rejected_and_url_resolution_prefers_victoriametrics_url(): void
+    {
+        $this->assertSame('24h', VictoriaMetricsAnalytics::sanitizeWindow('0h'));
+        $this->assertSame('24h', VictoriaMetricsAnalytics::sanitizeWindow('00m'));
+
+        LibrenmsConfig::set('victoriametrics.url', 'https://vm.corp.example:8428/');
+        LibrenmsConfig::set('victoriametrics.host', '');
+        $this->assertSame('https://vm.corp.example:8428', VictoriaMetricsAnalytics::resolveBaseUrl());
+
+        LibrenmsConfig::set('victoriametrics.url', 'http://127.0.0.1:8428');
+        LibrenmsConfig::set('victoriametrics.host', '10.0.0.50');
+        LibrenmsConfig::set('victoriametrics.port', 9428);
+        $this->assertSame('http://10.0.0.50:9428', VictoriaMetricsAnalytics::resolveBaseUrl());
     }
 }

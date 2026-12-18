@@ -29,7 +29,23 @@ final class FastPoller
 
     public static function isEnabled(): bool
     {
-        return (bool) LibrenmsConfig::get('fast_poller.enable', false);
+        if (! (bool) LibrenmsConfig::get('fast_poller.enable', false)) {
+            return false;
+        }
+
+        // Never skip PHP polling when a non-RRD/VictoriaMetrics datastore (InfluxDB, Graphite, OpenTSDB, Prometheus, Kafka) is enabled
+        if (
+            LibrenmsConfig::get('influxdb.enable', false)
+            || LibrenmsConfig::get('influxdbv2.enable', false)
+            || LibrenmsConfig::get('graphite.enable', false)
+            || LibrenmsConfig::get('opentsdb.enable', false)
+            || LibrenmsConfig::get('prometheus.enable', false)
+            || LibrenmsConfig::get('kafka.enable', false)
+        ) {
+            return false;
+        }
+
+        return true;
     }
 
     /**
@@ -121,6 +137,11 @@ final class FastPoller
      */
     public static function requiresPhpPorts(array $device): bool
     {
+        $assoc = (string) ($device['port_association_mode'] ?? '');
+        if ($assoc !== '' && $assoc !== '1' && strcasecmp($assoc, 'ifIndex') !== 0) {
+            return true;
+        }
+
         $os = (string) ($device['os'] ?? '');
         if ($os === 'f5' || $os === 'exalink-fusion') {
             return true;

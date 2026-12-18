@@ -1034,7 +1034,7 @@ return [
         'fast_poller' => [
             'enable' => [
                 'description' => 'Enable Fast Poller integration',
-                'help' => 'Enable coordination with the optional librenms-fast-poller Python sidecar daemon (misc/fast-poller-py).',
+                'help' => 'Enable coordination with the optional pure-PHP librenms-fast-poller sidecar daemon (./lnms fast-poller:run).',
             ],
             'skip_php_ports' => [
                 'description' => 'Skip PHP ports polling when handled by Fast Poller',
@@ -1066,7 +1066,7 @@ return [
             ],
             'redis_prefix' => [
                 'description' => 'Sidecar Redis key prefix',
-                'help' => 'Must match [redis].key_prefix in librenms-fast-poller config.toml (default: librenms:fastpoller).',
+                'help' => 'Redis key prefix shared between LibreNMS and ./lnms fast-poller:run (default: librenms:fastpoller).',
             ],
             'use_db_fallback' => [
                 'description' => 'Use MariaDB ports.poll_time fallback when Redis is unavailable',
@@ -1100,7 +1100,7 @@ return [
         'fast_ping' => [
             'enable' => [
                 'description' => 'Enable Fast Ping daemon integration',
-                'help' => 'Read high-frequency ICMP reachability and RTT from Redis published by misc/fast-ping-py instead of spawning fping. Automatically falls back to fping if stale.',
+                'help' => 'Read high-frequency ICMP reachability and RTT from Redis published by ./lnms fast-ping:run instead of spawning fping. Automatically falls back to fping if stale.',
             ],
             'skip_snmp_when_down' => [
                 'description' => 'Skip SNMP probe when fast-ping marks device down',
@@ -1112,7 +1112,7 @@ return [
             ],
             'redis_prefix' => [
                 'description' => 'Fast Ping Redis key prefix',
-                'help' => 'Must match [redis].key_prefix in librenms-fast-ping config.toml (default: librenms:fastping).',
+                'help' => 'Redis key prefix shared between LibreNMS and ./lnms fast-ping:run (default: librenms:fastping).',
             ],
             'interval_secs' => [
                 'description' => 'Fast Ping sweep interval',

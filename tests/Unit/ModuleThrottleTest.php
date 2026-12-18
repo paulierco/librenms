@@ -100,4 +100,36 @@ final class ModuleThrottleTest extends TestCase
 
         $this->assertFalse(ModuleThrottle::shouldSkip(5, 'vlans', false, 1000));
     }
+
+    public function test_default_intervals_exclude_graph_and_rrd_modules_and_disabled_trigger_is_noop(): void
+    {
+        $this->assertArrayNotHasKey('os', ModuleThrottle::DEFAULT_INTERVALS);
+        $this->assertArrayNotHasKey('hr-mib', ModuleThrottle::DEFAULT_INTERVALS);
+        $this->assertArrayNotHasKey('ports-poe', ModuleThrottle::DEFAULT_INTERVALS);
+
+        LibrenmsConfig::set('poller_module_throttle.enable', false);
+        $writes = 0;
+        ModuleThrottle::setTestHooks(null, static function () use (&$writes): void {
+            $writes++;
+        });
+        ModuleThrottle::triggerDeviceRefresh(12, 1000);
+        $this->assertSame(0, $writes);
+
+        // Same-second forceTs == lastTs must not re-poll infinitely
+        LibrenmsConfig::set('poller_module_throttle.enable', true);
+        LibrenmsConfig::set('poller_module_throttle.intervals', ['vlans' => 1800]);
+        /** @var array<string, array<string, string>> $store */
+        $store = [];
+        ModuleThrottle::setTestHooks(
+            static function (string $k, string $f) use (&$store): mixed {
+                return $store[$k][$f] ?? null;
+            },
+            static function (string $k, string $f, string $v) use (&$store): void {
+                $store[$k][$f] = $v;
+            },
+        );
+        ModuleThrottle::triggerDeviceRefresh(12, 1000);
+        ModuleThrottle::recordPolled(12, 'vlans', 1000);
+        $this->assertTrue(ModuleThrottle::shouldSkip(12, 'vlans', false, 1300));
+    }
 }
