@@ -227,8 +227,8 @@ final class AsyncEventReceiver
 
             $this->ipToDeviceId = $map;
             $this->deviceCommunity = $communities;
-        } catch (\Throwable $e) {
-            fwrite(STDERR, 'WARN fast-events device IP map refresh failed: ' . $e->getMessage() . "\n");
+        } catch (\Throwable $throwable) {
+            fwrite(STDERR, 'WARN fast-events device IP map refresh failed: ' . $throwable->getMessage() . "\n");
         }
         $this->lastDeviceMapRefresh = microtime(true);
     }

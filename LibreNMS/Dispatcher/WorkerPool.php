@@ -167,9 +167,7 @@ final class WorkerPool
         $now = microtime(true);
         foreach ($this->active as &$job) {
             @proc_terminate($job['proc'], 15);
-            if ($job['killed_at'] === null) {
-                $job['killed_at'] = $now;
-            }
+            $job['killed_at'] ??= $now;
         }
         unset($job);
     }

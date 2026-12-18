@@ -142,7 +142,7 @@ class Sensors implements Module, RemovesMethodData, SupportsSubmodules
      */
     public function poll(OS $os, WriteInterface $datastore): void
     {
-        $hasCustomSensorPoller = (new \ReflectionMethod($os, 'pollSensors'))->getDeclaringClass()->getName() !== OS::class;
+        $hasCustomSensorPoller = new \ReflectionMethod($os, 'pollSensors')->getDeclaringClass()->getName() !== OS::class;
         if (! $hasCustomSensorPoller && $this->types === null && FastPoller::shouldSkipPhpSensors($os->getDeviceId())) {
             Log::info('Skipping PHP sensors polling: freshly handled by fast-poller');
 

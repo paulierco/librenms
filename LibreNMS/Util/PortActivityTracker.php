@@ -136,8 +136,8 @@ final class PortActivityTracker
                     ['device_id', 'last_oper_status', 'last_up_at', 'last_traffic_at', 'state_changes', 'updated_at'],
                 );
             }
-        } catch (\Throwable $e) {
-            Log::debug('PortActivityTracker::recordPortActivity failed: ' . $e->getMessage());
+        } catch (\Throwable $throwable) {
+            Log::debug('PortActivityTracker::recordPortActivity failed: ' . $throwable->getMessage());
         }
     }
 
@@ -253,8 +253,8 @@ final class PortActivityTracker
                     DB::table('mac_port_history')->insert($chunk);
                 }
             }
-        } catch (\Throwable $e) {
-            Log::debug('PortActivityTracker::recordMacObservations failed: ' . $e->getMessage());
+        } catch (\Throwable $throwable) {
+            Log::debug('PortActivityTracker::recordMacObservations failed: ' . $throwable->getMessage());
         }
     }
 

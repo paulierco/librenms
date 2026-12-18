@@ -534,7 +534,7 @@ LUA;
                 CURLOPT_TIMEOUT => $timeoutSec,
             ]);
             $respBody = curl_exec($ch);
-            $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
             if ($respBody !== false && $code >= 200 && $code < 300) {
                 $written += count($chunk);
             } else {

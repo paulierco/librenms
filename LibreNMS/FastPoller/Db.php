@@ -7,13 +7,13 @@ namespace LibreNMS\FastPoller;
 final class Db
 {
     public \PDO $pdo;
-    private string $dsn = '';
-    private string $dbUser = '';
-    private string $dbPass = '';
+    private string $dsn;
+    private readonly string $dbUser;
+    private readonly string $dbPass;
     private string $appKeyRaw = '';
-    public bool $hasPollingMethodsSecrets = false;
-    public bool $hasLegacySnmpCols = false;
-    public bool $hasMempoolPollingMethod = false;
+    public bool $hasPollingMethodsSecrets;
+    public bool $hasLegacySnmpCols;
+    public bool $hasMempoolPollingMethod;
 
     public function __construct(string $mysqlUrl, string $appKey = '')
     {
@@ -265,7 +265,7 @@ final class Db
                 $portAssoc = (string) ($settings['port_association_mode'] ?? 'ifIndex');
                 $portsEligible = $bulkEnabled
                     && ($portAssoc === '' || $portAssoc === '1' || strcasecmp($portAssoc, 'ifIndex') === 0)
-                    && ! self::requiresPhpPortsFast($osName, $hardware);
+                    && ! self::requiresPhpPortsFast($osName);
 
                 $devices[$did] = [
                     'device_id' => $did,
@@ -333,7 +333,7 @@ final class Db
                     'version' => $isV3 ? 3 : ((($r['snmpver'] ?? 'v2c') === 'v1') ? 1 : 2),
                     'community' => (string) ($r['community'] ?? 'public'),
                     'v3' => $v3Creds,
-                    'ports_eligible' => ! self::requiresPhpPortsFast($osName, $hardware),
+                    'ports_eligible' => ! self::requiresPhpPortsFast($osName),
                     'ports' => [],
                     'processors' => [],
                     'processors_complete' => true,
@@ -589,7 +589,7 @@ final class Db
         return $devices;
     }
 
-    private static function requiresPhpPortsFast(string $os, string $hardware): bool
+    private static function requiresPhpPortsFast(string $os): bool
     {
         if ($os === 'f5' || $os === 'exalink-fusion') {
             return true;
@@ -750,11 +750,11 @@ final class Db
                         $this->pdo->commit();
 
                         return $eligibleCount;
-                    } catch (\Throwable $e) {
+                    } catch (\Throwable $throwable) {
                         if ($this->pdo->inTransaction()) {
                             $this->pdo->rollBack();
                         }
-                        throw $e;
+                        throw $throwable;
                     }
                 });
             }

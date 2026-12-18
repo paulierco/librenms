@@ -194,8 +194,8 @@ final class VictoriaMetricsAnalytics
             }
 
             return $parsed;
-        } catch (\Throwable $e) {
-            self::$lastError = 'VictoriaMetrics query error: ' . $e->getMessage();
+        } catch (\Throwable $throwable) {
+            self::$lastError = 'VictoriaMetrics query error: ' . $throwable->getMessage();
 
             return [];
         }

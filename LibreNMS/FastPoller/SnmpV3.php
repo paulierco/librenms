@@ -16,9 +16,7 @@ final class SnmpV3
 
     private static function nextSalt(): int
     {
-        if (self::$saltCounter === null) {
-            self::$saltCounter = random_int(1, 0x7FFFFFFF);
-        }
+        self::$saltCounter ??= random_int(1, 0x7FFFFFFF);
 
         return self::$saltCounter++;
     }

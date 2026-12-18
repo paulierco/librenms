@@ -34,18 +34,7 @@ final class FastPoller
         }
 
         // Never skip PHP polling when a non-RRD/VictoriaMetrics datastore (InfluxDB, Graphite, OpenTSDB, Prometheus, Kafka) is enabled
-        if (
-            LibrenmsConfig::get('influxdb.enable', false)
-            || LibrenmsConfig::get('influxdbv2.enable', false)
-            || LibrenmsConfig::get('graphite.enable', false)
-            || LibrenmsConfig::get('opentsdb.enable', false)
-            || LibrenmsConfig::get('prometheus.enable', false)
-            || LibrenmsConfig::get('kafka.enable', false)
-        ) {
-            return false;
-        }
-
-        return true;
+        return ! (LibrenmsConfig::get('influxdb.enable', false) || LibrenmsConfig::get('influxdbv2.enable', false) || LibrenmsConfig::get('graphite.enable', false) || LibrenmsConfig::get('opentsdb.enable', false) || LibrenmsConfig::get('prometheus.enable', false) || LibrenmsConfig::get('kafka.enable', false));
     }
 
     /**

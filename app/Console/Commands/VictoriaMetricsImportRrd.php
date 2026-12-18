@@ -472,9 +472,9 @@ class VictoriaMetricsImportRrd extends LnmsCommand
                 $errors++;
                 $this->warn(sprintf('VictoriaMetrics write failed (HTTP %d): %s', $resp->status(), substr($resp->body(), 0, 200)));
             }
-        } catch (\Throwable $e) {
+        } catch (\Throwable $throwable) {
             $errors++;
-            $this->warn('VictoriaMetrics write error: ' . $e->getMessage());
+            $this->warn('VictoriaMetrics write error: ' . $throwable->getMessage());
         }
     }
 

@@ -53,8 +53,8 @@ final class FastPollerRunner
             $t0 = microtime(true);
             try {
                 $devices = $db->loadInventory($pollerGroups);
-            } catch (\Throwable $e) {
-                fwrite(STDERR, 'WARN inventory load failed: ' . $e->getMessage() . "\n");
+            } catch (\Throwable $throwable) {
+                fwrite(STDERR, 'WARN inventory load failed: ' . $throwable->getMessage() . "\n");
 
                 return false;
             }
