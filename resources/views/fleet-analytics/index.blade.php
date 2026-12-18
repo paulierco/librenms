@@ -1,13 +1,13 @@
 @extends('layouts.librenmsv1')
 
-@section('title', __('Fleet Analytics & Switch Port Mapper'))
+@section('title', __('Analytics & Port Mapper'))
 
 @section('content')
 <div class="container-fluid">
     <div class="row">
         <div class="col-md-12">
             <h3 style="margin-top: 0;">
-                <i class="fa fa-sitemap fa-fw" aria-hidden="true"></i> {{ __('Fleet Analytics & Switch Port Mapper') }}
+                <i class="fa fa-sitemap fa-fw" aria-hidden="true"></i> {{ __('Analytics & Port Mapper') }}
             </h3>
 
             <ul class="nav nav-tabs" style="margin-bottom: 15px;">
