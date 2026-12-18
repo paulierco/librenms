@@ -435,6 +435,33 @@ class VictoriaMetricsGraph
             ];
         }
 
+        $deviceSensorUnits = [
+            'device_temperature' => ['temperature', '°C', 'Temperature'],
+            'device_fanspeed' => ['fanspeed', 'RPM', 'Fanspeed'],
+            'device_voltage' => ['voltage', 'V', 'Voltage'],
+            'device_dbm' => ['dbm', 'dBm', 'dBm'],
+            'device_power' => ['power', 'W', 'Power'],
+            'device_current' => ['current', 'A', 'Current'],
+            'device_humidity' => ['humidity', '%', 'Humidity'],
+            'device_load' => ['load', '%', 'Load'],
+            'device_frequency' => ['frequency', 'Hz', 'Frequency'],
+            'device_signal' => ['signal', 'dBm', 'Signal'],
+            'device_snr' => ['snr', 'dB', 'SNR'],
+        ];
+        if (isset($deviceSensorUnits[$fullType]) && $device instanceof Device && $host !== null) {
+            [$sCls, $sUnit, $sTitle] = $deviceSensorUnits[$fullType];
+            $promql = "sensor_sensor{hostname=\"{$host}\",sensor_class=\"{$sCls}\"} or sensor_sensor{hostname=\"{$host}\",class=\"{$sCls}\"} or ipmi_sensor{hostname=\"{$host}\",sensor_class=\"{$sCls}\"}";
+
+            return [
+                'title' => $sTitle . ' (VictoriaMetrics)',
+                'unit' => $sUnit,
+                'auth_model' => $device,
+                'queries' => [
+                    ['label' => $sTitle, 'color' => '#cc0000', 'promql' => $promql],
+                ],
+            ];
+        }
+
         if (str_starts_with($fullType, 'sensor_')) {
             $sensorId = ($params->id ?? 0) > 0 ? $params->id : null;
             $sensor = $sensorId !== null ? Sensor::with('device')->find($sensorId) : null;
