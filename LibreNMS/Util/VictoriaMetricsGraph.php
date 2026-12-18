@@ -160,6 +160,8 @@ class VictoriaMetricsGraph
             $spec['limit_high'] ?? null,
             $spec['limit_low'] ?? null,
             $spec['percentiles'] ?? false,
+            (float) $start,
+            (float) $end,
         );
 
         return new GraphImage(ImageFormat::Svg, $spec['title'], $svg);
@@ -500,6 +502,8 @@ class VictoriaMetricsGraph
         ?float $limitHigh = null,
         ?float $limitLow = null,
         bool $showPercentiles = false,
+        ?float $windowStart = null,
+        ?float $windowEnd = null,
     ): string {
         $bg = $dark ? '#121933' : '#ffffff';
         $fg = $dark ? '#e6ecff' : '#1e293b';
@@ -557,6 +561,10 @@ class VictoriaMetricsGraph
         if ($maxV <= $minV) {
             $pad = max(1.0, abs($minV) * 0.1);
             $maxV = $minV + $pad;
+        }
+        if ($windowStart !== null && $windowEnd !== null && $windowEnd > $windowStart) {
+            $minT = $windowStart;
+            $maxT = $windowEnd;
         }
         $spanV = $maxV - $minV;
         $spanT = ($maxT > $minT) ? ($maxT - $minT) : 1.0;
