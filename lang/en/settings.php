@@ -1763,8 +1763,13 @@ return [
                 'help' => 'Redis key prefix used to store per-device module last-polled timestamps.',
             ],
             'intervals' => [
-                'description' => 'Per-module poll intervals (seconds)',
-                'help' => 'Map of poller module names to minimum poll intervals in seconds (e.g. vlans => 1800, stp => 1800, arp-table => 900).',
+                'vlans' => ['description' => 'VLANs poll interval'],
+                'stp' => ['description' => 'STP poll interval'],
+                'arp-table' => ['description' => 'ARP table poll interval'],
+                'fdb-table' => ['description' => 'FDB table poll interval'],
+                'entity-physical' => ['description' => 'Entity Physical poll interval'],
+                'entity-state' => ['description' => 'Entity State poll interval'],
+                'packages' => ['description' => 'Packages poll interval'],
             ],
         ],
         'poller_modules' => [

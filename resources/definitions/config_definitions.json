@@ -6011,24 +6011,61 @@
             "default": "librenms:module_throttle",
             "type": "text"
         },
-        "poller_module_throttle.intervals": {
+        "poller_module_throttle.intervals.vlans": {
             "order": 2,
             "group": "poller",
             "section": "poller_module_throttle",
-            "default": {
-                "vlans": 1800,
-                "stp": 1800,
-                "arp-table": 900,
-                "fdb-table": 900,
-                "entity-physical": 3600,
-                "entity-state": 1800,
-                "packages": 3600
-            },
-            "type": "key-value",
-            "value": {
-                "type": "integer",
-                "units": "seconds"
-            }
+            "default": 1800,
+            "type": "integer",
+            "units": "seconds"
+        },
+        "poller_module_throttle.intervals.stp": {
+            "order": 3,
+            "group": "poller",
+            "section": "poller_module_throttle",
+            "default": 1800,
+            "type": "integer",
+            "units": "seconds"
+        },
+        "poller_module_throttle.intervals.arp-table": {
+            "order": 4,
+            "group": "poller",
+            "section": "poller_module_throttle",
+            "default": 900,
+            "type": "integer",
+            "units": "seconds"
+        },
+        "poller_module_throttle.intervals.fdb-table": {
+            "order": 5,
+            "group": "poller",
+            "section": "poller_module_throttle",
+            "default": 900,
+            "type": "integer",
+            "units": "seconds"
+        },
+        "poller_module_throttle.intervals.entity-physical": {
+            "order": 6,
+            "group": "poller",
+            "section": "poller_module_throttle",
+            "default": 3600,
+            "type": "integer",
+            "units": "seconds"
+        },
+        "poller_module_throttle.intervals.entity-state": {
+            "order": 7,
+            "group": "poller",
+            "section": "poller_module_throttle",
+            "default": 1800,
+            "type": "integer",
+            "units": "seconds"
+        },
+        "poller_module_throttle.intervals.packages": {
+            "order": 8,
+            "group": "poller",
+            "section": "poller_module_throttle",
+            "default": 3600,
+            "type": "integer",
+            "units": "seconds"
         },
         "poller_modules.unix-agent": {
             "order": 420,
