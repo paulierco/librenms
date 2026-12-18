@@ -402,14 +402,26 @@ class VictoriaMetricsGraph
             ];
         }
 
-        if (($fullType === 'device_icmp_perf' || $fullType === 'device_ping_perf') && $device instanceof Device && $host !== null) {
+        if ($fullType === 'device_ping_perf' && $device instanceof Device && $host !== null) {
             return [
-                'title' => 'ICMP Latency (VictoriaMetrics)',
+                'title' => 'Ping Response (VictoriaMetrics)',
                 'unit' => 'ms',
                 'auth_model' => $device,
                 'percentiles' => true,
                 'queries' => [
                     ['label' => 'Milliseconds', 'color' => '#663399', 'promql' => "avg({__name__=~\"icmp[-_]perf_avg\",hostname=\"{$host}\"}) or avg(icmp_sla_rtt_avg{hostname=\"{$host}\"})"],
+                ],
+            ];
+        }
+
+        if ($fullType === 'device_icmp_perf' && $device instanceof Device && $host !== null) {
+            return [
+                'title' => 'ICMP Performance (VictoriaMetrics)',
+                'unit' => 'ms',
+                'auth_model' => $device,
+                'queries' => [
+                    ['label' => 'RTT', 'color' => '#333b42', 'promql' => "avg({__name__=~\"icmp[-_]perf_avg\",hostname=\"{$host}\"}) or avg(icmp_sla_rtt_avg{hostname=\"{$host}\"})"],
+                    ['label' => 'Loss', 'color' => '#cc2200', 'promql' => "avg({__name__=~\"icmp[-_]perf_loss\",hostname=\"{$host}\"}) or avg(icmp_sla_loss_pct{hostname=\"{$host}\"})"],
                 ],
             ];
         }
