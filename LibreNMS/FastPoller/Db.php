@@ -1125,13 +1125,13 @@ final class Db
                         $u['out_err_rate'] ?? -1
                     );
                 }
-                // Preserve existing optional rates when counter wrapped or was absent (-1) instead of wiping to NULL
+                // Explicitly mark unavailable/wrapped optional rates (-1) as NULL instead of leaving stale rates frozen
                 $sql = 'UPDATE ports p INNER JOIN (' . implode(' UNION ALL ', $union) . ') v ON p.port_id = v.port_id '
                      . 'SET p.ifInOctets_rate = v.ifInOctets_rate, p.ifOutOctets_rate = v.ifOutOctets_rate, '
-                     . 'p.ifInUcastPkts_rate = IF(v.ifInUcastPkts_rate >= 0, v.ifInUcastPkts_rate, p.ifInUcastPkts_rate), '
-                     . 'p.ifOutUcastPkts_rate = IF(v.ifOutUcastPkts_rate >= 0, v.ifOutUcastPkts_rate, p.ifOutUcastPkts_rate), '
-                     . 'p.ifInErrors_rate = IF(v.ifInErrors_rate >= 0, v.ifInErrors_rate, p.ifInErrors_rate), '
-                     . 'p.ifOutErrors_rate = IF(v.ifOutErrors_rate >= 0, v.ifOutErrors_rate, p.ifOutErrors_rate) '
+                     . 'p.ifInUcastPkts_rate = IF(v.ifInUcastPkts_rate >= 0, v.ifInUcastPkts_rate, NULL), '
+                     . 'p.ifOutUcastPkts_rate = IF(v.ifOutUcastPkts_rate >= 0, v.ifOutUcastPkts_rate, NULL), '
+                     . 'p.ifInErrors_rate = IF(v.ifInErrors_rate >= 0, v.ifInErrors_rate, NULL), '
+                     . 'p.ifOutErrors_rate = IF(v.ifOutErrors_rate >= 0, v.ifOutErrors_rate, NULL) '
                      . 'WHERE p.deleted = 0 AND p.disabled = 0';
                 $stmt = $this->pdo->prepare($sql);
                 $stmt->execute($params);

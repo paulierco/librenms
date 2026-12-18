@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace LibreNMS\Tests\Unit;
 
+use App\Console\Commands\FastPollerRun;
 use App\Facades\LibrenmsConfig;
+use LibreNMS\FastPoller\Config;
 use LibreNMS\Tests\TestCase;
 use LibreNMS\Util\FastPoller;
 
@@ -52,65 +54,24 @@ final class FastPollerTest extends TestCase
         $this->assertSame('librenms:fastpoller:device:42:ports:ts', $seenKey);
     }
 
-    public function testStaleRedisHeartbeatFallsBackToPhpPorts(): void
+    public function testStaleOrMissingRedisHeartbeatFallsBackToPhpPorts(): void
     {
         LibrenmsConfig::set('fast_poller.enable', true);
         LibrenmsConfig::set('fast_poller.skip_php_ports', true);
         LibrenmsConfig::set('fast_poller.stale_seconds', 180);
-        LibrenmsConfig::set('fast_poller.use_db_fallback', false);
 
         $now = 1_750_000_000;
         FastPoller::setTestReaders(fn (): string => (string) ($now - 300));
-
         $this->assertFalse(FastPoller::shouldSkipPhpPorts(42, $now));
-    }
 
-    public function testDbFallbackUsedOnlyWhenEnabled(): void
-    {
-        LibrenmsConfig::set('fast_poller.enable', true);
-        LibrenmsConfig::set('fast_poller.skip_php_ports', true);
-        LibrenmsConfig::set('fast_poller.stale_seconds', 180);
-        LibrenmsConfig::set('fast_poller.use_db_fallback', true);
-
-        $now = 1_750_000_000;
-        // When Redis is unreachable (null ports_php_sync), DB fallback must NOT suppress PHP
-        FastPoller::setTestReaders(
-            fn (): null => null,
-            fn (int $deviceId): ?int => $deviceId === 99 ? ($now - 20) : null
-        );
-        $this->assertFalse(FastPoller::shouldSkipPhpPorts(99, $now));
-
-        // When an older ports_php_sync baseline is present in Redis and DB poll_time is strictly newer, DB fallback applies
-        FastPoller::setTestReaders(
-            fn (string $key, string $field): ?string => str_ends_with($key, ':ports_php_sync') ? (string) ($now - 120) : null,
-            fn (int $deviceId): ?int => $deviceId === 99 ? ($now - 20) : null
-        );
-
-        $this->assertTrue(FastPoller::shouldSkipPhpPorts(99, $now));
-        $this->assertFalse(FastPoller::shouldSkipPhpPorts(100, $now));
-    }
-
-    public function testDbFallbackIgnoresOwnPhpPortsSyncTimestamp(): void
-    {
-        LibrenmsConfig::set('fast_poller.enable', true);
-        LibrenmsConfig::set('fast_poller.skip_php_ports', true);
-        LibrenmsConfig::set('fast_poller.stale_seconds', 180);
-        LibrenmsConfig::set('fast_poller.use_db_fallback', true);
-
-        $now = 1_750_000_000;
-        FastPoller::setTestReaders(
-            fn (string $key, string $field): ?string => str_ends_with($key, ':ports_php_sync') ? (string) ($now - 20) : null,
-            fn (int $deviceId): ?int => $deviceId === 99 ? ($now - 20) : null
-        );
-
-        // Sidecar is stopped: DB poll_time matches PHP's own sync write, so PHP ports must still run
-        $this->assertFalse(FastPoller::shouldSkipPhpPorts(99, $now));
+        // Missing/unavailable Redis heartbeat must always fail safe back to standard PHP polling
+        FastPoller::setTestReaders(fn (): null => null);
+        $this->assertFalse(FastPoller::shouldSkipPhpPorts(42, $now));
 
         // Even with full_php_ports_interval=0, markPhpPortsSynced still writes a guard marker
         LibrenmsConfig::set('fast_poller.full_php_ports_interval', 0);
         $writtenKey = null;
         FastPoller::setTestReaders(
-            null,
             null,
             function (string $key, string $field, string $value, int $ttl) use (&$writtenKey): void {
                 $writtenKey = "$key:$field:$ttl";
@@ -118,23 +79,6 @@ final class FastPollerTest extends TestCase
         );
         FastPoller::markPhpPortsSynced(99, $now);
         $this->assertSame('librenms:fastpoller:device:99:ports_php_sync:ts:360', $writtenKey);
-    }
-
-    public function testDbFallbackRespectsFreshRedisFailureMarker(): void
-    {
-        LibrenmsConfig::set('fast_poller.enable', true);
-        LibrenmsConfig::set('fast_poller.skip_php_ports', true);
-        LibrenmsConfig::set('fast_poller.stale_seconds', 180);
-        LibrenmsConfig::set('fast_poller.use_db_fallback', true);
-
-        $now = 1_750_000_000;
-        FastPoller::setTestReaders(
-            fn (string $key, string $field): ?string => $field === 'fail_ts' ? (string) ($now - 10) : null,
-            fn (int $deviceId): ?int => $deviceId === 99 ? ($now - 20) : null
-        );
-
-        // Recent SQL timestamp must NOT override a fresh Redis failure marker
-        $this->assertFalse(FastPoller::shouldSkipPhpPorts(99, $now));
     }
 
     public function testTimestampFreshnessBounds(): void
@@ -211,7 +155,6 @@ final class FastPollerTest extends TestCase
             function (string $key, string $field) use (&$store): ?string {
                 return $store["$key:$field"] ?? null;
             },
-            null,
             function (string $key, string $field, string $val, int $ttl) use (&$store, &$writes): void {
                 $store["$key:$field"] = $val;
                 $writes[] = [$key, $field, $val, $ttl];
@@ -257,5 +200,25 @@ final class FastPollerTest extends TestCase
         // Disabling RRD allows VictoriaMetrics-only FastPoller skip gate
         LibrenmsConfig::set('rrd.enable', false);
         $this->assertTrue(FastPoller::isEnabled());
+    }
+
+    public function testRenderRuntimeTomlEmitsRrdEnabledFlagSeparatelyFromRrdcached(): void
+    {
+        LibrenmsConfig::set('rrd.enable', true);
+        LibrenmsConfig::set('rrdcached', '');
+        LibrenmsConfig::set('victoriametrics.enable', true);
+        LibrenmsConfig::set('victoriametrics.url', 'http://127.0.0.1:8428');
+
+        $tomlPilot = FastPollerRun::renderRuntimeToml([0], 60, 128, false, true);
+        $cfgPilot = Config::fromToml($tomlPilot);
+        $this->assertFalse($cfgPilot->get('rrdcached', 'enabled'));
+        $this->assertTrue($cfgPilot->get('rrdcached', 'rrd_enabled'));
+        $this->assertFalse($cfgPilot->get('redis', 'enabled'));
+
+        LibrenmsConfig::set('rrd.enable', false);
+        $tomlVmOnly = FastPollerRun::renderRuntimeToml([0], 60, 128, false, true);
+        $cfgVmOnly = Config::fromToml($tomlVmOnly);
+        $this->assertFalse($cfgVmOnly->get('rrdcached', 'enabled'));
+        $this->assertFalse($cfgVmOnly->get('rrdcached', 'rrd_enabled'));
     }
 }

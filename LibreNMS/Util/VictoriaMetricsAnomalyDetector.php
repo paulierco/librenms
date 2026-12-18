@@ -15,9 +15,29 @@ final class VictoriaMetricsAnomalyDetector
 {
     private static ?string $lastError = null;
 
+    /** @var array{status: string, current_series: int, evaluated_series: int, missing_baseline_series: int} */
+    private static array $lastMeta = [
+        'status' => 'ok',
+        'current_series' => 0,
+        'evaluated_series' => 0,
+        'missing_baseline_series' => 0,
+    ];
+
     public static function lastError(): ?string
     {
         return self::$lastError;
+    }
+
+    /**
+     * Metadata from the most recent anomaly detection call so callers can distinguish
+     * a clean evaluated run (`status: 'ok'`), missing/insufficient baseline history
+     * (`status: 'insufficient_data'`), and backend query failures (`status: 'error'`).
+     *
+     * @return array{status: string, current_series: int, evaluated_series: int, missing_baseline_series: int}
+     */
+    public static function lastMeta(): array
+    {
+        return self::$lastMeta;
     }
 
     public static function computeZScore(float $current, float $mean, float $stddev): float
@@ -149,6 +169,12 @@ final class VictoriaMetricsAnomalyDetector
         bool $compositeCpuKey = false,
     ): array {
         self::$lastError = null;
+        self::$lastMeta = [
+            'status' => 'insufficient_data',
+            'current_series' => 0,
+            'evaluated_series' => 0,
+            'missing_baseline_series' => 0,
+        ];
         $selectors = VictoriaMetricsAnalytics::chunkHostnameSelectors($allowedHostnames);
         if ($selectors === []) {
             return [];
@@ -156,8 +182,12 @@ final class VictoriaMetricsAnomalyDetector
 
         $k = max(1, min(500, $limit));
         $all = [];
+        $totalCurrent = 0;
+        $totalEvaluated = 0;
+        $totalMissing = 0;
+
         foreach ($selectors as $sel) {
-            $chunkAnomalies = self::evaluateAnomalies(
+            $chunk = self::evaluateAnomalies(
                 $buildExpr($sel),
                 $window,
                 $zThreshold,
@@ -168,10 +198,27 @@ final class VictoriaMetricsAnomalyDetector
                 $compositeCpuKey,
             );
             if (self::lastError() !== null) {
+                self::$lastMeta = [
+                    'status' => 'error',
+                    'current_series' => $totalCurrent,
+                    'evaluated_series' => $totalEvaluated,
+                    'missing_baseline_series' => $totalMissing,
+                ];
+
                 return [];
             }
-            array_push($all, ...$chunkAnomalies);
+            $totalCurrent += $chunk['current_series'];
+            $totalEvaluated += $chunk['evaluated_series'];
+            $totalMissing += $chunk['missing_baseline_series'];
+            array_push($all, ...$chunk['anomalies']);
         }
+
+        self::$lastMeta = [
+            'status' => $totalEvaluated > 0 ? 'ok' : 'insufficient_data',
+            'current_series' => $totalCurrent,
+            'evaluated_series' => $totalEvaluated,
+            'missing_baseline_series' => $totalMissing,
+        ];
 
         usort($all, static fn (array $a, array $b): int => abs($b['z_score']) <=> abs($a['z_score']));
 
@@ -180,7 +227,7 @@ final class VictoriaMetricsAnomalyDetector
 
     /**
      * @param  list<string>  $entityKeys
-     * @return list<array{hostname:string, entity:string, current:float, baseline_avg:float, z_score:float, direction:string, unit:string}>
+     * @return array{anomalies: list<array{hostname:string, entity:string, current:float, baseline_avg:float, z_score:float, direction:string, unit:string}>, current_series: int, evaluated_series: int, missing_baseline_series: int}
      */
     private static function evaluateAnomalies(
         string $currentExpr,
@@ -196,16 +243,22 @@ final class VictoriaMetricsAnomalyDetector
         $z = max(0.5, $zThreshold);
         $k = max(1, min(500, $limit));
         $step = self::baselineSubqueryStep($window);
+        $empty = [
+            'anomalies' => [],
+            'current_series' => 0,
+            'evaluated_series' => 0,
+            'missing_baseline_series' => 0,
+        ];
 
         $currentRows = VictoriaMetricsAnalytics::runInstantQuery($currentExpr);
         $err1 = VictoriaMetricsAnalytics::lastError();
         if ($err1 !== null) {
             self::$lastError = $err1;
 
-            return [];
+            return $empty;
         }
         if ($currentRows === []) {
-            return [];
+            return $empty;
         }
 
         // Shift baseline window by 10m so a live anomaly never contaminates its own baseline mean/stddev
@@ -214,7 +267,7 @@ final class VictoriaMetricsAnomalyDetector
         if ($err2 !== null) {
             self::$lastError = $err2;
 
-            return [];
+            return $empty;
         }
 
         $stdRows = VictoriaMetricsAnalytics::runInstantQuery(sprintf('stddev_over_time((%s)[%s:%s] offset 10m)', $currentExpr, $window, $step));
@@ -222,18 +275,22 @@ final class VictoriaMetricsAnomalyDetector
         if ($err3 !== null) {
             self::$lastError = $err3;
 
-            return [];
+            return $empty;
         }
 
         $meanMap = self::indexBySeriesKey($meanRows, $entityKeys, $compositeCpuKey);
         $stdMap = self::indexBySeriesKey($stdRows, $entityKeys, $compositeCpuKey);
 
         $anomalies = [];
+        $evaluatedSeries = 0;
+        $missingBaseline = 0;
         foreach ($currentRows as $row) {
             [$host, $entity, $key] = self::extractKey($row['metric'], $entityKeys, $compositeCpuKey);
             if (! isset($meanMap[$key], $stdMap[$key])) {
+                $missingBaseline++;
                 continue;
             }
+            $evaluatedSeries++;
 
             $mean = $meanMap[$key];
             $stddev = max($minStddevFloor, $stdMap[$key]);
@@ -257,7 +314,12 @@ final class VictoriaMetricsAnomalyDetector
 
         usort($anomalies, static fn (array $a, array $b): int => abs($b['z_score']) <=> abs($a['z_score']));
 
-        return array_slice($anomalies, 0, $k);
+        return [
+            'anomalies' => array_slice($anomalies, 0, $k),
+            'current_series' => count($currentRows),
+            'evaluated_series' => $evaluatedSeries,
+            'missing_baseline_series' => $missingBaseline,
+        ];
     }
 
     /**

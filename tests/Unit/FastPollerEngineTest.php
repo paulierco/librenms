@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace LibreNMS\Tests\Unit;
 
+use LibreNMS\FastPoller\AsyncSnmpPoller;
 use LibreNMS\FastPoller\Ber;
 use LibreNMS\FastPoller\Config;
 use LibreNMS\FastPoller\Db;
+use LibreNMS\FastPoller\FastPollerRunner;
 use LibreNMS\FastPoller\HotPathEngine;
 use LibreNMS\FastPoller\Sinks;
 use LibreNMS\FastPoller\SnmpV3;
@@ -288,5 +290,173 @@ final class FastPollerEngineTest extends TestCase
         // Config::parseToml supports inline comments on [section] headers
         $cfg = Config::parseToml("[poller] # runtime section\ninterval = 60\n");
         $this->assertSame(60, $cfg['poller']['interval'] ?? null);
+    }
+
+    public function testPortNonUnicastRequiresBothMulticastAndBroadcastAndSpeedUpgradeDefersWhenLocalRrdActive(): void
+    {
+        // Exact 64-bit non-unicast addition and strict null propagation when either component is missing
+        $this->assertSame('901000', AsyncSnmpPoller::computeNonUnicastCounter('1000', '900000'));
+        $this->assertSame('500', AsyncSnmpPoller::computeNonUnicastCounter('0', '500'));
+        $this->assertSame('0', AsyncSnmpPoller::computeNonUnicastCounter('0', '0'));
+        $this->assertSame('9223372036854775818', AsyncSnmpPoller::computeNonUnicastCounter('9223372036854775808', '10'));
+        $this->assertNull(AsyncSnmpPoller::computeNonUnicastCounter('1010', null));
+        $this->assertNull(AsyncSnmpPoller::computeNonUnicastCounter(null, '900000'));
+        $this->assertNull(AsyncSnmpPoller::computeNonUnicastCounter(null, null));
+
+        $inv = [
+            1 => [
+                'port_id' => 101,
+                'ifName' => 'Gi1/0/1',
+                'ifDescr' => 'GigabitEthernet1/0/1',
+                'ifAlias' => 'Uplink',
+                'ifOperStatus' => 'up',
+                'ifAdminStatus' => 'up',
+                'ifSpeed' => 1_000_000_000,
+            ],
+        ];
+        $baseCols = [
+            '.1.3.6.1.2.1.31.1.1.1.6' => '100000',
+            '.1.3.6.1.2.1.31.1.1.1.10' => '200000',
+            '.1.3.6.1.2.1.2.2.1.7' => 1,
+            '.1.3.6.1.2.1.2.2.1.8' => 1,
+            '.1.3.6.1.2.1.31.1.1.1.15' => 1000,
+        ];
+
+        // Observation A: both multicast and broadcast present -> combined NUcast written to RRD & VM
+        $obsA = AsyncSnmpPoller::formatPortSamples(
+            deviceId: 10,
+            hostname: 'sw01.example.test',
+            portsInventory: $inv,
+            portData: [1 => [
+                ...$baseCols,
+                '.1.3.6.1.2.1.31.1.1.1.8' => '1000',
+                '.1.3.6.1.2.1.31.1.1.1.9' => '900000',
+                '.1.3.6.1.2.1.31.1.1.1.12' => '500',
+                '.1.3.6.1.2.1.31.1.1.1.13' => '400000',
+            ]],
+            devTs: 1_750_000_000,
+            rrdEnabled: true,
+            rrdActive: true,
+            rrdDir: '/tmp',
+            rrdOnlyExisting: false,
+            tsdbEnabled: true,
+            metaOnly: true,
+        );
+        $this->assertTrue($obsA['ports_ok']);
+        $this->assertStringContainsString(':901000:400500:', $obsA['rrd_lines'][0]);
+        $this->assertStringContainsString('ifInNUcastPkts=901000', $obsA['tsdb_lines'][0]);
+        $this->assertStringContainsString('ifOutNUcastPkts=400500', $obsA['tsdb_lines'][0]);
+
+        // Observation B: broadcast OID missing -> MUST emit U in RRD and omit combined NUcast in VM (no false wrap spike)
+        $obsB = AsyncSnmpPoller::formatPortSamples(
+            deviceId: 10,
+            hostname: 'sw01.example.test',
+            portsInventory: $inv,
+            portData: [1 => [
+                ...$baseCols,
+                '.1.3.6.1.2.1.31.1.1.1.8' => '1010',
+                '.1.3.6.1.2.1.31.1.1.1.12' => '510',
+            ]],
+            devTs: 1_750_000_060,
+            rrdEnabled: true,
+            rrdActive: true,
+            rrdDir: '/tmp',
+            rrdOnlyExisting: false,
+            tsdbEnabled: true,
+            metaOnly: true,
+        );
+        $this->assertTrue($obsB['ports_ok']);
+        $rrdPartsB = explode(':', explode(' ', $obsB['rrd_lines'][0])[2]);
+        // DS 7/8 = INNUCASTPKTS/OUTNUCASTPKTS (must be U), DS 12/13 = broadcast (U), DS 14/15 = multicast (preserved)
+        $this->assertSame('U', $rrdPartsB[7]);
+        $this->assertSame('U', $rrdPartsB[8]);
+        $this->assertSame('U', $rrdPartsB[12]);
+        $this->assertSame('U', $rrdPartsB[13]);
+        $this->assertSame('1010', $rrdPartsB[14]);
+        $this->assertSame('510', $rrdPartsB[15]);
+        $this->assertStringNotContainsString('ifInNUcastPkts=', $obsB['tsdb_lines'][0]);
+        $this->assertStringNotContainsString('ifOutNUcastPkts=', $obsB['tsdb_lines'][0]);
+        $this->assertStringContainsString('ifInMulticastPkts=1010', $obsB['tsdb_lines'][0]);
+        $this->assertStringContainsString('ifOutMulticastPkts=510', $obsB['tsdb_lines'][0]);
+
+        // Observation C: broadcast returns -> combined NUcast resumes cleanly at 901040 / 400540
+        $obsC = AsyncSnmpPoller::formatPortSamples(
+            deviceId: 10,
+            hostname: 'sw01.example.test',
+            portsInventory: $inv,
+            portData: [1 => [
+                ...$baseCols,
+                '.1.3.6.1.2.1.31.1.1.1.8' => '1020',
+                '.1.3.6.1.2.1.31.1.1.1.9' => '900020',
+                '.1.3.6.1.2.1.31.1.1.1.12' => '520',
+                '.1.3.6.1.2.1.31.1.1.1.13' => '400020',
+            ]],
+            devTs: 1_750_000_120,
+            rrdEnabled: true,
+            rrdActive: true,
+            rrdDir: '/tmp',
+            rrdOnlyExisting: false,
+            tsdbEnabled: true,
+            metaOnly: true,
+        );
+        $this->assertStringContainsString(':901040:400540:', $obsC['rrd_lines'][0]);
+        $this->assertStringContainsString('ifInNUcastPkts=901040', $obsC['tsdb_lines'][0]);
+
+        // Local-RRD + VM pilot (rrdcached disabled -> rrdEnabled=false, but rrdActive=true): 1G->10G MUST defer to PHP tune
+        $upgradePilot = AsyncSnmpPoller::formatPortSamples(
+            deviceId: 10,
+            hostname: 'sw01.example.test',
+            portsInventory: $inv,
+            portData: [1 => [...$baseCols, '.1.3.6.1.2.1.31.1.1.1.15' => 10_000]],
+            devTs: 1_750_000_180,
+            rrdEnabled: false,
+            rrdActive: true,
+            rrdDir: '/tmp',
+            rrdOnlyExisting: false,
+            tsdbEnabled: true,
+            metaOnly: true,
+        );
+        $this->assertTrue($upgradePilot['needs_php_tune']);
+        $this->assertFalse($upgradePilot['ports_ok']);
+        $this->assertSame([], $upgradePilot['port_updates']);
+
+        // Pure VM-only (rrd.enable=false -> rrdActive=false): speed increase updates immediately
+        $upgradeVmOnly = AsyncSnmpPoller::formatPortSamples(
+            deviceId: 10,
+            hostname: 'sw01.example.test',
+            portsInventory: $inv,
+            portData: [1 => [...$baseCols, '.1.3.6.1.2.1.31.1.1.1.15' => 10_000]],
+            devTs: 1_750_000_180,
+            rrdEnabled: false,
+            rrdActive: false,
+            rrdDir: '/tmp',
+            rrdOnlyExisting: false,
+            tsdbEnabled: true,
+            metaOnly: true,
+        );
+        $this->assertFalse($upgradeVmOnly['needs_php_tune']);
+        $this->assertTrue($upgradeVmOnly['ports_ok']);
+        $this->assertSame(10_000_000_000, $upgradeVmOnly['port_updates'][0]['speed']);
+    }
+
+    public function testEvaluateCycleSuccessHandlesTimeoutsSkippedInventoryAndSinkFailures(): void
+    {
+        // All attempted devices timed out -> MUST fail (non-zero exit in --once), even in dry-run
+        $allTimeout = ['attempted_devices' => 2, 'skipped_devices' => 0, 'ok_devices' => 0, 'partial_devices' => 0, 'err_devices' => 2, 'succeeded_modules' => 0];
+        $this->assertFalse(FastPollerRunner::evaluateCycleSuccess($allTimeout, false, true, true, true, true, true, [], true));
+        $this->assertFalse(FastPollerRunner::evaluateCycleSuccess($allTimeout, true, true, true, true, true, true, [], true));
+
+        // Empty poller group or ineligible-only inventory -> healthy no-op
+        $emptyGroup = ['attempted_devices' => 0, 'skipped_devices' => 0, 'ok_devices' => 0, 'partial_devices' => 0, 'err_devices' => 0, 'succeeded_modules' => 0];
+        $skippedOnly = ['attempted_devices' => 0, 'skipped_devices' => 3, 'ok_devices' => 0, 'partial_devices' => 0, 'err_devices' => 0, 'succeeded_modules' => 0];
+        $this->assertTrue(FastPollerRunner::evaluateCycleSuccess($emptyGroup, false, true, true, true, true, true, [], true));
+        $this->assertTrue(FastPollerRunner::evaluateCycleSuccess($skippedOnly, false, true, true, true, true, true, [], true));
+
+        // Mixed fleet where at least one module succeeded -> true when sinks succeed, false on sink or RRD error
+        $mixed = ['attempted_devices' => 2, 'skipped_devices' => 1, 'ok_devices' => 1, 'partial_devices' => 0, 'err_devices' => 1, 'succeeded_modules' => 1];
+        $this->assertTrue(FastPollerRunner::evaluateCycleSuccess($mixed, false, true, true, true, true, true, [], true));
+        $this->assertFalse(FastPollerRunner::evaluateCycleSuccess($mixed, false, true, true, false, true, true, [], true));
+        $this->assertFalse(FastPollerRunner::evaluateCycleSuccess($mixed, false, true, true, true, true, true, ['1:ports' => true], true));
+        $this->assertFalse(FastPollerRunner::evaluateCycleSuccess($mixed, false, true, false, true, true, true, [], true));
     }
 }

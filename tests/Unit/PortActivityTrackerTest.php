@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace LibreNMS\Tests\Unit;
 
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use LibreNMS\Tests\TestCase;
 use LibreNMS\Util\PortActivityTracker;
 
@@ -128,5 +131,142 @@ final class PortActivityTrackerTest extends TestCase
         $this->assertContains(20, $scoped['close']);
         $this->assertContains(22, $scoped['close']);
         $this->assertNotContains(21, $scoped['close']);
+    }
+
+    public function test_down_port_daily_observation_refresh_and_monitoring_gap_reset(): void
+    {
+        $existing = [
+            50 => [
+                'last_oper_status' => 'down',
+                'first_seen_at' => 10_000,
+                'last_up_at' => null,
+                'last_traffic_at' => null,
+                'state_changes' => 0,
+                'updated_at' => 100_000,
+            ],
+        ];
+
+        // Within 24h observation refresh window -> 0 writes (no steady-state churn)
+        $withinDay = PortActivityTracker::computeActivityDelta([
+            ['port_id' => 50, 'device_id' => 3, 'oper_status' => 'down', 'has_traffic' => false],
+        ], $existing, 100_000 + 43_200, 3600);
+        $this->assertSame([], $withinDay);
+
+        // At 24h -> emits daily observation heartbeat while preserving original first_seen_at
+        $daily = PortActivityTracker::computeActivityDelta([
+            ['port_id' => 50, 'device_id' => 3, 'oper_status' => 'down', 'has_traffic' => false],
+        ], $existing, 100_000 + PortActivityTracker::OBSERVATION_REFRESH_SECS, 3600);
+        $this->assertCount(1, $daily);
+        $this->assertSame(10_000, $daily[0]['first_seen_at']);
+        $this->assertSame(100_000 + PortActivityTracker::OBSERVATION_REFRESH_SECS, $daily[0]['updated_at']);
+
+        // After >48h monitoring gap -> restarts continuous inactivity window (first_seen_at = nowTs)
+        $afterGapTs = 100_000 + PortActivityTracker::MAX_MONITORING_GAP_SECS + 3600;
+        $afterGap = PortActivityTracker::computeActivityDelta([
+            ['port_id' => 50, 'device_id' => 3, 'oper_status' => 'down', 'has_traffic' => false],
+        ], $existing, $afterGapTs, 3600);
+        $this->assertCount(1, $afterGap);
+        $this->assertSame($afterGapTs, $afterGap[0]['first_seen_at']);
+        $this->assertSame($afterGapTs, $afterGap[0]['updated_at']);
+
+        // Missing/empty status defaults to 'unknown' rather than 'down'
+        $blank = PortActivityTracker::computeActivityDelta([
+            ['port_id' => 51, 'device_id' => 3, 'oper_status' => '', 'has_traffic' => false],
+        ], [], 200_000, 3600);
+        $this->assertCount(1, $blank);
+        $this->assertSame('unknown', $blank[0]['last_oper_status']);
+    }
+
+    public function test_unused_ports_requires_online_device_fresh_observation_and_explicit_down_status(): void
+    {
+        $prevDefault = config('database.default');
+        config([
+            'database.connections.sqlite_port_activity_test' => [
+                'driver' => 'sqlite',
+                'database' => ':memory:',
+                'prefix' => '',
+            ],
+            'database.default' => 'sqlite_port_activity_test',
+        ]);
+        DB::purge('sqlite_port_activity_test');
+        PortActivityTracker::resetSchemaCache();
+
+        try {
+            Schema::create('devices', function (Blueprint $table): void {
+                $table->integer('device_id')->primary();
+                $table->string('hostname');
+                $table->tinyInteger('disabled')->default(0);
+                $table->tinyInteger('status')->default(1);
+            });
+            Schema::create('ports', function (Blueprint $table): void {
+                $table->integer('port_id')->primary();
+                $table->integer('device_id');
+                $table->string('ifName');
+                $table->string('ifAlias')->default('');
+                $table->string('ifOperStatus')->nullable();
+                $table->tinyInteger('deleted')->default(0);
+                $table->tinyInteger('disabled')->default(0);
+            });
+            Schema::create('port_activity', function (Blueprint $table): void {
+                $table->integer('port_id')->primary();
+                $table->integer('device_id');
+                $table->string('last_oper_status');
+                $table->integer('first_seen_at');
+                $table->integer('last_up_at')->nullable();
+                $table->integer('last_traffic_at')->nullable();
+                $table->integer('state_changes')->default(0);
+                $table->integer('updated_at');
+            });
+
+            $now = 1_750_000_000;
+            $aged = $now - (120 * 86400);
+            $fresh = $now - 3600;
+            $stale = $now - (100 * 86400);
+
+            DB::table('devices')->insert([
+                ['device_id' => 1, 'hostname' => 'sw-online.example.test', 'disabled' => 0, 'status' => 1],
+                ['device_id' => 2, 'hostname' => 'sw-offline.example.test', 'disabled' => 0, 'status' => 0],
+            ]);
+            DB::table('ports')->insert([
+                ['port_id' => 101, 'device_id' => 1, 'ifName' => 'Gi1/0/1', 'ifAlias' => 'Confirmed Down', 'ifOperStatus' => 'down', 'deleted' => 0, 'disabled' => 0],
+                ['port_id' => 102, 'device_id' => 1, 'ifName' => 'Gi1/0/2', 'ifAlias' => 'Stale Obs', 'ifOperStatus' => 'down', 'deleted' => 0, 'disabled' => 0],
+                ['port_id' => 103, 'device_id' => 2, 'ifName' => 'Gi1/0/3', 'ifAlias' => 'Offline Switch', 'ifOperStatus' => 'down', 'deleted' => 0, 'disabled' => 0],
+                ['port_id' => 104, 'device_id' => 1, 'ifName' => 'Gi1/0/4', 'ifAlias' => 'Unknown Status', 'ifOperStatus' => 'unknown', 'deleted' => 0, 'disabled' => 0],
+                ['port_id' => 105, 'device_id' => 1, 'ifName' => 'Gi1/0/5', 'ifAlias' => 'Null Status', 'ifOperStatus' => null, 'deleted' => 0, 'disabled' => 0],
+                ['port_id' => 106, 'device_id' => 1, 'ifName' => 'Gi1/0/6', 'ifAlias' => 'Now Up', 'ifOperStatus' => 'up', 'deleted' => 0, 'disabled' => 0],
+            ]);
+            DB::table('port_activity')->insert([
+                ['port_id' => 101, 'device_id' => 1, 'last_oper_status' => 'down', 'first_seen_at' => $aged, 'last_up_at' => null, 'last_traffic_at' => null, 'state_changes' => 0, 'updated_at' => $fresh],
+                ['port_id' => 102, 'device_id' => 1, 'last_oper_status' => 'down', 'first_seen_at' => $aged, 'last_up_at' => null, 'last_traffic_at' => null, 'state_changes' => 0, 'updated_at' => $stale],
+                ['port_id' => 103, 'device_id' => 2, 'last_oper_status' => 'down', 'first_seen_at' => $aged, 'last_up_at' => null, 'last_traffic_at' => null, 'state_changes' => 0, 'updated_at' => $fresh],
+                ['port_id' => 104, 'device_id' => 1, 'last_oper_status' => 'unknown', 'first_seen_at' => $aged, 'last_up_at' => null, 'last_traffic_at' => null, 'state_changes' => 0, 'updated_at' => $fresh],
+                ['port_id' => 105, 'device_id' => 1, 'last_oper_status' => 'down', 'first_seen_at' => $aged, 'last_up_at' => null, 'last_traffic_at' => null, 'state_changes' => 0, 'updated_at' => $fresh],
+                ['port_id' => 106, 'device_id' => 1, 'last_oper_status' => 'down', 'first_seen_at' => $aged, 'last_up_at' => null, 'last_traffic_at' => null, 'state_changes' => 0, 'updated_at' => $fresh],
+            ]);
+
+            $unused = PortActivityTracker::unusedPorts(90, null, 200, null, $now);
+            $this->assertCount(1, $unused);
+            $this->assertSame(101, $unused[0]['port_id']);
+            $this->assertSame($fresh, $unused[0]['last_observed_at']);
+            $this->assertSame(120, $unused[0]['unused_days']);
+
+            $uncertain = PortActivityTracker::uncertainPorts(90, null, 200, null, $now);
+            $reasonsByPort = [];
+            foreach ($uncertain as $row) {
+                $reasonsByPort[$row['port_id']] = $row['reason'];
+            }
+            $this->assertSame([
+                102 => 'stale_observation',
+                103 => 'device_offline',
+                104 => 'unknown_status',
+                105 => 'unknown_status',
+            ], $reasonsByPort);
+            $this->assertArrayNotHasKey(101, $reasonsByPort);
+            $this->assertArrayNotHasKey(106, $reasonsByPort);
+        } finally {
+            DB::purge('sqlite_port_activity_test');
+            config(['database.default' => $prevDefault]);
+            PortActivityTracker::resetSchemaCache();
+        }
     }
 }

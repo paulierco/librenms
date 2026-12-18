@@ -54,14 +54,22 @@ class FleetAnalyticsController extends Controller
 
         $mapperResult = ['query_type' => 'empty', 'ports' => [], 'mac_history' => []];
         $unusedPorts = [];
+        $uncertainPorts = [];
         $reportRows = [];
         $anomalyRows = [];
+        $anomalyMeta = [
+            'status' => 'ok',
+            'current_series' => 0,
+            'evaluated_series' => 0,
+            'missing_baseline_series' => 0,
+        ];
         $backendError = null;
 
         if ($tab === 'mapper' && $query !== '') {
             $mapperResult = PortActivityTracker::searchSwitchPorts($query, $limit, $allowedDeviceIds);
         } elseif ($tab === 'unused') {
             $unusedPorts = PortActivityTracker::unusedPorts($days, null, $limit, $allowedDeviceIds);
+            $uncertainPorts = PortActivityTracker::uncertainPorts($days, null, $limit, $allowedDeviceIds);
         } elseif ($tab === 'reports') {
             if ($allowedHostnames === null || $allowedHostnames !== []) {
                 $reportRows = match ($reportType) {
@@ -80,18 +88,32 @@ class FleetAnalyticsController extends Controller
                     default => VictoriaMetricsAnomalyDetector::detectTrafficAnomalies($baseline, $zThreshold, $limit, $allowedHostnames),
                 };
                 $backendError = VictoriaMetricsAnomalyDetector::lastError();
+                $anomalyMeta = VictoriaMetricsAnomalyDetector::lastMeta();
+            } else {
+                $anomalyMeta = [
+                    'status' => 'insufficient_data',
+                    'current_series' => 0,
+                    'evaluated_series' => 0,
+                    'missing_baseline_series' => 0,
+                ];
             }
         }
+
+        $status = $backendError !== null
+            ? 'error'
+            : ($tab === 'anomalies' ? $anomalyMeta['status'] : 'ok');
 
         if ($request->query('format') === 'json') {
             return response()->json([
                 'tab' => $tab,
-                'status' => $backendError !== null ? 'error' : 'ok',
+                'status' => $status,
                 'error' => $backendError,
                 'mapper' => $mapperResult,
                 'unused' => $unusedPorts,
+                'uncertain_unused' => $uncertainPorts,
                 'reports' => $reportRows,
                 'anomalies' => $anomalyRows,
+                'anomaly_meta' => $anomalyMeta,
             ]);
         }
 
@@ -108,8 +130,10 @@ class FleetAnalyticsController extends Controller
             'backendError' => $backendError,
             'mapperResult' => $mapperResult,
             'unusedPorts' => $unusedPorts,
+            'uncertainPorts' => $uncertainPorts,
             'reportRows' => $reportRows,
             'anomalyRows' => $anomalyRows,
+            'anomalyMeta' => $anomalyMeta,
         ]);
     }
 }

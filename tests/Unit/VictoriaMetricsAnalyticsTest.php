@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace LibreNMS\Tests\Unit;
 
 use App\Facades\LibrenmsConfig;
+use Illuminate\Http\Client\Request as HttpClientRequest;
+use Illuminate\Support\Facades\Http;
 use LibreNMS\Tests\TestCase;
 use LibreNMS\Util\VictoriaMetricsAnalytics;
 
@@ -131,5 +133,60 @@ final class VictoriaMetricsAnalyticsTest extends TestCase
         $this->assertStringContainsString('ports_ifInErrors_rate', $capturedErrorPromql);
         // `> 0` must appear inside each `or` branch (at least 3 times)
         $this->assertGreaterThanOrEqual(3, substr_count($capturedErrorPromql, '> 0'));
+    }
+
+    public function test_post_form_query_and_byte_bounded_hostname_chunking_merges_global_topk(): void
+    {
+        $hosts = [];
+        for ($i = 1; $i <= 200; $i++) {
+            $hosts[] = sprintf('sw-%04d.site.example.test', $i);
+        }
+
+        $selectors = VictoriaMetricsAnalytics::chunkHostnameSelectors($hosts);
+        $this->assertGreaterThan(1, count($selectors));
+        foreach ($selectors as $selector) {
+            $this->assertLessThanOrEqual(1500, strlen($selector));
+        }
+
+        // Verify multi-chunk topTraffic merges and globally ranks across all chunks
+        $chunkIndex = 0;
+        VictoriaMetricsAnalytics::setQueryRunner(static function (string $promql) use (&$chunkIndex): array {
+            $chunkIndex++;
+
+            return [
+                ['metric' => ['hostname' => "sw-chunk-{$chunkIndex}", 'ifName' => 'et-0/0/0'], 'value' => $chunkIndex * 100_000_000.0],
+            ];
+        });
+        $top3 = VictoriaMetricsAnalytics::topTraffic('24h', 3, $hosts);
+        $this->assertCount(3, $top3);
+        $this->assertSame("sw-chunk-{$chunkIndex}", $top3[0]['hostname']);
+        $this->assertSame('sw-chunk-' . ($chunkIndex - 1), $top3[1]['hostname']);
+        $this->assertSame('sw-chunk-' . ($chunkIndex - 2), $top3[2]['hostname']);
+
+        // Verify runInstantQuery issues POST with form-encoded body (never GET URL query string)
+        VictoriaMetricsAnalytics::setQueryRunner(null);
+        LibrenmsConfig::set('victoriametrics.enable', true);
+        LibrenmsConfig::set('victoriametrics.url', 'http://vm.example.test:8428');
+        Http::fake([
+            'http://vm.example.test:8428/api/v1/query' => Http::response([
+                'status' => 'success',
+                'data' => [
+                    'resultType' => 'vector',
+                    'result' => [
+                        ['metric' => ['hostname' => 'sw-0001.site.example.test'], 'value' => [1750000000, '42.5']],
+                    ],
+                ],
+            ], 200),
+        ]);
+
+        $res = VictoriaMetricsAnalytics::runInstantQuery('up{hostname=~"sw-0001\\\\.site\\\\.example\\\\.test"}');
+        $this->assertNull(VictoriaMetricsAnalytics::lastError());
+        $this->assertCount(1, $res);
+        $this->assertSame(42.5, $res[0]['value']);
+
+        Http::assertSent(static fn (HttpClientRequest $req): bool => $req->method() === 'POST'
+            && $req->url() === 'http://vm.example.test:8428/api/v1/query'
+            && $req->isForm()
+            && ($req['query'] ?? '') === 'up{hostname=~"sw-0001\\\\.site\\\\.example\\\\.test"}');
     }
 }

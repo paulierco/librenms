@@ -123,4 +123,72 @@ final class VictoriaMetricsAnomalyDetectorTest extends TestCase
         $this->assertStringContainsString('icmp_sla_up', $latencyPromql);
         $this->assertStringContainsString('icmp[-_]perf_avg', $latencyPromql);
     }
+
+    public function test_distinguishes_insufficient_data_from_clean_evaluated_zero_and_errors(): void
+    {
+        // 1. Empty current series -> insufficient_data (not clean zero)
+        VictoriaMetricsAnalytics::setQueryRunner(static fn (): array => []);
+        $this->assertSame([], VictoriaMetricsAnomalyDetector::detectTrafficAnomalies('7d', 3.0, 10));
+        $this->assertNull(VictoriaMetricsAnomalyDetector::lastError());
+        $this->assertSame([
+            'status' => 'insufficient_data',
+            'current_series' => 0,
+            'evaluated_series' => 0,
+            'missing_baseline_series' => 0,
+        ], VictoriaMetricsAnomalyDetector::lastMeta());
+
+        // 2. Current series exist but baseline history is missing/unmatched -> insufficient_data with counts
+        VictoriaMetricsAnalytics::setQueryRunner(static function (string $promql): array {
+            if (str_starts_with($promql, 'avg_over_time') || str_starts_with($promql, 'stddev_over_time')) {
+                return [];
+            }
+
+            return [
+                ['metric' => ['hostname' => 'new-sw01', 'ifName' => 'Gi1/0/1'], 'value' => 50_000_000.0],
+                ['metric' => ['hostname' => 'new-sw02', 'ifName' => 'Gi1/0/2'], 'value' => 25_000_000.0],
+            ];
+        });
+        $this->assertSame([], VictoriaMetricsAnomalyDetector::detectTrafficAnomalies('7d', 3.0, 10));
+        $this->assertNull(VictoriaMetricsAnomalyDetector::lastError());
+        $this->assertSame([
+            'status' => 'insufficient_data',
+            'current_series' => 2,
+            'evaluated_series' => 0,
+            'missing_baseline_series' => 2,
+        ], VictoriaMetricsAnomalyDetector::lastMeta());
+
+        // 3. At least one series evaluated against baseline and within threshold -> clean 'ok'
+        VictoriaMetricsAnalytics::setQueryRunner(static function (string $promql): array {
+            if (str_starts_with($promql, 'avg_over_time')) {
+                return [
+                    ['metric' => ['hostname' => 'core01', 'ifName' => 'xe-0/0/0'], 'value' => 100_000_000.0],
+                ];
+            }
+            if (str_starts_with($promql, 'stddev_over_time')) {
+                return [
+                    ['metric' => ['hostname' => 'core01', 'ifName' => 'xe-0/0/0'], 'value' => 10_000_000.0],
+                ];
+            }
+
+            return [
+                ['metric' => ['hostname' => 'core01', 'ifName' => 'xe-0/0/0'], 'value' => 105_000_000.0], // normal
+                ['metric' => ['hostname' => 'new-sw01', 'ifName' => 'Gi1/0/1'], 'value' => 50_000_000.0],  // no baseline yet
+            ];
+        });
+        $this->assertSame([], VictoriaMetricsAnomalyDetector::detectTrafficAnomalies('7d', 3.0, 10));
+        $this->assertNull(VictoriaMetricsAnomalyDetector::lastError());
+        $this->assertSame([
+            'status' => 'ok',
+            'current_series' => 2,
+            'evaluated_series' => 1,
+            'missing_baseline_series' => 1,
+        ], VictoriaMetricsAnomalyDetector::lastMeta());
+
+        // 4. Disabled backend -> status 'error'
+        VictoriaMetricsAnalytics::setQueryRunner(null);
+        \App\Facades\LibrenmsConfig::set('victoriametrics.enable', false);
+        $this->assertSame([], VictoriaMetricsAnomalyDetector::detectTrafficAnomalies('7d', 3.0, 10));
+        $this->assertNotNull(VictoriaMetricsAnomalyDetector::lastError());
+        $this->assertSame('error', VictoriaMetricsAnomalyDetector::lastMeta()['status']);
+    }
 }

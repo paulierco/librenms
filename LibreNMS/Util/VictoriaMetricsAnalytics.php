@@ -19,7 +19,9 @@ final class VictoriaMetricsAnalytics
 {
     public const int MAX_WINDOW_SECONDS = 7_776_000; // 90d cap to prevent multi-year PromQL DoS
 
-    private const int HOSTNAME_SELECTOR_CHUNK = 200;
+    private const int HOSTNAME_SELECTOR_CHUNK = 100;
+
+    private const int HOSTNAME_SELECTOR_MAX_BYTES = 1500;
 
     /** @var (callable(string): list<array{metric:array<string, string>, value:float}>)|null */
     private static $queryRunner = null;
@@ -84,10 +86,22 @@ final class VictoriaMetricsAnalytics
         }
 
         $selectors = [];
-        foreach (array_chunk($unique, self::HOSTNAME_SELECTOR_CHUNK) as $chunk) {
-            $escaped = array_map(self::escapePromRegex(...), $chunk);
-            $selectors[] = 'hostname=~"' . implode('|', $escaped) . '"';
+        $chunk = [];
+        $chunkLen = 0;
+        $wrapperLen = strlen('hostname=~""');
+        foreach ($unique as $hostname) {
+            $escaped = self::escapePromRegex($hostname);
+            $addLen = ($chunk === [] ? 0 : 1) + strlen($escaped);
+            if ($chunk !== [] && (count($chunk) >= self::HOSTNAME_SELECTOR_CHUNK || ($wrapperLen + $chunkLen + $addLen) > self::HOSTNAME_SELECTOR_MAX_BYTES)) {
+                $selectors[] = 'hostname=~"' . implode('|', $chunk) . '"';
+                $chunk = [$escaped];
+                $chunkLen = strlen($escaped);
+            } else {
+                $chunk[] = $escaped;
+                $chunkLen += $addLen;
+            }
         }
+        $selectors[] = 'hostname=~"' . implode('|', $chunk) . '"';
 
         return $selectors;
     }
@@ -300,7 +314,7 @@ final class VictoriaMetricsAnalytics
         $timeout = max(2, (int) LibrenmsConfig::get('victoriametrics.timeout', 10));
 
         try {
-            $resp = Http::timeout($timeout)->withHeaders($headers)->get($baseUrl . '/api/v1/query', [
+            $resp = Http::timeout($timeout)->withHeaders($headers)->asForm()->post($baseUrl . '/api/v1/query', [
                 'query' => $promql,
             ]);
             if (! $resp->successful()) {

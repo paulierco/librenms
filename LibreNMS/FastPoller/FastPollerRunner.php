@@ -83,18 +83,16 @@ final class FastPollerRunner
             $redisWritten = 0;
             $rrdWritten = 0;
             $tsdbWritten = 0;
-            $cycleOk = true;
+            $rrdOk = true;
+            $rrdFailedModules = [];
+            $tsdbOk = true;
+            $dbOk = true;
+            $redisWriteOk = true;
+            $rrdEnabled = (bool) $cfg->get('rrdcached', 'enabled', false);
+            $tsdbEnabled = (bool) $cfg->get('tsdb', 'enabled', false);
+            $hasTimeSeriesSink = $rrdEnabled || $tsdbEnabled;
 
             if (! $dryRun) {
-                $rrdEnabled = (bool) $cfg->get('rrdcached', 'enabled', false);
-                $tsdbEnabled = (bool) $cfg->get('tsdb', 'enabled', false);
-                $hasTimeSeriesSink = $rrdEnabled || $tsdbEnabled;
-
-                $rrdOk = true;
-                $rrdFailedModules = [];
-                $tsdbOk = true;
-                $dbOk = true;
-
                 // 1. Write time-series sinks FIRST so Redis skip markers never hide failed storage writes
                 if ($rrdEnabled) {
                     try {
@@ -286,32 +284,39 @@ final class FastPollerRunner
                 }
 
                 // 3. Publish Redis skip markers ONLY when SQL write-back is enabled AND all configured sinks succeed
-                if ($rrdFailedModules !== []) {
-                    $cycleOk = false;
-                }
                 if ($writeBack && $hasTimeSeriesSink && $rrdOk && $tsdbOk && $dbOk) {
                     try {
                         $redisWritten = Sinks::writeRedis($cfg, $redisStates);
                     } catch (\Throwable $e) {
-                        $cycleOk = false;
+                        $redisWriteOk = false;
                         fwrite(STDERR, 'WARN Redis heartbeat write failed: ' . $e->getMessage() . "\n");
                     }
                 } else {
-                    if ($writeBack || ! $rrdOk || ! $tsdbOk || ! $dbOk) {
-                        $cycleOk = false;
-                    }
                     Sinks::invalidateRedis($cfg, $redisStates);
                 }
             }
+
+            $cycleOk = self::evaluateCycleSuccess(
+                pollResult: $res,
+                dryRun: $dryRun,
+                writeBack: $writeBack,
+                hasTimeSeriesSink: $hasTimeSeriesSink,
+                rrdOk: $rrdOk,
+                tsdbOk: $tsdbOk,
+                dbOk: $dbOk,
+                rrdFailedModules: $rrdFailedModules,
+                redisWriteOk: $redisWriteOk,
+            );
 
             $elapsedMs = (int) round((microtime(true) - $t0) * 1000);
             $invMs = (int) round(($tInv - $t0) * 1000);
             fprintf(
                 STDERR,
-                "INFO completed PHP-8.5-async SNMP cycle ok_devices=%d partial_devices=%d err_devices=%d ports=%d cpus=%d mems=%d sensors=%d storages=%d bgp=%d snmp_packets=%d snmp_retries=%d db_written=%d redis_written=%d rrd_written=%d tsdb_written=%d inv_ms=%d elapsed_ms=%d\n",
+                "INFO completed PHP-8.5-async SNMP cycle ok_devices=%d partial_devices=%d err_devices=%d skipped_devices=%d ports=%d cpus=%d mems=%d sensors=%d storages=%d bgp=%d snmp_packets=%d snmp_retries=%d db_written=%d redis_written=%d rrd_written=%d tsdb_written=%d inv_ms=%d elapsed_ms=%d\n",
                 $res['ok_devices'],
                 $res['partial_devices'] ?? 0,
                 $res['err_devices'],
+                $res['skipped_devices'] ?? 0,
                 $res['ports_polled'],
                 $res['processors_polled'],
                 $res['mempools_polled'],
@@ -347,5 +352,44 @@ final class FastPollerRunner
         }
 
         return 0;
+    }
+
+    /**
+     * Evaluate whether a polling cycle succeeded.
+     *
+     * Distinguishes an empty inventory (`attempted_devices === 0`, healthy no-op) from a total
+     * SNMP outage (`attempted_devices > 0 && succeeded_modules === 0`, failure), and enforces
+     * sink write health when not running in dry-run mode.
+     *
+     * @param  array<string, mixed>  $pollResult
+     * @param  array<string, true>  $rrdFailedModules
+     */
+    public static function evaluateCycleSuccess(
+        array $pollResult,
+        bool $dryRun,
+        bool $writeBack,
+        bool $hasTimeSeriesSink,
+        bool $rrdOk,
+        bool $tsdbOk,
+        bool $dbOk,
+        array $rrdFailedModules,
+        bool $redisWriteOk,
+    ): bool {
+        $attemptedDevices = (int) ($pollResult['attempted_devices'] ?? ((int) ($pollResult['ok_devices'] ?? 0) + (int) ($pollResult['partial_devices'] ?? 0) + (int) ($pollResult['err_devices'] ?? 0)));
+        $succeededModules = (int) ($pollResult['succeeded_modules'] ?? ((int) ($pollResult['ok_devices'] ?? 0) + (int) ($pollResult['partial_devices'] ?? 0)));
+
+        if ($attemptedDevices > 0 && $succeededModules === 0) {
+            return false;
+        }
+
+        if ($dryRun) {
+            return true;
+        }
+
+        if (! $rrdOk || ! $tsdbOk || ! $dbOk || ! $redisWriteOk || $rrdFailedModules !== []) {
+            return false;
+        }
+
+        return ! ($writeBack && ! $hasTimeSeriesSink);
     }
 }

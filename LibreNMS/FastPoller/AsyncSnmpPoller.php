@@ -122,6 +122,9 @@ final class AsyncSnmpPoller
         $okDevices = 0;
         $partialDevices = 0;
         $errDevices = 0;
+        $attemptedDevices = 0;
+        $skippedDevices = 0;
+        $succeededModules = 0;
         $packetsSent = 0;
         $retriesTotal = 0;
         $portsPolled = 0;
@@ -144,15 +147,18 @@ final class AsyncSnmpPoller
         $redisStates = [];
 
         $rrdEnabled = (bool) $cfg->get('rrdcached', 'enabled', false);
+        // Local RRD storage can be active even when rrdcached is disabled (e.g. VictoriaMetrics pilot with rrd.enable=true)
+        $rrdActive = $rrdEnabled || (bool) $cfg->get('rrdcached', 'rrd_enabled', false);
         $rrdDir = rtrim((string) $cfg->get('rrdcached', 'rrd_dir', '/opt/librenms/rrd'), '/');
         $rrdOnlyExisting = (bool) $cfg->get('rrdcached', 'only_existing_files', true);
         $tsdbEnabled = (bool) $cfg->get('tsdb', 'enabled', false);
         $metaOnly = (bool) $cfg->get('database', 'metadata_changes_only', true);
 
         $finishDevice = function (array $st, bool $ok) use (
-            &$okDevices, &$partialDevices, &$errDevices, &$portsPolled, &$procsPolled, &$memsPolled, &$sensorsPolled, &$storagesPolled, &$bgpPolled,
+            &$okDevices, &$partialDevices, &$errDevices, &$attemptedDevices, &$skippedDevices, &$succeededModules,
+            &$portsPolled, &$procsPolled, &$memsPolled, &$sensorsPolled, &$storagesPolled, &$bgpPolled,
             &$portUpdates, &$portCounters, &$procUpdates, &$memUpdates, &$sensorUpdates, &$storageUpdates, &$bgpUpdates, &$rrdLines, &$rrdItems, &$tsdbLines, &$redisStates,
-            $rrdEnabled, $rrdDir, $rrdOnlyExisting, $tsdbEnabled, $metaOnly, $pollPorts, $pollProcs, $pollMems, $pollSensors, $pollStorage, $pollBgp
+            $rrdEnabled, $rrdActive, $rrdDir, $rrdOnlyExisting, $tsdbEnabled, $metaOnly, $pollPorts, $pollProcs, $pollMems, $pollSensors, $pollStorage, $pollBgp
         ): void {
             $devTs = time();
             $dev = $st['dev'];
@@ -164,6 +170,24 @@ final class AsyncSnmpPoller
             $storageAttempted = $pollStorage && ($dev['storage_complete'] ?? false) && count($dev['storages'] ?? []) > 0;
             $bgpAttempted = $pollBgp && ($dev['bgp_complete'] ?? false) && count($dev['bgp_peers'] ?? []) > 0;
 
+            $anyModuleAttempted = $portsAttempted || $procsAttempted || $memsAttempted || $sensorsAttempted || $storageAttempted || $bgpAttempted;
+            if (! $anyModuleAttempted) {
+                $skippedDevices++;
+                $redisStates[] = [
+                    'device_id' => $did,
+                    'ts' => $devTs,
+                    'ports_ok' => ($pollPorts && ! ($dev['ports_eligible'] ?? true)) ? false : null,
+                    'procs_ok' => ($pollProcs && ! ($dev['processors_complete'] ?? true)) ? false : null,
+                    'mems_ok' => ($pollMems && ! ($dev['mempools_complete'] ?? true)) ? false : null,
+                    'sensors_ok' => ($pollSensors && ! ($dev['sensors_complete'] ?? false)) ? false : null,
+                    'storage_ok' => ($pollStorage && ! ($dev['storage_complete'] ?? false)) ? false : null,
+                    'bgp_ok' => ($pollBgp && ! ($dev['bgp_complete'] ?? false)) ? false : null,
+                ];
+
+                return;
+            }
+
+            $attemptedDevices++;
             if (! $ok) {
                 $errDevices++;
                 $redisStates[] = [
@@ -179,189 +203,36 @@ final class AsyncSnmpPoller
 
                 return;
             }
-            if (! empty($st['ports_error']) || ! empty($st['scalar_error'])) {
-                $partialDevices++;
-            } else {
-                $okDevices++;
-            }
             $host = (string) $dev['hostname'];
             $safeHost = self::safeRrdName(trim($host, '[]'));
             $hostTag = Sinks::escapeTag($host);
 
-            $expectedPorts = count($dev['ports']);
-            $completePorts = 0;
-            $missingPortRrds = 0;
-            $needsPhpTune = false;
-            $devPortUpdates = [];
-            $devPortCounters = [];
-            $devPortRrd = [];
-            $devPortTsdb = [];
+            $pOk = $portsAttempted ? false : ($pollPorts && ! ($dev['ports_eligible'] ?? true) ? false : null);
             if ($portsAttempted && empty($st['ports_error'])) {
-                foreach ($dev['ports'] as $ifIdx => $inv) {
-                    $cols = $st['port_data'][$ifIdx] ?? null;
-                    if (! is_array($cols)) {
-                        continue;
+                $portBatch = self::formatPortSamples(
+                    deviceId: $did,
+                    hostname: $host,
+                    portsInventory: $dev['ports'],
+                    portData: $st['port_data'],
+                    devTs: $devTs,
+                    rrdEnabled: $rrdEnabled,
+                    rrdActive: $rrdActive,
+                    rrdDir: $rrdDir,
+                    rrdOnlyExisting: $rrdOnlyExisting,
+                    tsdbEnabled: $tsdbEnabled,
+                    metaOnly: $metaOnly,
+                );
+                $pOk = $portBatch['ports_ok'];
+                if ($pOk) {
+                    $portsPolled += $portBatch['complete_ports'];
+                    array_push($portUpdates, ...$portBatch['port_updates']);
+                    array_push($portCounters, ...$portBatch['port_counters']);
+                    foreach ($portBatch['rrd_lines'] as $line) {
+                        $rrdLines[] = $line;
+                        $rrdItems[] = ['line' => $line, 'device_id' => $did, 'module' => 'ports'];
                     }
-                    if (
-                        ! isset($cols['.1.3.6.1.2.1.31.1.1.1.6'], $cols['.1.3.6.1.2.1.31.1.1.1.10'], $cols['.1.3.6.1.2.1.2.2.1.7'], $cols['.1.3.6.1.2.1.2.2.1.8'])
-                    ) {
-                        continue;
-                    }
-                    $adminCode = (int) $cols['.1.3.6.1.2.1.2.2.1.7'];
-                    $operCode = (int) $cols['.1.3.6.1.2.1.2.2.1.8'];
-                    if (! isset(self::STATUS_MAP[$adminCode], self::STATUS_MAP[$operCode])) {
-                        continue;
-                    }
-
-                    $completePorts++;
-                    $inOct = self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.6']);
-                    $outOct = self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.10']);
-                    $inPkt = isset($cols['.1.3.6.1.2.1.31.1.1.1.7']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.7']) : null;
-                    $outPkt = isset($cols['.1.3.6.1.2.1.31.1.1.1.11']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.11']) : null;
-                    $inErr = isset($cols['.1.3.6.1.2.1.2.2.1.14']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.14']) : null;
-                    $outErr = isset($cols['.1.3.6.1.2.1.2.2.1.20']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.20']) : null;
-                    $inDisc = isset($cols['.1.3.6.1.2.1.2.2.1.13']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.13']) : null;
-                    $outDisc = isset($cols['.1.3.6.1.2.1.2.2.1.19']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.19']) : null;
-                    $inUnkProto = isset($cols['.1.3.6.1.2.1.2.2.1.15']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.15']) : null;
-                    $inMcast = isset($cols['.1.3.6.1.2.1.31.1.1.1.8']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.8']) : null;
-                    $inBcast = isset($cols['.1.3.6.1.2.1.31.1.1.1.9']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.9']) : null;
-                    $outMcast = isset($cols['.1.3.6.1.2.1.31.1.1.1.12']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.12']) : null;
-                    $outBcast = isset($cols['.1.3.6.1.2.1.31.1.1.1.13']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.13']) : null;
-                    $inNucast = ($inMcast !== null || $inBcast !== null) ? self::sumCounters($inMcast, $inBcast) : null;
-                    $outNucast = ($outMcast !== null || $outBcast !== null) ? self::sumCounters($outMcast, $outBcast) : null;
-
-                    // Honor speed overrides; per RFC 2863 ifHighSpeed=0 means <500kbps/unknown so preserve existing ifSpeed
-                    if (isset($inv['speed_override'])) {
-                        $hs = (int) $inv['speed_override'];
-                    } elseif (isset($cols['.1.3.6.1.2.1.31.1.1.1.15']) && (int) $cols['.1.3.6.1.2.1.31.1.1.1.15'] > 0) {
-                        $hs = ((int) $cols['.1.3.6.1.2.1.31.1.1.1.15']) * 1000000;
-                    } else {
-                        $hs = (int) $inv['ifSpeed'];
-                    }
-
-                    // Honor alias override and match port_fill_missing_and_trim() (fall back to ifDescr when SNMP ifAlias is empty)
-                    if (isset($inv['alias_override'])) {
-                        $alias = $inv['alias_override'] === '1' ? (string) $inv['ifAlias'] : (string) $inv['alias_override'];
-                    } elseif (isset($cols['.1.3.6.1.2.1.31.1.1.1.18'])) {
-                        $rawAlias = trim((string) $cols['.1.3.6.1.2.1.31.1.1.1.18']);
-                        $alias = $rawAlias !== '' ? $rawAlias : ((string) ($inv['ifDescr'] ?? '') !== '' ? (string) $inv['ifDescr'] : (string) $inv['ifAlias']);
-                    } else {
-                        $alias = (string) $inv['ifAlias'];
-                    }
-                    $alias = self::sanitizeUtf8($alias, 255);
-
-                    if ($rrdEnabled && $hs > $inv['ifSpeed']) {
-                        $needsPhpTune = true;
-                        break;
-                    }
-
-                    $admin = self::STATUS_MAP[$adminCode];
-                    $oper = self::STATUS_MAP[$operCode];
-
-                    $dirty = ! $metaOnly || $oper !== $inv['ifOperStatus'] || $admin !== $inv['ifAdminStatus'] || $hs !== $inv['ifSpeed'] || $alias !== $inv['ifAlias'];
-                    if ($dirty) {
-                        $devPortUpdates[] = [
-                            'device_id' => $did,
-                            'port_id' => $inv['port_id'],
-                            'ifName' => $inv['ifName'] !== '' ? $inv['ifName'] : "if{$ifIdx}",
-                            'oper' => $oper,
-                            'prev_oper' => $inv['ifOperStatus'],
-                            'admin' => $admin,
-                            'prev_admin' => $inv['ifAdminStatus'],
-                            'speed' => $hs,
-                            'prev_speed' => $inv['ifSpeed'],
-                            'alias' => $alias,
-                        ];
-                    }
-                    $devPortCounters[] = [
-                        'device_id' => $did,
-                        'port_id' => $inv['port_id'],
-                        'oper_status' => $oper,
-                        'ts' => $devTs,
-                        'in_oct' => $inOct,
-                        'out_oct' => $outOct,
-                        'in_pkt' => $inPkt,
-                        'out_pkt' => $outPkt,
-                        'in_err' => $inErr,
-                        'out_err' => $outErr,
-                    ];
-                    if ($rrdEnabled) {
-                        $rel = "{$safeHost}/port-id{$inv['port_id']}.rrd";
-                        if ($rrdOnlyExisting && ! is_file("{$rrdDir}/{$rel}")) {
-                            $missingPortRrds++;
-                        } else {
-                            $inErrStr = $inErr ?? 'U';
-                            $outErrStr = $outErr ?? 'U';
-                            $inPktStr = $inPkt ?? 'U';
-                            $outPktStr = $outPkt ?? 'U';
-                            $inNucastStr = $inNucast ?? 'U';
-                            $outNucastStr = $outNucast ?? 'U';
-                            $inDiscStr = $inDisc ?? 'U';
-                            $outDiscStr = $outDisc ?? 'U';
-                            $inUnkProtoStr = $inUnkProto ?? 'U';
-                            $inBcastStr = $inBcast ?? 'U';
-                            $outBcastStr = $outBcast ?? 'U';
-                            $inMcastStr = $inMcast ?? 'U';
-                            $outMcastStr = $outMcast ?? 'U';
-                            $devPortRrd[] = "UPDATE {$rel} {$devTs}:{$inOct}:{$outOct}:{$inErrStr}:{$outErrStr}:{$inPktStr}:{$outPktStr}:{$inNucastStr}:{$outNucastStr}:{$inDiscStr}:{$outDiscStr}:{$inUnkProtoStr}:{$inBcastStr}:{$outBcastStr}:{$inMcastStr}:{$outMcastStr}";
-                        }
-                    }
-                    if ($tsdbEnabled) {
-                        $ifNameTag = Sinks::escapeTag($inv['ifName'] !== '' ? $inv['ifName'] : "if{$ifIdx}");
-                        $fields = ["ifInOctets={$inOct}", "ifOutOctets={$outOct}"];
-                        if ($inPkt !== null) {
-                            $fields[] = "ifInUcastPkts={$inPkt}";
-                        }
-                        if ($outPkt !== null) {
-                            $fields[] = "ifOutUcastPkts={$outPkt}";
-                        }
-                        if ($inNucast !== null) {
-                            $fields[] = "ifInNUcastPkts={$inNucast}";
-                        }
-                        if ($outNucast !== null) {
-                            $fields[] = "ifOutNUcastPkts={$outNucast}";
-                        }
-                        if ($inErr !== null) {
-                            $fields[] = "ifInErrors={$inErr}";
-                        }
-                        if ($outErr !== null) {
-                            $fields[] = "ifOutErrors={$outErr}";
-                        }
-                        if ($inDisc !== null) {
-                            $fields[] = "ifInDiscards={$inDisc}";
-                        }
-                        if ($outDisc !== null) {
-                            $fields[] = "ifOutDiscards={$outDisc}";
-                        }
-                        if ($inUnkProto !== null) {
-                            $fields[] = "ifInUnknownProtos={$inUnkProto}";
-                        }
-                        if ($inBcast !== null) {
-                            $fields[] = "ifInBroadcastPkts={$inBcast}";
-                        }
-                        if ($outBcast !== null) {
-                            $fields[] = "ifOutBroadcastPkts={$outBcast}";
-                        }
-                        if ($inMcast !== null) {
-                            $fields[] = "ifInMulticastPkts={$inMcast}";
-                        }
-                        if ($outMcast !== null) {
-                            $fields[] = "ifOutMulticastPkts={$outMcast}";
-                        }
-                        $devPortTsdb[] = "ports,hostname={$hostTag},port_id={$inv['port_id']},ifName={$ifNameTag} " . implode(',', $fields) . " {$devTs}";
-                    }
+                    array_push($tsdbLines, ...$portBatch['tsdb_lines']);
                 }
-            }
-            $pOk = $portsAttempted ? (! $needsPhpTune && $completePorts === $expectedPorts && $missingPortRrds === 0) : null;
-            if ($pOk === true) {
-                $portsPolled += $completePorts;
-                array_push($portUpdates, ...$devPortUpdates);
-                array_push($portCounters, ...$devPortCounters);
-                foreach ($devPortRrd as $line) {
-                    $rrdLines[] = $line;
-                    $rrdItems[] = ['line' => $line, 'device_id' => $did, 'module' => 'ports'];
-                }
-                array_push($tsdbLines, ...$devPortTsdb);
             }
 
             $prOk = $procsAttempted ? false : ($pollProcs && ! ($dev['processors_complete'] ?? true) ? false : null);
@@ -658,6 +529,29 @@ final class AsyncSnmpPoller
                     }
                     array_push($tsdbLines, ...$devBgpTsdb);
                 }
+            }
+
+            $deviceSucceededModules = ($portsAttempted && $pOk === true ? 1 : 0)
+                + ($procsAttempted && $prOk === true ? 1 : 0)
+                + ($memsAttempted && $mOk === true ? 1 : 0)
+                + ($sensorsAttempted && $sOk === true ? 1 : 0)
+                + ($storageAttempted && $stOk === true ? 1 : 0)
+                + ($bgpAttempted && $bOk === true ? 1 : 0);
+            $succeededModules += $deviceSucceededModules;
+
+            $anyAttemptedFailed = ($portsAttempted && $pOk !== true)
+                || ($procsAttempted && $prOk !== true)
+                || ($memsAttempted && $mOk !== true)
+                || ($sensorsAttempted && $sOk !== true)
+                || ($storageAttempted && $stOk !== true)
+                || ($bgpAttempted && $bOk !== true);
+
+            if ($deviceSucceededModules === 0) {
+                $errDevices++;
+            } elseif (! empty($st['ports_error']) || ! empty($st['scalar_error']) || $anyAttemptedFailed) {
+                $partialDevices++;
+            } else {
+                $okDevices++;
             }
 
             $redisStates[] = [
@@ -1133,6 +1027,9 @@ final class AsyncSnmpPoller
             'ok_devices' => $okDevices,
             'partial_devices' => $partialDevices,
             'err_devices' => $errDevices,
+            'attempted_devices' => $attemptedDevices,
+            'skipped_devices' => $skippedDevices,
+            'succeeded_modules' => $succeededModules,
             'ports_polled' => $portsPolled,
             'processors_polled' => $procsPolled,
             'mempools_polled' => $memsPolled,
@@ -1200,15 +1097,258 @@ final class AsyncSnmpPoller
         return ctype_digit($s) ? $s : '0';
     }
 
-    private static function sumCounters(?string $a, ?string $b): string
-    {
-        $va = $a ?? '0';
-        $vb = $b ?? '0';
-        if (function_exists('bcadd')) {
-            return bcadd($va, $vb, 0);
+    /**
+     * Format polled SNMP port columns into SQL updates, counter baselines, RRD lines, and VictoriaMetrics lines.
+     *
+     * Requires BOTH multicast and broadcast counters per direction before publishing combined
+     * `INNUCASTPKTS`/`OUTNUCASTPKTS` totals (preventing false counter spikes when one OID is absent),
+     * and defers port speed increases to PHP whenever RRD storage is active (even without `rrdcached`)
+     * so `PortRrd::tune()` can raise local RRD ceiling limits.
+     *
+     * @param  array<int, array<string, mixed>>  $portsInventory
+     * @param  array<int, array<string, mixed>>  $portData
+     * @return array{
+     *     ports_ok: bool,
+     *     needs_php_tune: bool,
+     *     complete_ports: int,
+     *     missing_port_rrds: int,
+     *     port_updates: list<array<string, mixed>>,
+     *     port_counters: list<array<string, mixed>>,
+     *     rrd_lines: list<string>,
+     *     tsdb_lines: list<string>
+     * }
+     */
+    public static function formatPortSamples(
+        int $deviceId,
+        string $hostname,
+        array $portsInventory,
+        array $portData,
+        int $devTs,
+        bool $rrdEnabled,
+        bool $rrdActive,
+        string $rrdDir,
+        bool $rrdOnlyExisting,
+        bool $tsdbEnabled,
+        bool $metaOnly,
+    ): array {
+        $safeHost = self::safeRrdName(trim($hostname, '[]'));
+        $hostTag = Sinks::escapeTag($hostname);
+        $expectedPorts = count($portsInventory);
+        $completePorts = 0;
+        $missingPortRrds = 0;
+        $needsPhpTune = false;
+        $devPortUpdates = [];
+        $devPortCounters = [];
+        $devPortRrd = [];
+        $devPortTsdb = [];
+
+        foreach ($portsInventory as $ifIdx => $inv) {
+            $cols = $portData[$ifIdx] ?? null;
+            if (! is_array($cols)) {
+                continue;
+            }
+            if (
+                ! isset($cols['.1.3.6.1.2.1.31.1.1.1.6'], $cols['.1.3.6.1.2.1.31.1.1.1.10'], $cols['.1.3.6.1.2.1.2.2.1.7'], $cols['.1.3.6.1.2.1.2.2.1.8'])
+            ) {
+                continue;
+            }
+            $adminCode = (int) $cols['.1.3.6.1.2.1.2.2.1.7'];
+            $operCode = (int) $cols['.1.3.6.1.2.1.2.2.1.8'];
+            if (! isset(self::STATUS_MAP[$adminCode], self::STATUS_MAP[$operCode])) {
+                continue;
+            }
+
+            $completePorts++;
+            $inOct = self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.6']);
+            $outOct = self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.10']);
+            $inPkt = isset($cols['.1.3.6.1.2.1.31.1.1.1.7']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.7']) : null;
+            $outPkt = isset($cols['.1.3.6.1.2.1.31.1.1.1.11']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.11']) : null;
+            $inErr = isset($cols['.1.3.6.1.2.1.2.2.1.14']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.14']) : null;
+            $outErr = isset($cols['.1.3.6.1.2.1.2.2.1.20']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.20']) : null;
+            $inDisc = isset($cols['.1.3.6.1.2.1.2.2.1.13']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.13']) : null;
+            $outDisc = isset($cols['.1.3.6.1.2.1.2.2.1.19']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.19']) : null;
+            $inUnkProto = isset($cols['.1.3.6.1.2.1.2.2.1.15']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.15']) : null;
+            $inMcast = isset($cols['.1.3.6.1.2.1.31.1.1.1.8']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.8']) : null;
+            $inBcast = isset($cols['.1.3.6.1.2.1.31.1.1.1.9']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.9']) : null;
+            $outMcast = isset($cols['.1.3.6.1.2.1.31.1.1.1.12']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.12']) : null;
+            $outBcast = isset($cols['.1.3.6.1.2.1.31.1.1.1.13']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.13']) : null;
+            $inNucast = self::computeNonUnicastCounter($inMcast, $inBcast);
+            $outNucast = self::computeNonUnicastCounter($outMcast, $outBcast);
+
+            // Honor speed overrides; per RFC 2863 ifHighSpeed=0 means <500kbps/unknown so preserve existing ifSpeed
+            if (isset($inv['speed_override'])) {
+                $hs = (int) $inv['speed_override'];
+            } elseif (isset($cols['.1.3.6.1.2.1.31.1.1.1.15']) && (int) $cols['.1.3.6.1.2.1.31.1.1.1.15'] > 0) {
+                $hs = ((int) $cols['.1.3.6.1.2.1.31.1.1.1.15']) * 1000000;
+            } else {
+                $hs = (int) $inv['ifSpeed'];
+            }
+
+            // Honor alias override and match port_fill_missing_and_trim() (fall back to ifDescr when SNMP ifAlias is empty)
+            if (isset($inv['alias_override'])) {
+                $alias = $inv['alias_override'] === '1' ? (string) $inv['ifAlias'] : (string) $inv['alias_override'];
+            } elseif (isset($cols['.1.3.6.1.2.1.31.1.1.1.18'])) {
+                $rawAlias = trim((string) $cols['.1.3.6.1.2.1.31.1.1.1.18']);
+                $alias = $rawAlias !== '' ? $rawAlias : ((string) ($inv['ifDescr'] ?? '') !== '' ? (string) $inv['ifDescr'] : (string) $inv['ifAlias']);
+            } else {
+                $alias = (string) $inv['ifAlias'];
+            }
+            $alias = self::sanitizeUtf8($alias, 255);
+
+            // Defer speed upgrades to PHP whenever RRD storage is active (with or without rrdcached) so PortRrd::tune() runs
+            if ($rrdActive && $hs > (int) $inv['ifSpeed']) {
+                $needsPhpTune = true;
+                break;
+            }
+
+            $admin = self::STATUS_MAP[$adminCode];
+            $oper = self::STATUS_MAP[$operCode];
+
+            $dirty = ! $metaOnly || $oper !== $inv['ifOperStatus'] || $admin !== $inv['ifAdminStatus'] || $hs !== (int) $inv['ifSpeed'] || $alias !== $inv['ifAlias'];
+            if ($dirty) {
+                $devPortUpdates[] = [
+                    'device_id' => $deviceId,
+                    'port_id' => $inv['port_id'],
+                    'ifName' => $inv['ifName'] !== '' ? $inv['ifName'] : "if{$ifIdx}",
+                    'oper' => $oper,
+                    'prev_oper' => $inv['ifOperStatus'],
+                    'admin' => $admin,
+                    'prev_admin' => $inv['ifAdminStatus'],
+                    'speed' => $hs,
+                    'prev_speed' => (int) $inv['ifSpeed'],
+                    'alias' => $alias,
+                ];
+            }
+            $devPortCounters[] = [
+                'device_id' => $deviceId,
+                'port_id' => $inv['port_id'],
+                'oper_status' => $oper,
+                'ts' => $devTs,
+                'in_oct' => $inOct,
+                'out_oct' => $outOct,
+                'in_pkt' => $inPkt,
+                'out_pkt' => $outPkt,
+                'in_err' => $inErr,
+                'out_err' => $outErr,
+            ];
+            if ($rrdEnabled) {
+                $rel = "{$safeHost}/port-id{$inv['port_id']}.rrd";
+                if ($rrdOnlyExisting && ! is_file("{$rrdDir}/{$rel}")) {
+                    $missingPortRrds++;
+                } else {
+                    $inErrStr = $inErr ?? 'U';
+                    $outErrStr = $outErr ?? 'U';
+                    $inPktStr = $inPkt ?? 'U';
+                    $outPktStr = $outPkt ?? 'U';
+                    $inNucastStr = $inNucast ?? 'U';
+                    $outNucastStr = $outNucast ?? 'U';
+                    $inDiscStr = $inDisc ?? 'U';
+                    $outDiscStr = $outDisc ?? 'U';
+                    $inUnkProtoStr = $inUnkProto ?? 'U';
+                    $inBcastStr = $inBcast ?? 'U';
+                    $outBcastStr = $outBcast ?? 'U';
+                    $inMcastStr = $inMcast ?? 'U';
+                    $outMcastStr = $outMcast ?? 'U';
+                    $devPortRrd[] = "UPDATE {$rel} {$devTs}:{$inOct}:{$outOct}:{$inErrStr}:{$outErrStr}:{$inPktStr}:{$outPktStr}:{$inNucastStr}:{$outNucastStr}:{$inDiscStr}:{$outDiscStr}:{$inUnkProtoStr}:{$inBcastStr}:{$outBcastStr}:{$inMcastStr}:{$outMcastStr}";
+                }
+            }
+            if ($tsdbEnabled) {
+                $ifNameTag = Sinks::escapeTag($inv['ifName'] !== '' ? $inv['ifName'] : "if{$ifIdx}");
+                $fields = ["ifInOctets={$inOct}", "ifOutOctets={$outOct}"];
+                if ($inPkt !== null) {
+                    $fields[] = "ifInUcastPkts={$inPkt}";
+                }
+                if ($outPkt !== null) {
+                    $fields[] = "ifOutUcastPkts={$outPkt}";
+                }
+                if ($inNucast !== null) {
+                    $fields[] = "ifInNUcastPkts={$inNucast}";
+                }
+                if ($outNucast !== null) {
+                    $fields[] = "ifOutNUcastPkts={$outNucast}";
+                }
+                if ($inErr !== null) {
+                    $fields[] = "ifInErrors={$inErr}";
+                }
+                if ($outErr !== null) {
+                    $fields[] = "ifOutErrors={$outErr}";
+                }
+                if ($inDisc !== null) {
+                    $fields[] = "ifInDiscards={$inDisc}";
+                }
+                if ($outDisc !== null) {
+                    $fields[] = "ifOutDiscards={$outDisc}";
+                }
+                if ($inUnkProto !== null) {
+                    $fields[] = "ifInUnknownProtos={$inUnkProto}";
+                }
+                if ($inBcast !== null) {
+                    $fields[] = "ifInBroadcastPkts={$inBcast}";
+                }
+                if ($outBcast !== null) {
+                    $fields[] = "ifOutBroadcastPkts={$outBcast}";
+                }
+                if ($inMcast !== null) {
+                    $fields[] = "ifInMulticastPkts={$inMcast}";
+                }
+                if ($outMcast !== null) {
+                    $fields[] = "ifOutMulticastPkts={$outMcast}";
+                }
+                $devPortTsdb[] = "ports,hostname={$hostTag},port_id={$inv['port_id']},ifName={$ifNameTag} " . implode(',', $fields) . " {$devTs}";
+            }
         }
 
-        return (string) ((int) $va + (int) $vb);
+        $portsOk = ! $needsPhpTune && $completePorts === $expectedPorts && $missingPortRrds === 0;
+
+        return [
+            'ports_ok' => $portsOk,
+            'needs_php_tune' => $needsPhpTune,
+            'complete_ports' => $completePorts,
+            'missing_port_rrds' => $missingPortRrds,
+            'port_updates' => $portsOk ? $devPortUpdates : [],
+            'port_counters' => $portsOk ? $devPortCounters : [],
+            'rrd_lines' => $portsOk ? $devPortRrd : [],
+            'tsdb_lines' => $portsOk ? $devPortTsdb : [],
+        ];
+    }
+
+    /**
+     * Combine multicast + broadcast packet counters only when BOTH components are present.
+     * Substituting 0 for a missing component collapses the cumulative series and creates a false spike on recovery.
+     */
+    public static function computeNonUnicastCounter(?string $multicast, ?string $broadcast): ?string
+    {
+        if ($multicast === null || $broadcast === null) {
+            return null;
+        }
+
+        return self::sumCounters($multicast, $broadcast);
+    }
+
+    private static function sumCounters(string $a, string $b): string
+    {
+        if (function_exists('bcadd')) {
+            return bcadd($a, $b, 0);
+        }
+
+        // Exact arbitrary-precision decimal addition (safe for 64-bit Counter64 values beyond PHP_INT_MAX)
+        $la = strlen($a);
+        $lb = strlen($b);
+        $max = max($la, $lb);
+        $carry = 0;
+        $out = '';
+        for ($i = 1; $i <= $max; $i++) {
+            $da = $i <= $la ? (int) $a[$la - $i] : 0;
+            $db = $i <= $lb ? (int) $b[$lb - $i] : 0;
+            $sum = $da + $db + $carry;
+            $out = ($sum % 10) . $out;
+            $carry = intdiv($sum, 10);
+        }
+        if ($carry > 0) {
+            $out = $carry . $out;
+        }
+
+        return ltrim($out, '0') ?: '0';
     }
 
     private static function extractNumber(mixed $raw): ?float

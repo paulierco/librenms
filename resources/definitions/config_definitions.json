@@ -7799,19 +7799,12 @@
             "order": 8,
             "type": "text"
         },
-        "fast_poller.use_db_fallback": {
-            "default": false,
-            "group": "poller",
-            "section": "fast_poller",
-            "order": 9,
-            "type": "boolean"
-        },
         "fast_poller.full_php_ports_interval": {
             "default": 3600,
             "units": "seconds",
             "group": "poller",
             "section": "fast_poller",
-            "order": 10,
+            "order": 9,
             "type": "integer"
         },
         "fast_poller.snmp_interval_secs": {

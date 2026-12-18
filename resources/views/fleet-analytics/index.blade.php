@@ -180,6 +180,7 @@
                                         <th>{{ __('Port') }}</th>
                                         <th>{{ __('Alias') }}</th>
                                         <th>{{ __('Status') }}</th>
+                                        <th>{{ __('Last Observed (UTC)') }}</th>
                                         <th>{{ __('Unused Days') }}</th>
                                     </tr>
                                 </thead>
@@ -190,14 +191,49 @@
                                             <td><a href="{{ url('device/' . $u['device_id'] . '/tab=port/port=' . $u['port_id'] . '/') }}">{{ $u['ifName'] }}</a></td>
                                             <td>{{ $u['ifAlias'] }}</td>
                                             <td><span class="label label-danger">{{ $u['last_oper_status'] }}</span></td>
+                                            <td>{{ ! empty($u['last_observed_at']) ? gmdate('Y-m-d H:i', (int) $u['last_observed_at']) : '—' }}</td>
                                             <td><strong>{{ $u['unused_days'] }}</strong></td>
                                         </tr>
                                     @empty
-                                        <tr><td colspan="5" class="text-muted text-center">{{ __('No ports unused for >= :days days.', ['days' => $days]) }}</td></tr>
+                                        <tr><td colspan="6" class="text-muted text-center">{{ __('No confirmed unused ports for >= :days days.', ['days' => $days]) }}</td></tr>
                                     @endforelse
                                 </tbody>
                             </table>
                         </div>
+
+                        @if(! empty($uncertainPorts))
+                            <div class="alert alert-info" style="margin-top: 20px; margin-bottom: 10px;">
+                                <i class="fa fa-info-circle fa-fw"></i>
+                                <strong>{{ __('Excluded / Uncertain Coverage (:count):', ['count' => count($uncertainPorts)]) }}</strong>
+                                {{ __('These ports met the age threshold but were excluded from reclamation recommendations because the device is offline, polling observations are stale, or the interface status is unknown.') }}
+                            </div>
+                            <div class="table-responsive">
+                                <table class="table table-striped table-hover table-condensed">
+                                    <thead>
+                                        <tr>
+                                            <th>{{ __('Device') }}</th>
+                                            <th>{{ __('Port') }}</th>
+                                            <th>{{ __('Reason') }}</th>
+                                            <th>{{ __('Recorded / Current Status') }}</th>
+                                            <th>{{ __('Last Observed (UTC)') }}</th>
+                                            <th>{{ __('Age (Days)') }}</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        @foreach($uncertainPorts as $uc)
+                                            <tr>
+                                                <td><a href="{{ url('device/' . $uc['device_id']) }}">{{ $uc['hostname'] }}</a></td>
+                                                <td><a href="{{ url('device/' . $uc['device_id'] . '/tab=port/port=' . $uc['port_id'] . '/') }}">{{ $uc['ifName'] }}</a></td>
+                                                <td><span class="label label-warning">{{ $uc['reason'] }}</span></td>
+                                                <td>{{ $uc['last_oper_status'] }} / {{ $uc['current_oper_status'] }}</td>
+                                                <td>{{ ! empty($uc['last_observed_at']) ? gmdate('Y-m-d H:i', (int) $uc['last_observed_at']) : '—' }}</td>
+                                                <td>{{ $uc['unused_days'] }}</td>
+                                            </tr>
+                                        @endforeach
+                                    </tbody>
+                                </table>
+                            </div>
+                        @endif
                     </div>
                 </div>
             @endif
@@ -335,6 +371,15 @@
                                class="btn btn-default" target="_blank">JSON</a>
                         </form>
 
+                        @if(empty($backendError) && ($anomalyMeta['evaluated_series'] ?? 0) > 0)
+                            <p class="text-muted" style="margin-bottom: 10px;">
+                                {{ __('Evaluated :evaluated series against the :baseline baseline', ['evaluated' => $anomalyMeta['evaluated_series'], 'baseline' => $baseline]) }}
+                                @if(($anomalyMeta['missing_baseline_series'] ?? 0) > 0)
+                                    ({{ __(':missing skipped without baseline history', ['missing' => $anomalyMeta['missing_baseline_series']]) }})
+                                @endif
+                            </p>
+                        @endif
+
                         <div class="table-responsive">
                             <table class="table table-striped table-hover table-condensed">
                                 <thead>
@@ -381,7 +426,13 @@
                                             <td><strong>{{ $a['z_score'] > 0 ? '+' : '' }}{{ $a['z_score'] }}σ</strong></td>
                                         </tr>
                                     @empty
-                                        <tr><td colspan="6" class="text-muted text-center">{{ __('No anomalies exceeding :zσ over the :b baseline.', ['z' => $zThreshold, 'b' => $baseline]) }}</td></tr>
+                                        @if(! empty($backendError))
+                                            <tr><td colspan="6" class="text-warning text-center">{{ __('Anomaly detection did not complete because the metrics backend is unavailable.') }}</td></tr>
+                                        @elseif(($anomalyMeta['status'] ?? 'ok') === 'insufficient_data')
+                                            <tr><td colspan="6" class="text-warning text-center">{{ __('Insufficient baseline data to evaluate anomalies over the :b baseline (:current current series, :missing missing baseline).', ['b' => $baseline, 'current' => $anomalyMeta['current_series'] ?? 0, 'missing' => $anomalyMeta['missing_baseline_series'] ?? 0]) }}</td></tr>
+                                        @else
+                                            <tr><td colspan="6" class="text-muted text-center">{{ __('No anomalies exceeding :zσ across :n evaluated series over the :b baseline.', ['z' => $zThreshold, 'n' => $anomalyMeta['evaluated_series'] ?? 0, 'b' => $baseline]) }}</td></tr>
+                                        @endif
                                     @endforelse
                                 </tbody>
                             </table>

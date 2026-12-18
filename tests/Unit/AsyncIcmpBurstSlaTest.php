@@ -6,6 +6,7 @@ namespace LibreNMS\Tests\Unit;
 
 use App\Console\Commands\FastPingRun;
 use App\Facades\LibrenmsConfig;
+use LibreNMS\Enum\AddressFamily;
 use LibreNMS\Polling\AsyncIcmpPinger;
 use LibreNMS\Tests\TestCase;
 
@@ -71,5 +72,62 @@ final class AsyncIcmpBurstSlaTest extends TestCase
             'loss_pct' => 0.0,
         ], 1700000000);
         $this->assertStringNotContainsString("\n", $sanitized);
+    }
+
+    public function test_fair_dns_budget_converges_large_hostname_fleet_without_tail_starvation(): void
+    {
+        FastPingRun::resetDnsState();
+        try {
+            $rows = [];
+            for ($i = 1; $i <= 2000; $i++) {
+                $rows[] = [
+                    'device_id' => $i,
+                    'hostname' => sprintf('dev-%04d.example.test', $i),
+                    'primary_target' => sprintf('dev-%04d.example.test', $i),
+                    'fallback_ip' => '',
+                    'family' => AddressFamily::IPv4,
+                ];
+            }
+
+            /** @var array<string, int> $lookupsPerHost */
+            $lookupsPerHost = [];
+            $resolver = static function (string $host) use (&$lookupsPerHost): string {
+                $lookupsPerHost[$host] = ($lookupsPerHost[$host] ?? 0) + 1;
+                $num = (int) substr($host, 4, 4);
+
+                return sprintf('10.%d.%d.%d', intdiv($num, 65536) % 256, intdiv($num, 256) % 256, $num % 256);
+            };
+
+            $baseNow = 1_750_000_000.0;
+            // Sweep 1 resolves 50 cold hosts and defers the remaining 1950
+            $firstSweep = FastPingRun::resolvePingTargets($rows, $baseNow, $resolver, 50);
+            $this->assertCount(50, $firstSweep);
+            $this->assertSame(1950, FastPingRun::lastDeferredDnsCount());
+
+            // Sweeps 2..40 (15s apart): cold queue drains completely to 100% fleet coverage (2,000 / 2,000)
+            $sweep40 = [];
+            for ($s = 2; $s <= 40; $s++) {
+                $sweep40 = FastPingRun::resolvePingTargets($rows, $baseNow + (($s - 1) * 15), $resolver, 50);
+            }
+            $this->assertCount(2000, $sweep40);
+            $this->assertSame(0, FastPingRun::lastDeferredDnsCount());
+            $this->assertCount(2000, $lookupsPerHost);
+
+            // Sweeps 41..120: oldest-expired-first refresh rotates evenly across ALL 2,000 devices with zero starvation
+            for ($s = 41; $s <= 120; $s++) {
+                $resolved = FastPingRun::resolvePingTargets($rows, $baseNow + (($s - 1) * 15), $resolver, 50);
+                $this->assertCount(2000, $resolved);
+                $this->assertSame(0, FastPingRun::lastDeferredDnsCount());
+            }
+            $this->assertGreaterThanOrEqual(2, min($lookupsPerHost));
+
+            // Stale-IP reuse cap: an expired cache entry older than MAX_STALE_DNS_AGE_SEC is dropped when budget=0
+            $singleRow = [$rows[0]];
+            $tooStale = FastPingRun::resolvePingTargets($singleRow, $baseNow + 10_000.0, $resolver, 0);
+            $this->assertSame([], $tooStale);
+            $this->assertSame(1, FastPingRun::lastDeferredDnsCount());
+        } finally {
+            FastPingRun::resetDnsState();
+        }
     }
 }

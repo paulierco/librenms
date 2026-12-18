@@ -21,6 +21,7 @@ class UnusedPortsReport extends LnmsCommand
         $this->addOption('device', null, InputOption::VALUE_REQUIRED, 'Filter by device_id');
         $this->addOption('mac', null, InputOption::VALUE_REQUIRED, 'Look up historical switch-port intervals for a MAC address');
         $this->addOption('limit', 'l', InputOption::VALUE_REQUIRED, 'Maximum rows to return', '200');
+        $this->addOption('include-uncertain', null, InputOption::VALUE_NONE, 'Also list ports excluded due to offline devices, stale observations, or unknown status');
         $this->addOption('json', null, InputOption::VALUE_NONE, 'Output results as JSON');
     }
 
@@ -68,30 +69,48 @@ class UnusedPortsReport extends LnmsCommand
             return self::INVALID;
         }
         $days = (int) $rawDays;
+        $includeUncertain = (bool) $this->option('include-uncertain');
         $rows = PortActivityTracker::unusedPorts($days, $deviceId, $limit);
+        $uncertain = $includeUncertain ? PortActivityTracker::uncertainPorts($days, $deviceId, $limit) : [];
 
         if ((bool) $this->option('json')) {
-            $this->line((string) json_encode($rows, JSON_PRETTY_PRINT));
+            $payload = $includeUncertain
+                ? ['unused' => $rows, 'uncertain' => $uncertain]
+                : $rows;
+            $this->line((string) json_encode($payload, JSON_PRETTY_PRINT));
 
             return self::SUCCESS;
         }
 
         if ($rows === []) {
-            $this->info("No ports unused for >= {$days} days.");
-
-            return self::SUCCESS;
+            $this->info("No confirmed continuously monitored ports unused for >= {$days} days.");
+        } else {
+            $this->table(
+                ['Device', 'Port', 'Alias', 'Status', 'Unused Days'],
+                array_map(static fn (array $r): array => [
+                    $r['hostname'],
+                    $r['ifName'],
+                    $r['ifAlias'],
+                    $r['last_oper_status'],
+                    $r['unused_days'],
+                ], $rows)
+            );
         }
 
-        $this->table(
-            ['Device', 'Port', 'Alias', 'Status', 'Unused Days'],
-            array_map(static fn (array $r): array => [
-                $r['hostname'],
-                $r['ifName'],
-                $r['ifAlias'],
-                $r['last_oper_status'],
-                $r['unused_days'],
-            ], $rows)
-        );
+        if ($includeUncertain && $uncertain !== []) {
+            $this->warn(sprintf('Excluded %d uncertain port(s) lacking recent confirmed-down evidence:', count($uncertain)));
+            $this->table(
+                ['Device', 'Port', 'Status', 'Current Status', 'Reason', 'Age Days'],
+                array_map(static fn (array $u): array => [
+                    $u['hostname'],
+                    $u['ifName'],
+                    $u['last_oper_status'],
+                    $u['current_oper_status'],
+                    $u['reason'],
+                    $u['unused_days'],
+                ], $uncertain)
+            );
+        }
 
         return self::SUCCESS;
     }

@@ -17,6 +17,18 @@ use Illuminate\Support\Facades\Schema;
  */
 final class PortActivityTracker
 {
+    /** @var list<string> Lowercase confirmed-down operational statuses stored in `port_activity.last_oper_status` */
+    public const array EXPLICIT_DOWN_STATUSES = ['down', 'notpresent', 'lowerlayerdown'];
+
+    /** @var list<string> Confirmed-down RFC 2863 `ports.ifOperStatus` values (handles both SNMP camelCase and lowercase; excludes up, unknown, testing, null) */
+    public const array PORT_EXPLICIT_DOWN_STATUSES = ['down', 'notPresent', 'notpresent', 'lowerLayerDown', 'lowerlayerdown'];
+
+    /** Low-frequency observation heartbeat for steady down ports (1 write/day proves continued monitoring) */
+    public const int OBSERVATION_REFRESH_SECS = 86400;
+
+    /** Monitoring gaps longer than this restart the continuous inactivity window and disqualify stale rows */
+    public const int MAX_MONITORING_GAP_SECS = 172800;
+
     private static ?bool $hasPortActivityTable = null;
     private static ?bool $hasMacHistoryTable = null;
     private static ?bool $hasIpv6NdTable = null;
@@ -71,13 +83,17 @@ final class PortActivityTracker
         array $existing,
         int $nowTs,
         int $refreshIntervalSecs = 3600,
+        int $observationRefreshSecs = self::OBSERVATION_REFRESH_SECS,
+        int $maxMonitoringGapSecs = self::MAX_MONITORING_GAP_SECS,
     ): array {
         $upserts = [];
         $refreshIntervalSecs = max(60, $refreshIntervalSecs);
+        $observationRefreshSecs = max(3600, $observationRefreshSecs);
+        $maxMonitoringGapSecs = max($observationRefreshSecs, $maxMonitoringGapSecs);
 
         foreach ($observed as $row) {
             $pid = $row['port_id'];
-            $status = substr(strtolower(trim($row['oper_status'])), 0, 16) ?: 'down';
+            $status = substr(strtolower(trim($row['oper_status'])), 0, 16) ?: 'unknown';
             $isUp = $status === 'up';
             $hasTraffic = $row['has_traffic'];
             $prev = $existing[$pid] ?? null;
@@ -97,19 +113,28 @@ final class PortActivityTracker
                 continue;
             }
 
+            $prevUpdatedAt = (int) ($prev['updated_at'] ?? 0);
+            $ageSinceObservation = $prevUpdatedAt > 0 ? ($nowTs - $prevUpdatedAt) : 0;
+            $monitoringGap = $prevUpdatedAt > 0 && $ageSinceObservation > $maxMonitoringGapSecs;
+            $observationNeedsRefresh = $prevUpdatedAt > 0 && $ageSinceObservation >= $observationRefreshSecs;
+
             $statusChanged = $prev['last_oper_status'] !== $status;
             $upNeedsRefresh = $isUp && ($prev['last_up_at'] === null || ($nowTs - $prev['last_up_at']) >= $refreshIntervalSecs);
             $trafficNeedsRefresh = $hasTraffic && ($prev['last_traffic_at'] === null || ($nowTs - $prev['last_traffic_at']) >= $refreshIntervalSecs);
 
-            if (! $statusChanged && ! $upNeedsRefresh && ! $trafficNeedsRefresh) {
+            if (! $statusChanged && ! $upNeedsRefresh && ! $trafficNeedsRefresh && ! $observationNeedsRefresh) {
                 continue;
             }
+
+            // Restart the continuous observation baseline after a material monitoring gap so unobserved intervals
+            // cannot be counted toward consecutive inactivity.
+            $firstSeenAt = $monitoringGap ? $nowTs : ($prev['first_seen_at'] ?? $nowTs);
 
             $upserts[] = [
                 'port_id' => $pid,
                 'device_id' => $row['device_id'],
                 'last_oper_status' => $status,
-                'first_seen_at' => $prev['first_seen_at'] ?? $nowTs,
+                'first_seen_at' => $firstSeenAt,
                 'last_up_at' => $isUp ? $nowTs : $prev['last_up_at'],
                 'last_traffic_at' => $hasTraffic ? $nowTs : $prev['last_traffic_at'],
                 'state_changes' => $prev['state_changes'] + ($statusChanged ? 1 : 0),
@@ -156,7 +181,7 @@ final class PortActivityTracker
                 DB::table('port_activity')->upsert(
                     $chunk,
                     ['port_id'],
-                    ['device_id', 'last_oper_status', 'last_up_at', 'last_traffic_at', 'state_changes', 'updated_at'],
+                    ['device_id', 'last_oper_status', 'first_seen_at', 'last_up_at', 'last_traffic_at', 'state_changes', 'updated_at'],
                 );
             }
         } catch (\Throwable $throwable) {
@@ -327,13 +352,24 @@ final class PortActivityTracker
     }
 
     /**
-     * Query switch ports that have been operationally down with no traffic for at least `$days`.
+     * Query switch ports with confirmed continuous monitoring showing an explicit down status
+     * and zero traffic for at least `$days` on an online device.
+     *
+     * Excludes offline devices (`devices.status != 1`), unknown/null statuses, and rows without
+     * a recent successful observation (`updated_at < now - maxObservationAgeSecs`); those appear
+     * separately via `uncertainPorts()`.
      *
      * @param  list<int>|null  $allowedDeviceIds
-     * @return list<array{device_id:int, hostname:string, port_id:int, ifName:string, ifAlias:string, last_oper_status:string, last_up_at:?int, last_traffic_at:?int, unused_days:int}>
+     * @return list<array{device_id:int, hostname:string, port_id:int, ifName:string, ifAlias:string, last_oper_status:string, last_up_at:?int, last_traffic_at:?int, last_observed_at:int, unused_days:int}>
      */
-    public static function unusedPorts(int $days = 90, ?int $deviceId = null, int $limit = 200, ?array $allowedDeviceIds = null): array
-    {
+    public static function unusedPorts(
+        int $days = 90,
+        ?int $deviceId = null,
+        int $limit = 200,
+        ?array $allowedDeviceIds = null,
+        ?int $nowTs = null,
+        int $maxObservationAgeSecs = self::MAX_MONITORING_GAP_SECS,
+    ): array {
         if (! self::hasPortActivityTable()) {
             return [];
         }
@@ -341,19 +377,20 @@ final class PortActivityTracker
             return [];
         }
 
-        $nowTs = time();
-        $cutoff = $nowTs - (max(1, $days) * 86400);
+        $now = $nowTs ?? time();
+        $cutoff = $now - (max(1, $days) * 86400);
+        $obsCutoff = $now - max(3600, $maxObservationAgeSecs);
 
         $query = DB::table('port_activity as pa')
             ->join('ports as p', 'p.port_id', '=', 'pa.port_id')
             ->join('devices as d', 'd.device_id', '=', 'pa.device_id')
             ->where('d.disabled', 0)
-            ->where('pa.last_oper_status', '!=', 'up')
-            ->where(static function ($q): void {
-                $q->whereNull('p.ifOperStatus')->orWhere('p.ifOperStatus', '!=', 'up');
-            })
+            ->where('d.status', 1)
+            ->whereIn('pa.last_oper_status', self::EXPLICIT_DOWN_STATUSES)
+            ->whereIn('p.ifOperStatus', self::PORT_EXPLICIT_DOWN_STATUSES)
             ->where('p.deleted', 0)
             ->where('p.disabled', 0)
+            ->where('pa.updated_at', '>=', $obsCutoff)
             ->where('pa.first_seen_at', '>', 0)
             ->where('pa.first_seen_at', '<=', $cutoff)
             ->where(static function ($q) use ($cutoff): void {
@@ -384,15 +421,14 @@ final class PortActivityTracker
                 'pa.last_traffic_at',
                 'pa.updated_at',
             ])
-            ->orderByRaw('CASE WHEN COALESCE(pa.last_up_at, 0) >= COALESCE(pa.last_traffic_at, 0) AND COALESCE(pa.last_up_at, 0) > 0 THEN pa.last_up_at WHEN COALESCE(pa.last_traffic_at, 0) > 0 THEN pa.last_traffic_at ELSE pa.first_seen_at END ASC')
+            ->orderByRaw('CASE WHEN COALESCE(pa.last_up_at, 0) >= COALESCE(pa.last_traffic_at, 0) AND COALESCE(pa.last_up_at, 0) >= pa.first_seen_at THEN pa.last_up_at WHEN COALESCE(pa.last_traffic_at, 0) >= pa.first_seen_at THEN pa.last_traffic_at ELSE pa.first_seen_at END ASC')
             ->limit(max(1, min(2000, $limit)))
             ->get();
 
         $out = [];
         foreach ($rows as $r) {
-            $lastActive = max((int) ($r->last_up_at ?? 0), (int) ($r->last_traffic_at ?? 0));
-            $referenceTs = $lastActive > 0 ? $lastActive : (int) ($r->first_seen_at ?? 0);
-            $unusedDays = $referenceTs > 0 ? max(0, (int) floor(($nowTs - $referenceTs) / 86400)) : $days;
+            $referenceTs = max((int) ($r->last_up_at ?? 0), (int) ($r->last_traffic_at ?? 0), (int) ($r->first_seen_at ?? 0));
+            $unusedDays = $referenceTs > 0 ? max(0, (int) floor(($now - $referenceTs) / 86400)) : $days;
             $out[] = [
                 'device_id' => (int) $r->device_id,
                 'hostname' => (string) $r->hostname,
@@ -402,6 +438,118 @@ final class PortActivityTracker
                 'last_oper_status' => (string) $r->last_oper_status,
                 'last_up_at' => $r->last_up_at !== null ? (int) $r->last_up_at : null,
                 'last_traffic_at' => $r->last_traffic_at !== null ? (int) $r->last_traffic_at : null,
+                'last_observed_at' => (int) $r->updated_at,
+                'unused_days' => $unusedDays,
+            ];
+        }
+
+        return $out;
+    }
+
+    /**
+     * Query ports that meet the inactivity age window (`>= $days`) on enabled devices,
+     * but lack sufficient monitoring evidence to recommend safe reclamation
+     * (`device_offline`, `stale_observation`, or `unknown_status`).
+     *
+     * @param  list<int>|null  $allowedDeviceIds
+     * @return list<array{device_id:int, hostname:string, port_id:int, ifName:string, ifAlias:string, last_oper_status:string, current_oper_status:string, last_observed_at:int, reason:string, unused_days:int}>
+     */
+    public static function uncertainPorts(
+        int $days = 90,
+        ?int $deviceId = null,
+        int $limit = 200,
+        ?array $allowedDeviceIds = null,
+        ?int $nowTs = null,
+        int $maxObservationAgeSecs = self::MAX_MONITORING_GAP_SECS,
+    ): array {
+        if (! self::hasPortActivityTable()) {
+            return [];
+        }
+        if ($allowedDeviceIds !== null && $allowedDeviceIds === []) {
+            return [];
+        }
+
+        $now = $nowTs ?? time();
+        $cutoff = $now - (max(1, $days) * 86400);
+        $obsCutoff = $now - max(3600, $maxObservationAgeSecs);
+
+        $query = DB::table('port_activity as pa')
+            ->join('ports as p', 'p.port_id', '=', 'pa.port_id')
+            ->join('devices as d', 'd.device_id', '=', 'pa.device_id')
+            ->where('d.disabled', 0)
+            ->where('pa.last_oper_status', '!=', 'up')
+            ->where(static function ($q): void {
+                $q->whereNull('p.ifOperStatus')->orWhere('p.ifOperStatus', '!=', 'up');
+            })
+            ->where('p.deleted', 0)
+            ->where('p.disabled', 0)
+            ->where('pa.first_seen_at', '>', 0)
+            ->where('pa.first_seen_at', '<=', $cutoff)
+            ->where(static function ($q) use ($cutoff): void {
+                $q->whereNull('pa.last_up_at')->orWhere('pa.last_up_at', '<=', $cutoff);
+            })
+            ->where(static function ($q) use ($cutoff): void {
+                $q->whereNull('pa.last_traffic_at')->orWhere('pa.last_traffic_at', '<=', $cutoff);
+            })
+            ->where(static function ($q) use ($obsCutoff): void {
+                $q->where('d.status', '!=', 1)
+                    ->orWhere('pa.updated_at', '<', $obsCutoff)
+                    ->orWhereNull('p.ifOperStatus')
+                    ->orWhereNotIn('p.ifOperStatus', self::PORT_EXPLICIT_DOWN_STATUSES)
+                    ->orWhereNotIn('pa.last_oper_status', self::EXPLICIT_DOWN_STATUSES);
+            });
+
+        if ($allowedDeviceIds !== null) {
+            $query->whereIntegerInRaw('pa.device_id', $allowedDeviceIds);
+        }
+
+        if ($deviceId !== null && $deviceId > 0) {
+            $query->where('pa.device_id', $deviceId);
+        }
+
+        $rows = $query
+            ->select([
+                'pa.device_id',
+                'd.hostname',
+                'd.status as device_status',
+                'pa.port_id',
+                'p.ifName',
+                'p.ifAlias',
+                'p.ifOperStatus',
+                'pa.last_oper_status',
+                'pa.first_seen_at',
+                'pa.last_up_at',
+                'pa.last_traffic_at',
+                'pa.updated_at',
+            ])
+            ->orderBy('pa.updated_at')
+            ->limit(max(1, min(2000, $limit)))
+            ->get();
+
+        $out = [];
+        foreach ($rows as $r) {
+            $referenceTs = max((int) ($r->last_up_at ?? 0), (int) ($r->last_traffic_at ?? 0), (int) ($r->first_seen_at ?? 0));
+            $unusedDays = $referenceTs > 0 ? max(0, (int) floor(($now - $referenceTs) / 86400)) : $days;
+            $curStatus = $r->ifOperStatus !== null ? (string) $r->ifOperStatus : 'null';
+
+            if ((int) $r->device_status !== 1) {
+                $reason = 'device_offline';
+            } elseif ((int) $r->updated_at < $obsCutoff) {
+                $reason = 'stale_observation';
+            } else {
+                $reason = 'unknown_status';
+            }
+
+            $out[] = [
+                'device_id' => (int) $r->device_id,
+                'hostname' => (string) $r->hostname,
+                'port_id' => (int) $r->port_id,
+                'ifName' => (string) ($r->ifName ?? ''),
+                'ifAlias' => (string) ($r->ifAlias ?? ''),
+                'last_oper_status' => (string) $r->last_oper_status,
+                'current_oper_status' => $curStatus,
+                'last_observed_at' => (int) $r->updated_at,
+                'reason' => $reason,
                 'unused_days' => $unusedDays,
             ];
         }
@@ -503,7 +651,7 @@ final class PortActivityTracker
                     DB::table('port_activity')->upsert(
                         $delta,
                         ['port_id'],
-                        ['device_id', 'last_oper_status', 'last_up_at', 'last_traffic_at', 'state_changes', 'updated_at']
+                        ['device_id', 'last_oper_status', 'first_seen_at', 'last_up_at', 'last_traffic_at', 'state_changes', 'updated_at']
                     );
                     $written += count($delta);
                 }

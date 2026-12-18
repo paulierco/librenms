@@ -6,14 +6,13 @@ namespace LibreNMS\Util;
 
 use App\Facades\DeviceCache;
 use App\Facades\LibrenmsConfig;
-use App\Models\Port;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Redis;
 
 /**
- * Integration helper for the optional Python async sidecar poller (`misc/fast-poller-py`).
+ * Integration helper for the optional pure-PHP async sidecar poller (`lnms fast-poller:run`).
  *
- * All hooks are opt-in (disabled by default) and fail-safe: if Redis/DB cannot confirm
+ * All hooks are opt-in (disabled by default) and fail-safe: if Redis cannot confirm
  * a fresh sidecar heartbeat within `fast_poller.stale_seconds`, LibreNMS automatically
  * falls back to standard PHP polling.
  */
@@ -24,9 +23,6 @@ final class FastPoller
 
     /** @var (callable(string, string, string, int): void)|null */
     private static $redisHashWriter = null;
-
-    /** @var (callable(int): ?int)|null */
-    private static $dbPollTimeReader = null;
 
     public static function isEnabled(): bool
     {
@@ -81,28 +77,7 @@ final class FastPoller
             }
         }
 
-        if (self::hasFreshRedisModuleHeartbeat($deviceId, 'ports', $staleSeconds, $nowTs)) {
-            return true;
-        }
-
-        // Note: DB fallback must never override a recorded Redis failure (`fail_ts`), never run when Redis is
-        // unreachable (null `ports_php_sync`), and never self-trigger on PHP's own sync write.
-        if ((bool) LibrenmsConfig::get('fast_poller.use_db_fallback', false)) {
-            $failTs = self::readTimestampFromRedis(self::redisPrefix() . ":device:{$deviceId}:ports", 'fail_ts');
-            if (self::isFreshTimestamp($failTs, $staleSeconds, $nowTs)) {
-                return false;
-            }
-            $phpSyncTs = self::readTimestampFromRedis(self::redisPrefix() . ":device:{$deviceId}:ports_php_sync", 'ts');
-            if ($phpSyncTs === null) {
-                return false;
-            }
-            $dbTs = self::readLatestPortPollTimeFromDb($deviceId);
-            if ($dbTs !== null && $dbTs > ($phpSyncTs + 5) && self::isFreshTimestamp($dbTs, $staleSeconds, $nowTs)) {
-                return true;
-            }
-        }
-
-        return false;
+        return self::hasFreshRedisModuleHeartbeat($deviceId, 'ports', $staleSeconds, $nowTs);
     }
 
     /**
@@ -320,19 +295,16 @@ final class FastPoller
     }
 
     /**
-     * Test hook for overriding Redis/DB lookups without requiring live services.
+     * Test hook for overriding Redis lookups without requiring a live Redis server.
      *
      * @param  (callable(string, string): mixed)|null  $redisHashReader
-     * @param  (callable(int): ?int)|null  $dbPollTimeReader
      * @param  (callable(string, string, string, int): void)|null  $redisHashWriter
      */
     public static function setTestReaders(
         ?callable $redisHashReader,
-        ?callable $dbPollTimeReader = null,
         ?callable $redisHashWriter = null,
     ): void {
         self::$redisHashReader = $redisHashReader;
-        self::$dbPollTimeReader = $dbPollTimeReader;
         self::$redisHashWriter = $redisHashWriter;
     }
 
@@ -408,26 +380,6 @@ final class FastPoller
             Redis::expire($key, $ttlSeconds);
         } catch (\Throwable $throwable) {
             Log::debug('FastPoller Redis sync marker write failed: ' . $throwable->getMessage());
-        }
-    }
-
-    private static function readLatestPortPollTimeFromDb(int $deviceId): ?int
-    {
-        if (self::$dbPollTimeReader !== null) {
-            return (self::$dbPollTimeReader)($deviceId);
-        }
-
-        try {
-            $val = Port::query()
-                ->where('device_id', $deviceId)
-                ->where('deleted', 0)
-                ->max('poll_time');
-
-            return is_numeric($val) ? (int) $val : null;
-        } catch (\Throwable $throwable) {
-            Log::debug('FastPoller DB fallback lookup failed: ' . $throwable->getMessage());
-
-            return null;
         }
     }
 }

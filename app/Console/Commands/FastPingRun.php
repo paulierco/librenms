@@ -22,12 +22,15 @@ class FastPingRun extends LnmsCommand
     private const int DNS_CACHE_TTL_SEC = 300;
     private const int DNS_NEGATIVE_CACHE_TTL_SEC = 300;
     private const int DNS_CACHE_JITTER_SEC = 120;
+    private const int MAX_STALE_DNS_AGE_SEC = 1800;
     private const int MAX_DNS_LOOKUPS_PER_SWEEP = 50;
     private const int VM_WRITE_CHUNK = 5000;
     private const int REDIS_PIPELINE_CHUNK = 500;
 
     /** @var array<string, array{ip: string, expires: float}> */
     private static array $dnsCache = [];
+
+    private static int $lastDeferredDnsCount = 0;
 
     private bool $running = true;
     private bool $signalReceived = false;
@@ -85,6 +88,9 @@ class FastPingRun extends LnmsCommand
             $t0 = microtime(true);
             try {
                 $targets = self::loadPingTargets($pollerGroups);
+                if (self::$lastDeferredDnsCount > 0) {
+                    $this->warn(sprintf('Deferred %d DNS target(s) due to per-sweep lookup budget', self::$lastDeferredDnsCount));
+                }
             } catch (\Throwable $throwable) {
                 $this->warn('Failed to load ping targets: ' . $throwable->getMessage());
                 $targets = [];
@@ -157,6 +163,17 @@ class FastPingRun extends LnmsCommand
         return $this->running;
     }
 
+    public static function resetDnsState(): void
+    {
+        self::$dnsCache = [];
+        self::$lastDeferredDnsCount = 0;
+    }
+
+    public static function lastDeferredDnsCount(): int
+    {
+        return self::$lastDeferredDnsCount;
+    }
+
     /**
      * Load pingable IPv4/IPv6 targets using LibreNMS's Eloquent Device::canPing() scope,
      * honoring each device's configured ICMP address-family preference.
@@ -174,74 +191,211 @@ class FastPingRun extends LnmsCommand
             ->get();
 
         $icmpMethod = new IcmpPollingMethod();
-        $now = microtime(true);
-        $dnsLookupsThisSweep = 0;
-        $targets = [];
-
+        $rows = [];
         foreach ($devices as $device) {
-            $primaryTarget = trim($device->pollerTarget(), " \t\n\r\0\x0B[]");
-            $fallbackIp = trim((string) ($device->ip ?? ''), " \t\n\r\0\x0B[]");
-            if ($primaryTarget === '' && $fallbackIp === '') {
-                continue;
-            }
-            $family = $icmpMethod->resolveAddressFamily($device);
-            $ip = $primaryTarget !== ''
-                ? self::resolveTargetIp($primaryTarget, $family, $now, $dnsLookupsThisSweep)
-                : '';
-            if ($ip === '' && $fallbackIp !== '' && $fallbackIp !== $primaryTarget) {
-                $ip = self::resolveTargetIp($fallbackIp, $family, $now, $dnsLookupsThisSweep);
-            }
-            if ($ip === '') {
-                continue;
-            }
-            $targets[] = [
+            $rows[] = [
                 'device_id' => (int) $device->device_id,
                 'hostname' => (string) $device->hostname,
-                'ip' => $ip,
+                'primary_target' => trim($device->pollerTarget(), " \t\n\r\0\x0B[]"),
+                'fallback_ip' => trim((string) ($device->ip ?? ''), " \t\n\r\0\x0B[]"),
+                'family' => $icmpMethod->resolveAddressFamily($device),
             ];
         }
 
-        return $targets;
+        return self::resolvePingTargets($rows, microtime(true));
     }
 
-    private static function resolveTargetIp(string $rawTarget, ?AddressFamily $family, float $now, int &$dnsLookupsThisSweep): string
-    {
-        if (filter_var($rawTarget, FILTER_VALIDATE_IP) !== false) {
-            if ($family === AddressFamily::IPv4 && filter_var($rawTarget, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
-                return '';
+    /**
+     * Resolve device targets with fair starvation-free DNS budgeting:
+     * 1) Literal IPs and fresh cache hits resolve immediately with zero lookup cost.
+     * 2) Cold/uncached hostnames are prioritized ahead of routine TTL refreshes so large fleets
+     *    reach 100% initial resolution in ceil(N / MAX_DNS_LOOKUPS_PER_SWEEP) sweeps without tail starvation.
+     * 3) Remaining budget refreshes expired entries oldest-expired-first, capping stale address reuse to MAX_STALE_DNS_AGE_SEC.
+     *
+     * @param  list<array{device_id:int, hostname:string, primary_target:string, fallback_ip:string, family:?AddressFamily}>  $rows
+     * @param  (callable(string, ?AddressFamily): string)|null  $dnsResolver
+     * @return list<array{device_id:int, hostname:string, ip:string}>
+     */
+    public static function resolvePingTargets(
+        array $rows,
+        float $now,
+        ?callable $dnsResolver = null,
+        int $budget = self::MAX_DNS_LOOKUPS_PER_SWEEP,
+    ): array {
+        $resolvedByIdx = [];
+        /** @var list<array{idx:int, row:array{device_id:int, hostname:string, primary_target:string, fallback_ip:string, family:?AddressFamily}, cache_key:string}> $coldQueue */
+        $coldQueue = [];
+        /** @var list<array{idx:int, row:array{device_id:int, hostname:string, primary_target:string, fallback_ip:string, family:?AddressFamily}, cache_key:string, expires:float}> $expiredQueue */
+        $expiredQueue = [];
+
+        foreach ($rows as $idx => $row) {
+            $primary = $row['primary_target'];
+            $fallback = $row['fallback_ip'];
+            $family = $row['family'];
+            if ($primary === '' && $fallback === '') {
+                continue;
             }
-            if ($family === AddressFamily::IPv6 && filter_var($rawTarget, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false) {
-                return '';
+
+            if ($primary === '') {
+                $ip = self::validateLiteralIp($fallback, $family);
+                if ($ip !== '') {
+                    $resolvedByIdx[$idx] = ['device_id' => $row['device_id'], 'hostname' => $row['hostname'], 'ip' => $ip];
+                }
+                continue;
             }
 
-            return $rawTarget;
-        }
+            if (filter_var($primary, FILTER_VALIDATE_IP) !== false) {
+                $ip = self::validateLiteralIp($primary, $family);
+                if ($ip === '' && $fallback !== '' && $fallback !== $primary) {
+                    $ip = self::validateLiteralIp($fallback, $family);
+                }
+                if ($ip !== '') {
+                    $resolvedByIdx[$idx] = ['device_id' => $row['device_id'], 'hostname' => $row['hostname'], 'ip' => $ip];
+                }
+                continue;
+            }
 
-        $cacheKey = ($family instanceof AddressFamily ? $family->value : 'any') . ':' . $rawTarget;
-        if (isset(self::$dnsCache[$cacheKey]) && self::$dnsCache[$cacheKey]['expires'] > $now) {
-            return self::$dnsCache[$cacheKey]['ip'];
-        }
+            $cacheKey = ($family instanceof AddressFamily ? $family->value : 'any') . ':' . $primary;
+            if (isset(self::$dnsCache[$cacheKey]) && self::$dnsCache[$cacheKey]['expires'] > $now) {
+                $ip = self::$dnsCache[$cacheKey]['ip'];
+                if ($ip === '' && $fallback !== '') {
+                    $ip = self::validateLiteralIp($fallback, $family);
+                }
+                if ($ip !== '') {
+                    $resolvedByIdx[$idx] = ['device_id' => $row['device_id'], 'hostname' => $row['hostname'], 'ip' => $ip];
+                }
+                continue;
+            }
 
-        // Bound synchronous DNS refreshes per sweep to prevent sweep stalls on large/unhealthy fleets
-        if ($dnsLookupsThisSweep >= self::MAX_DNS_LOOKUPS_PER_SWEEP) {
-            return self::$dnsCache[$cacheKey]['ip'] ?? '';
-        }
-        $dnsLookupsThisSweep++;
-
-        $ip = '';
-        if ($family === AddressFamily::IPv6) {
-            $aaaa = @dns_get_record($rawTarget, DNS_AAAA);
-            $ip = is_array($aaaa) && isset($aaaa[0]['ipv6']) ? (string) $aaaa[0]['ipv6'] : '';
-        } elseif ($family === AddressFamily::IPv4) {
-            $a = gethostbyname($rawTarget);
-            $ip = filter_var($a, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false ? $a : '';
-        } else {
-            $a = gethostbyname($rawTarget);
-            if (filter_var($a, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
-                $ip = $a;
+            if (! isset(self::$dnsCache[$cacheKey])) {
+                $coldQueue[] = ['idx' => $idx, 'row' => $row, 'cache_key' => $cacheKey];
             } else {
+                $expiredQueue[] = [
+                    'idx' => $idx,
+                    'row' => $row,
+                    'cache_key' => $cacheKey,
+                    'expires' => self::$dnsCache[$cacheKey]['expires'],
+                ];
+            }
+        }
+
+        $remainingBudget = max(0, $budget);
+        $deferred = 0;
+
+        // Pass 1: prioritize cold/uncached hostnames so large fleets converge to 100% resolution
+        foreach ($coldQueue as $item) {
+            $row = $item['row'];
+            $cacheKey = $item['cache_key'];
+            $attempted = false;
+            $ip = '';
+
+            if (isset(self::$dnsCache[$cacheKey]) && self::$dnsCache[$cacheKey]['expires'] > $now) {
+                // Already resolved by an earlier duplicate hostname in this same sweep
+                $attempted = true;
+                $ip = self::$dnsCache[$cacheKey]['ip'];
+            } elseif ($remainingBudget > 0) {
+                $remainingBudget--;
+                $attempted = true;
+                $ip = self::lookupAndCacheDns($row['primary_target'], $row['family'], $cacheKey, $now, $dnsResolver);
+            }
+
+            if ($ip === '' && $row['fallback_ip'] !== '') {
+                $ip = self::validateLiteralIp($row['fallback_ip'], $row['family']);
+            }
+            if (! $attempted && $ip === '') {
+                $deferred++;
+            }
+            if ($ip !== '') {
+                $resolvedByIdx[$item['idx']] = ['device_id' => $row['device_id'], 'hostname' => $row['hostname'], 'ip' => $ip];
+            }
+        }
+
+        // Pass 2: spend remaining budget refreshing expired cache entries oldest-expired-first
+        if ($expiredQueue !== []) {
+            usort($expiredQueue, static fn (array $a, array $b): int => ($a['expires'] <=> $b['expires']) ?: ($a['idx'] <=> $b['idx']));
+            foreach ($expiredQueue as $item) {
+                $row = $item['row'];
+                $cacheKey = $item['cache_key'];
+                $attempted = false;
+                $ip = '';
+
+                if (isset(self::$dnsCache[$cacheKey]) && self::$dnsCache[$cacheKey]['expires'] > $now) {
+                    $attempted = true;
+                    $ip = self::$dnsCache[$cacheKey]['ip'];
+                } elseif ($remainingBudget > 0) {
+                    $remainingBudget--;
+                    $attempted = true;
+                    $ip = self::lookupAndCacheDns($row['primary_target'], $row['family'], $cacheKey, $now, $dnsResolver);
+                } else {
+                    // Reuse stale cached IP only up to MAX_STALE_DNS_AGE_SEC so obsolete addresses cannot persist indefinitely
+                    $entry = self::$dnsCache[$cacheKey] ?? null;
+                    $staleAge = $entry !== null ? ($now - $entry['expires']) : (self::MAX_STALE_DNS_AGE_SEC + 1);
+                    if ($entry !== null && $entry['ip'] !== '' && $staleAge <= self::MAX_STALE_DNS_AGE_SEC) {
+                        $ip = $entry['ip'];
+                    }
+                }
+
+                if ($ip === '' && $row['fallback_ip'] !== '') {
+                    $ip = self::validateLiteralIp($row['fallback_ip'], $row['family']);
+                }
+                if (! $attempted && $ip === '') {
+                    $deferred++;
+                }
+                if ($ip !== '') {
+                    $resolvedByIdx[$item['idx']] = ['device_id' => $row['device_id'], 'hostname' => $row['hostname'], 'ip' => $ip];
+                }
+            }
+        }
+
+        self::$lastDeferredDnsCount = $deferred;
+        ksort($resolvedByIdx, SORT_NUMERIC);
+
+        return array_values($resolvedByIdx);
+    }
+
+    private static function validateLiteralIp(string $ip, ?AddressFamily $family): string
+    {
+        if (filter_var($ip, FILTER_VALIDATE_IP) === false) {
+            return '';
+        }
+        if ($family === AddressFamily::IPv4 && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
+            return '';
+        }
+        if ($family === AddressFamily::IPv6 && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false) {
+            return '';
+        }
+
+        return $ip;
+    }
+
+    /**
+     * @param  (callable(string, ?AddressFamily): string)|null  $dnsResolver
+     */
+    private static function lookupAndCacheDns(
+        string $rawTarget,
+        ?AddressFamily $family,
+        string $cacheKey,
+        float $now,
+        ?callable $dnsResolver = null,
+    ): string {
+        if ($dnsResolver !== null) {
+            $ip = self::validateLiteralIp($dnsResolver($rawTarget, $family), $family);
+        } else {
+            $ip = '';
+            if ($family === AddressFamily::IPv6) {
                 $aaaa = @dns_get_record($rawTarget, DNS_AAAA);
                 $ip = is_array($aaaa) && isset($aaaa[0]['ipv6']) ? (string) $aaaa[0]['ipv6'] : '';
+            } elseif ($family === AddressFamily::IPv4) {
+                $a = gethostbyname($rawTarget);
+                $ip = filter_var($a, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false ? $a : '';
+            } else {
+                $a = gethostbyname($rawTarget);
+                if (filter_var($a, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
+                    $ip = $a;
+                } else {
+                    $aaaa = @dns_get_record($rawTarget, DNS_AAAA);
+                    $ip = is_array($aaaa) && isset($aaaa[0]['ipv6']) ? (string) $aaaa[0]['ipv6'] : '';
+                }
             }
         }
 
