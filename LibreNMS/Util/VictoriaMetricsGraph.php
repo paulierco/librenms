@@ -277,18 +277,19 @@ class VictoriaMetricsGraph
                 $portFilter = ',port_id=~"' . implode('|', $eligibleIds) . '"';
             }
 
-            // Apply `or` across scalar sums so differing label sets (W1 vs FastPoller) never double-count total traffic
-            $sel = "hostname=\"{$host}\"{$portFilter}";
-            $inExpr = "(sum(rate(ports_INOCTETS{{$sel}}[{$rateWindow}])) or sum(rate(ports_ifInOctets{{$sel}}[{$rateWindow}])) or sum(ports_ifInOctets_rate{{$sel}})) * 8";
-            $outExpr = "(sum(rate(ports_OUTOCTETS{{$sel}}[{$rateWindow}])) or sum(rate(ports_ifOutOctets{{$sel}}[{$rateWindow}])) or sum(ports_ifOutOctets_rate{{$sel}})) * 8";
+            // Apply `or` across scalar sums (try port_id-filtered FastPoller series first, then hostname-level core DataStore series)
+            $selId = "hostname=\"{$host}\"{$portFilter}";
+            $selHost = "hostname=\"{$host}\"";
+            $inExpr = "(sum(rate(ports_INOCTETS{{$selId}}[{$rateWindow}])) or sum(rate(ports_INOCTETS{{$selHost}}[{$rateWindow}])) or sum(rate(ports_ifInOctets{{$selHost}}[{$rateWindow}])) or sum(ports_ifInOctets_rate{{$selHost}})) * 8";
+            $outExpr = "(sum(rate(ports_OUTOCTETS{{$selId}}[{$rateWindow}])) or sum(rate(ports_OUTOCTETS{{$selHost}}[{$rateWindow}])) or sum(rate(ports_ifOutOctets{{$selHost}}[{$rateWindow}])) or sum(ports_ifOutOctets_rate{{$selHost}})) * -8";
 
             return [
                 'title' => 'Total Traffic (VictoriaMetrics)',
                 'unit' => 'bps',
                 'auth_model' => $device,
                 'queries' => [
-                    ['label' => 'Inbound', 'color' => '#22c55e', 'promql' => $inExpr],
-                    ['label' => 'Outbound', 'color' => '#3b82f6', 'promql' => $outExpr],
+                    ['label' => 'Inbound', 'color' => '#669900', 'promql' => $inExpr],
+                    ['label' => 'Outbound', 'color' => '#5c5ca8', 'promql' => $outExpr],
                 ],
             ];
         }
