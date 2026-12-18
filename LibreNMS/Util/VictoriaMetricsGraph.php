@@ -345,7 +345,7 @@ class VictoriaMetricsGraph
                     'queries' => [
                         [
                             'label' => 'Mem %',
-                            'color' => '#a855f7',
+                            'color' => Color::percentage((int) round((float) $mp->mempool_perc), $mp->mempool_perc_warn, '#')['left'],
                             'promql' => "max(mempool_perc{mempool_id=\"{$mp->mempool_id}\"} or mempools_perc{mempool_id=\"{$mp->mempool_id}\"}) or (max(mempool_used{{$sel}}) / clamp_min(max(mempool_used{{$sel}}) + max(mempool_free{{$sel}}), 1) * 100) or (max(mempool_used{{$legacySel}}) / clamp_min(max(mempool_used{{$legacySel}}) + max(mempool_free{{$legacySel}}), 1) * 100)",
                         ],
                     ],
@@ -362,11 +362,15 @@ class VictoriaMetricsGraph
                 'shared' => '#06b6d4',
                 'swap' => '#64748b',
             ];
-            $pools = $device->mempools()
+            $allPools = $device->mempools()
                 ->orderByRaw("CASE WHEN mempool_class = 'system' THEN 0 ELSE 1 END")
                 ->orderBy('mempool_id')
                 ->limit(8)
                 ->get();
+            $hasSystem = $allPools->contains(static fn (Mempool $p): bool => strtolower((string) $p->mempool_class) === 'system');
+            $pools = $hasSystem
+                ? $allPools->reject(static fn (Mempool $p): bool => in_array(strtolower((string) $p->mempool_class), ['cached', 'shared'], true))->values()
+                : $allPools;
 
             $queries = [];
             foreach ($pools as $idx => $mp) {
@@ -414,7 +418,7 @@ class VictoriaMetricsGraph
                     'queries' => [
                         [
                             'label' => 'Storage %',
-                            'color' => '#0ea5e9',
+                            'color' => Color::percentage((int) round((float) $st->storage_perc), $st->storage_perc_warn, '#')['left'],
                             'promql' => "max(storage_perc{{$sel}}) or (max(storage_used{{$sel}}) / clamp_min(max(storage_used{{$sel}}) + max(storage_free{{$sel}}), 1) * 100)",
                         ],
                     ],
@@ -702,7 +706,7 @@ class VictoriaMetricsGraph
             $maxV = max($maxV, $limitLow);
         }
         // Keep zero baseline for non-negative non-threshold metrics, and 0-100% scale for percentage metrics
-        if ($unit === '%' && $minV >= 0.0 && $maxV <= 100.0) {
+        if ($unit === '%' && $minV >= 0.0 && $maxV <= 110.0) {
             $minV = 0.0;
             $maxV = 100.0;
         } elseif ($limitLow === null && $limitHigh === null && $minV >= 0.0) {
@@ -1019,6 +1023,9 @@ class VictoriaMetricsGraph
     private static function formatCompact(float $v): string
     {
         $abs = abs($v);
+        if ($abs < 1e-9) {
+            return '0.0';
+        }
         $sign = $v < 0 ? '-' : '';
         if ($abs >= 1_000_000_000) {
             return sprintf('%s%.1fG', $sign, $abs / 1_000_000_000);
