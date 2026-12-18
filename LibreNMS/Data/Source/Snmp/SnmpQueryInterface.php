@@ -69,6 +69,11 @@ interface SnmpQueryInterface
     public function mibs(array $mibs, bool $append = true): SnmpQueryInterface;
 
     /**
+     * Disable MIB loading completely (`-m ""`) for numeric-OID queries.
+     */
+    public function noMibs(): SnmpQueryInterface;
+
+    /**
      * When walking multiple OIDs, stop if one fails. Used when the first OID indicates if the rest are supported.
      * OIDs will be walked in order, so you may want to put your OIDs in a specific order.
      */
