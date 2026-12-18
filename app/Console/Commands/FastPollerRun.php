@@ -38,8 +38,8 @@ class FastPollerRun extends LnmsCommand
         $pollerGroupRaw = (string) ($this->option('poller-group') ?? LibrenmsConfig::get('distributed_poller_group', ''));
         try {
             $pollerGroups = self::parsePollerGroups($pollerGroupRaw);
-        } catch (\InvalidArgumentException $e) {
-            $this->error($e->getMessage());
+        } catch (\InvalidArgumentException $invalidArgumentException) {
+            $this->error($invalidArgumentException->getMessage());
 
             return self::INVALID;
         }
@@ -55,8 +55,8 @@ class FastPollerRun extends LnmsCommand
                 dryRun: $dryRun,
                 redactSecrets: $showConfig,
             );
-        } catch (\InvalidArgumentException $e) {
-            $this->error($e->getMessage());
+        } catch (\InvalidArgumentException $invalidArgumentException) {
+            $this->error($invalidArgumentException->getMessage());
 
             return self::INVALID;
         }
@@ -228,14 +228,12 @@ class FastPollerRun extends LnmsCommand
             ? '***'
             : (string) LibrenmsConfig::get('victoriametrics.token', '');
 
-        $hasAltDatastore = (bool) (
-            LibrenmsConfig::get('influxdb.enable', false)
-            || LibrenmsConfig::get('influxdbv2.enable', false)
-            || LibrenmsConfig::get('graphite.enable', false)
-            || LibrenmsConfig::get('opentsdb.enable', false)
-            || LibrenmsConfig::get('prometheus.enable', false)
-            || LibrenmsConfig::get('kafka.enable', false)
-        );
+        $hasAltDatastore = LibrenmsConfig::get('influxdb.enable', false)
+        || LibrenmsConfig::get('influxdbv2.enable', false)
+        || LibrenmsConfig::get('graphite.enable', false)
+        || LibrenmsConfig::get('opentsdb.enable', false)
+        || LibrenmsConfig::get('prometheus.enable', false)
+        || LibrenmsConfig::get('kafka.enable', false);
         // Do not publish Redis skip markers when no time-series sink is active, local RRD is enabled without rrdcached,
         // or an alternate datastore (matching FastPoller::isEnabled()) is enabled.
         if ((! $rrdcachedEnabled && ! $vmEnabled) || ($rrdEnabled && ! $rrdcachedEnabled) || $hasAltDatastore) {

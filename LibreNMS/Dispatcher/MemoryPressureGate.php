@@ -197,9 +197,7 @@ final class MemoryPressureGate
         }
         $statPath = $dir . '/memory.stat';
         $cache = $this->readCgroupStatField($statPath, 'total_inactive_file');
-        if ($cache === null) {
-            $cache = $this->readCgroupStatField($statPath, 'cache') ?? 0.0;
-        }
+        $cache ??= $this->readCgroupStatField($statPath, 'cache') ?? 0.0;
         $used = max(0.0, $cur - $cache);
 
         return min(100.0, max(0.0, ($used / $max) * 100.0));

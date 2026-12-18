@@ -1128,7 +1128,7 @@ class VictoriaMetricsGraph
                 $vals = array_map(static fn (array $p): float => $isMirrored ? abs($p[1]) : $p[1], $s['points']);
                 $rows[] = [
                     's' => $s,
-                    'now' => (float) end($vals),
+                    'now' => end($vals),
                     'min' => min($vals),
                     'max' => max($vals),
                     'avg' => array_sum($vals) / count($vals),

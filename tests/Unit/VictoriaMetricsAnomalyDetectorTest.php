@@ -247,6 +247,10 @@ final class VictoriaMetricsAnomalyDetectorTest extends TestCase
             'missing_baseline_series' => 1,
         ], VictoriaMetricsAnomalyDetector::lastMeta());
 
+    }
+
+    public function test_cpu_composite_dedup_and_pinned_eval_time(): void
+    {
         // CPU prefers hostname|type:index over processor_id and deduplicates legacy + canonical rows
         VictoriaMetricsAnalytics::setQueryRunner(static function (string $promql): array {
             if (str_starts_with($promql, 'avg_over_time((')) {

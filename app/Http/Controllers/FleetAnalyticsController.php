@@ -35,7 +35,7 @@ class FleetAnalyticsController extends Controller
 
         $query = trim($queryString('q', ''));
         $rawDays = $request->query('days', '90');
-        $daysInt = (is_string($rawDays) || is_int($rawDays)) ? filter_var(trim((string) $rawDays), FILTER_VALIDATE_INT) : false;
+        $daysInt = (is_string($rawDays) || is_int($rawDays)) ? filter_var(trim($rawDays), FILTER_VALIDATE_INT) : false;
         $days = ($daysInt !== false && $daysInt >= 1) ? min(3650, $daysInt) : 90;
 
         $window = VictoriaMetricsAnalytics::sanitizeWindow($queryString('window', '24h'));
@@ -51,12 +51,12 @@ class FleetAnalyticsController extends Controller
         $baseline = VictoriaMetricsAnalytics::sanitizeWindow($queryString('baseline', '7d'));
 
         $rawZ = $request->query('z', '3.0');
-        $zTrimmed = (is_string($rawZ) || is_int($rawZ) || is_float($rawZ)) ? trim((string) $rawZ) : '';
+        $zTrimmed = (is_string($rawZ) || is_int($rawZ) || is_float($rawZ)) ? trim($rawZ) : '';
         $zVal = is_numeric($zTrimmed) ? (float) $zTrimmed : NAN;
         $zThreshold = (is_finite($zVal) && $zVal > 0.0) ? max(0.5, min(20.0, $zVal)) : 3.0;
 
         $rawLimit = $request->query('limit', '50');
-        $limitInt = (is_string($rawLimit) || is_int($rawLimit)) ? filter_var(trim((string) $rawLimit), FILTER_VALIDATE_INT) : false;
+        $limitInt = (is_string($rawLimit) || is_int($rawLimit)) ? filter_var(trim($rawLimit), FILTER_VALIDATE_INT) : false;
         $limit = ($limitInt !== false && $limitInt >= 1) ? min(200, $limitInt) : 50;
 
         // Scope results to devices the authenticated user has permission to view

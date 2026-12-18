@@ -116,12 +116,12 @@ LUA;
                 }
                 $results = $pipe->exec();
                 if (! is_array($results) || count($results) !== count($isSuccessOp)) {
-                    $lastErr = (string) ($redis->getLastError() ?? '');
+                    $lastErr = $redis->getLastError() ?? '';
                     throw self::formatRedisClusterOrGenericError('Redis pipeline execution failed', $lastErr);
                 }
                 foreach ($results as $idx => $val) {
                     if ($val === false) {
-                        $lastErr = (string) ($redis->getLastError() ?? '');
+                        $lastErr = $redis->getLastError() ?? '';
                         throw self::formatRedisClusterOrGenericError('Redis pipeline command returned error', $lastErr);
                     }
                     if (($isSuccessOp[$idx] ?? false) && (int) $val === 1) {
@@ -129,11 +129,11 @@ LUA;
                     }
                 }
             }
-        } catch (\Throwable $e) {
-            if (self::isRedisClusterErrorMessage($e->getMessage())) {
-                throw self::formatRedisClusterOrGenericError('Redis write failed', $e->getMessage(), $e);
+        } catch (\Throwable $throwable) {
+            if (self::isRedisClusterErrorMessage($throwable->getMessage())) {
+                throw self::formatRedisClusterOrGenericError('Redis write failed', $throwable->getMessage(), $throwable);
             }
-            throw $e;
+            throw $throwable;
         } finally {
             $redis->close();
         }

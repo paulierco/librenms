@@ -10,8 +10,6 @@ final class Db
     private string $dsn;
     private readonly string $dbUser;
     private readonly string $dbPass;
-    /** @var array<int, mixed> */
-    private readonly array $pdoOptions;
     private string $appKeyRaw = '';
     public bool $hasPollingMethodsSecrets;
     public bool $hasLegacySnmpCols;
@@ -25,7 +23,7 @@ final class Db
     /**
      * @param  array<int, mixed>  $pdoOptions  Optional PDO driver options (e.g. TLS/SSL CA settings from Laravel DB config).
      */
-    public function __construct(string $mysqlUrl, string $appKey = '', array $pdoOptions = [])
+    public function __construct(string $mysqlUrl, string $appKey = '', private readonly array $pdoOptions = [])
     {
         $u = parse_url($mysqlUrl);
         if ($u === false) {
@@ -36,7 +34,6 @@ final class Db
         $db = rawurldecode(ltrim($u['path'] ?? '/librenms', '/'));
         $this->dbUser = rawurldecode($u['user'] ?? 'librenms');
         $this->dbPass = rawurldecode($u['pass'] ?? '');
-        $this->pdoOptions = $pdoOptions;
 
         $queryParams = [];
         if (isset($u['query'])) {
@@ -751,11 +748,11 @@ final class Db
 
                 return is_string($decoded) ? $decoded : trim($val, '"');
             }
-        } catch (\PDOException $e) {
-            if (self::isLostConnectionError($e) || self::isDeadlockError($e)) {
-                throw $e;
+        } catch (\PDOException $pdoException) {
+            if (self::isLostConnectionError($pdoException) || self::isDeadlockError($pdoException)) {
+                throw $pdoException;
             }
-            fwrite(STDERR, 'WARN config lookup for default_port_association_mode failed: ' . $e->getMessage() . "\n");
+            fwrite(STDERR, 'WARN config lookup for default_port_association_mode failed: ' . $pdoException->getMessage() . "\n");
         }
 
         return 'ifIndex';
@@ -770,11 +767,8 @@ final class Db
         if ($os !== '' && preg_match('/^[A-Za-z0-9_.-]+$/', $os) === 1 && is_file("{$base}/{$os}.inc.php")) {
             return true;
         }
-        if ($osGroup !== '' && preg_match('/^[A-Za-z0-9_.-]+$/', $osGroup) === 1 && is_file("{$base}/{$osGroup}.inc.php")) {
-            return true;
-        }
 
-        return false;
+        return $osGroup !== '' && preg_match('/^[A-Za-z0-9_.-]+$/', $osGroup) === 1 && is_file("{$base}/{$osGroup}.inc.php");
     }
 
     /**

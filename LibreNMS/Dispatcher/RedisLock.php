@@ -40,7 +40,7 @@ LUA;
 
     private float $lastReconnectAttempt = 0.0;
 
-    private bool $preferDistributed;
+    private readonly bool $preferDistributed;
 
     public function __construct(
         private readonly string $prefix = 'librenms:dispatcher:',

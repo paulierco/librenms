@@ -208,7 +208,7 @@ final class AsyncIcmpBurstSlaTest extends TestCase
             ], $now, static fn (): string => '192.0.2.99', 10);
 
             /** @var array<string, array{ip: string, expires: float}> $after */
-            $after = $ref->getValue(null);
+            $after = $ref->getValue();
             // 10% (5,000) oldest entries evicted + 1 new entry added = 45,001
             $this->assertCount(45_001, $after);
             $this->assertArrayNotHasKey('ipv4:h1.example.test', $after);

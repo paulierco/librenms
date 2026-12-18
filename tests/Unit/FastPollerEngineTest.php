@@ -710,7 +710,7 @@ final class FastPollerEngineTest extends TestCase
 
         $this->assertSame(
             0,
-            (new AsyncSnmpPoller())->pollAll(
+            new AsyncSnmpPoller()->pollAll(
                 [[
                     'device_id' => 99,
                     'hostname' => 'zone-dev',
@@ -877,7 +877,7 @@ PHP;
                 . "[rrdcached]\nenabled = true\nonly_existing_files = false\n"
                 . "[tsdb]\nenabled = true\n"
             );
-            $res = (new AsyncSnmpPoller())->pollAll([
+            $res = new AsyncSnmpPoller()->pollAll([
                 [
                     'device_id' => 1,
                     'hostname' => 'v1-dev',
@@ -945,7 +945,7 @@ PHP;
             $this->assertStringContainsString('sensor_descr=CPU\\ Temp', $res['tsdb_lines'][0]);
 
             // Binary OCTET STRING must be rejected by extractNumber() rather than scraping digits
-            $binRes = (new AsyncSnmpPoller())->pollAll([
+            $binRes = new AsyncSnmpPoller()->pollAll([
                 [
                     'device_id' => 3,
                     'hostname' => 'bin-dev',
@@ -1112,7 +1112,7 @@ PHP;
             $this->assertGreaterThan(0, $mockPort);
 
             $cfg = Config::fromToml("[polling]\npoll_ports = true\npoll_processors = false\npoll_mempools = false\npoll_sensors = false\ninitial_max_repeaters = 10\nmin_timeout_ms = 1000\nmax_retries = 0\n");
-            $bulkRes = (new AsyncSnmpPoller())->pollAll([[
+            $bulkRes = new AsyncSnmpPoller()->pollAll([[
                 'device_id' => 10,
                 'hostname' => 'bulk-dev',
                 'ip' => '127.0.0.1',
@@ -1142,7 +1142,7 @@ PHP;
             $this->assertSame('32', $bulkRes['port_counters'][0]['in_oct']);
 
             // Permanent USM error (wrongDigests) must fail fast with 2 packets (discovery + 1 request, no retries)
-            $v3ErrRes = (new AsyncSnmpPoller())->pollAll([[
+            $v3ErrRes = new AsyncSnmpPoller()->pollAll([[
                 'device_id' => 11,
                 'hostname' => 'v3-err',
                 'ip' => '127.0.0.1',
