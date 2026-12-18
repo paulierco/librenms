@@ -220,13 +220,13 @@ final class FastPollerRunner
                             }
                         }
                         $activityObs = [];
-                        foreach ($filterMod($res['port_updates'], 'ports') as $pu) {
-                            if (isset($pu['port_id'], $pu['device_id'])) {
-                                $pid = (int) $pu['port_id'];
+                        foreach ($res['port_counters'] ?? [] as $pc) {
+                            if (isset($pc['port_id'], $pc['device_id']) && ! isset($failedPortDevices[$pc['device_id']])) {
+                                $pid = (int) $pc['port_id'];
                                 $activityObs[] = [
                                     'port_id' => $pid,
-                                    'device_id' => (int) $pu['device_id'],
-                                    'oper_status' => (string) ($pu['ifOperStatus'] ?? 'down'),
+                                    'device_id' => (int) $pc['device_id'],
+                                    'oper_status' => (string) ($pc['oper_status'] ?? 'down'),
                                     'has_traffic' => isset($trafficPids[$pid]),
                                 ];
                             }

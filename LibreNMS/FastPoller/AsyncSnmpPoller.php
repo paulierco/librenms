@@ -249,6 +249,7 @@ final class AsyncSnmpPoller
                     $devPortCounters[] = [
                         'device_id' => $did,
                         'port_id' => $inv['port_id'],
+                        'oper_status' => $oper,
                         'ts' => $devTs,
                         'in_oct' => $inOct,
                         'out_oct' => $outOct,
