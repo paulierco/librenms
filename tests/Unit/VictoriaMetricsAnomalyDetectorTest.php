@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace LibreNMS\Tests\Unit;
 
+use App\Facades\LibrenmsConfig;
+use Illuminate\Http\Client\Request as HttpClientRequest;
+use Illuminate\Support\Facades\Http;
 use LibreNMS\Tests\TestCase;
 use LibreNMS\Util\VictoriaMetricsAnalytics;
 use LibreNMS\Util\VictoriaMetricsAnomalyDetector;
@@ -44,6 +47,13 @@ final class VictoriaMetricsAnomalyDetectorTest extends TestCase
                     ['metric' => ['hostname' => 'sw02', 'ifName' => 'Gi1/0/2'], 'value' => 5_000_000.0],
                 ];
             }
+            if (str_starts_with($promql, 'count_over_time')) {
+                return [
+                    ['metric' => ['hostname' => 'core01', 'ifName' => 'xe-0/0/0'], 'value' => 100.0],
+                    ['metric' => ['hostname' => 'sw01', 'ifName' => 'Gi1/0/1'], 'value' => 100.0],
+                    ['metric' => ['hostname' => 'sw02', 'ifName' => 'Gi1/0/2'], 'value' => 100.0],
+                ];
+            }
 
             return [
                 ['metric' => ['hostname' => 'core01', 'ifName' => 'xe-0/0/0'], 'value' => 150_000_000.0], // +5σ spike
@@ -68,7 +78,7 @@ final class VictoriaMetricsAnomalyDetectorTest extends TestCase
     public function test_disabled_backend_surfaces_error_instead_of_clean_zero(): void
     {
         VictoriaMetricsAnalytics::setQueryRunner(null);
-        \App\Facades\LibrenmsConfig::set('victoriametrics.enable', false);
+        LibrenmsConfig::set('victoriametrics.enable', false);
 
         $rows = VictoriaMetricsAnomalyDetector::detectTrafficAnomalies('7d', 3.0, 10);
         $this->assertSame([], $rows);
@@ -90,6 +100,12 @@ final class VictoriaMetricsAnomalyDetectorTest extends TestCase
                 return [
                     ['metric' => ['hostname' => 'rtr01', 'processor_type' => 'hr', 'processor_index' => '1'], 'value' => 5.0],
                     ['metric' => ['hostname' => 'rtr01', 'processor_type' => 'hr', 'processor_index' => '2'], 'value' => 5.0],
+                ];
+            }
+            if (str_starts_with($promql, 'count_over_time((')) {
+                return [
+                    ['metric' => ['hostname' => 'rtr01', 'processor_type' => 'hr', 'processor_index' => '1'], 'value' => 100.0],
+                    ['metric' => ['hostname' => 'rtr01', 'processor_type' => 'hr', 'processor_index' => '2'], 'value' => 100.0],
                 ];
             }
 
@@ -169,6 +185,11 @@ final class VictoriaMetricsAnomalyDetectorTest extends TestCase
                     ['metric' => ['hostname' => 'core01', 'ifName' => 'xe-0/0/0'], 'value' => 10_000_000.0],
                 ];
             }
+            if (str_starts_with($promql, 'count_over_time')) {
+                return [
+                    ['metric' => ['hostname' => 'core01', 'ifName' => 'xe-0/0/0'], 'value' => 48.0],
+                ];
+            }
 
             return [
                 ['metric' => ['hostname' => 'core01', 'ifName' => 'xe-0/0/0'], 'value' => 105_000_000.0], // normal
@@ -186,9 +207,93 @@ final class VictoriaMetricsAnomalyDetectorTest extends TestCase
 
         // 4. Disabled backend -> status 'error'
         VictoriaMetricsAnalytics::setQueryRunner(null);
-        \App\Facades\LibrenmsConfig::set('victoriametrics.enable', false);
+        LibrenmsConfig::set('victoriametrics.enable', false);
         $this->assertSame([], VictoriaMetricsAnomalyDetector::detectTrafficAnomalies('7d', 3.0, 10));
         $this->assertNotNull(VictoriaMetricsAnomalyDetector::lastError());
         $this->assertSame('error', VictoriaMetricsAnomalyDetector::lastMeta()['status']);
+    }
+
+    public function test_min_baseline_samples_short_window_clamp_cpu_composite_dedup_and_finite_guard(): void
+    {
+        $this->assertSame(0.0, VictoriaMetricsAnomalyDetector::computeZScore(NAN, 10.0, 2.0));
+        $this->assertSame(0.0, VictoriaMetricsAnomalyDetector::computeZScore(10.0, INF, 2.0));
+        $this->assertSame(0.0, VictoriaMetricsAnomalyDetector::computeZScore(10.0, 5.0, NAN));
+        $this->assertSame('5m', VictoriaMetricsAnomalyDetector::baselineSubqueryStep('1h'));
+
+        // Series with fewer than MIN_BASELINE_SAMPLES (12) are excluded -> insufficient_data
+        $queries = [];
+        VictoriaMetricsAnalytics::setQueryRunner(static function (string $promql) use (&$queries): array {
+            $queries[] = $promql;
+            if (str_starts_with($promql, 'avg_over_time((')) {
+                return [['metric' => ['hostname' => 'sw01', 'ifName' => 'Gi0/1'], 'value' => 10_000_000.0]];
+            }
+            if (str_starts_with($promql, 'stddev_over_time((')) {
+                return [['metric' => ['hostname' => 'sw01', 'ifName' => 'Gi0/1'], 'value' => 1_000_000.0]];
+            }
+            if (str_starts_with($promql, 'count_over_time((')) {
+                return [['metric' => ['hostname' => 'sw01', 'ifName' => 'Gi0/1'], 'value' => 5.0]];
+            }
+
+            return [['metric' => ['hostname' => 'sw01', 'ifName' => 'Gi0/1'], 'value' => 99_000_000.0]];
+        });
+
+        $this->assertSame([], VictoriaMetricsAnomalyDetector::detectTrafficAnomalies('5m', 3.0, 10));
+        $this->assertStringContainsString('[1h:5m] offset 10m', $queries[1]);
+        $this->assertStringContainsString('[1h:5m] offset 10m', $queries[3]);
+        $this->assertSame([
+            'status' => 'insufficient_data',
+            'current_series' => 1,
+            'evaluated_series' => 0,
+            'missing_baseline_series' => 1,
+        ], VictoriaMetricsAnomalyDetector::lastMeta());
+
+        // CPU prefers hostname|type:index over processor_id and deduplicates legacy + canonical rows
+        VictoriaMetricsAnalytics::setQueryRunner(static function (string $promql): array {
+            if (str_starts_with($promql, 'avg_over_time((')) {
+                return [['metric' => ['hostname' => 'rtr01', 'type' => 'hr', 'index' => '1'], 'value' => 20.0]];
+            }
+            if (str_starts_with($promql, 'stddev_over_time((')) {
+                return [['metric' => ['hostname' => 'rtr01', 'type' => 'hr', 'index' => '1'], 'value' => 5.0]];
+            }
+            if (str_starts_with($promql, 'count_over_time((')) {
+                return [['metric' => ['hostname' => 'rtr01', 'type' => 'hr', 'index' => '1'], 'value' => 24.0]];
+            }
+
+            return [
+                ['metric' => ['hostname' => 'rtr01', 'processor_id' => '99', 'processor_type' => 'hr', 'processor_index' => '1'], 'value' => 90.0],
+                ['metric' => ['hostname' => 'rtr01', 'type' => 'hr', 'index' => '1'], 'value' => 92.0],
+            ];
+        });
+
+        $cpuRows = VictoriaMetricsAnomalyDetector::detectCpuAnomalies('24h', 3.0, 10);
+        $this->assertCount(1, $cpuRows);
+        $this->assertSame('hr:1', $cpuRows[0]['entity']);
+        $this->assertSame(92.0, $cpuRows[0]['current']);
+        $this->assertSame(1, VictoriaMetricsAnomalyDetector::lastMeta()['current_series']);
+
+        // Pins a single eval timestamp across all 4 sequential HTTP queries
+        VictoriaMetricsAnalytics::setQueryRunner(null);
+        LibrenmsConfig::set('victoriametrics.enable', true);
+        LibrenmsConfig::set('victoriametrics.url', 'http://vm.example.test:8428');
+        $seenTimes = [];
+        Http::fake([
+            'http://vm.example.test:8428/api/v1/query' => function (HttpClientRequest $req) use (&$seenTimes) {
+                $seenTimes[] = $req['time'] ?? null;
+
+                return Http::response([
+                    'status' => 'success',
+                    'data' => [
+                        'resultType' => 'vector',
+                        'result' => [
+                            ['metric' => ['hostname' => 'sw01', 'ifName' => 'Gi0/1'], 'value' => [1750000000, '20']],
+                        ],
+                    ],
+                ], 200);
+            },
+        ]);
+        VictoriaMetricsAnomalyDetector::detectTrafficAnomalies('24h', 3.0, 10);
+        $this->assertCount(4, $seenTimes);
+        $this->assertNotNull($seenTimes[0]);
+        $this->assertCount(1, array_unique($seenTimes));
     }
 }

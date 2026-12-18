@@ -177,6 +177,17 @@ final class NumericPortOidsTest extends TestCase
         $this->assertSame('', NumericPortOids::decodeValue('ifAlias', '', hexStrings: true));
         // Plain-string mode (hexStrings=false) never misinterprets valid-hex ASCII names like "dead"
         $this->assertSame('dead', NumericPortOids::decodeValue('ifDescr', 'dead'));
+        // Quoted ASCII strings in hex mode (-Ox) must never be hex-decoded into binary bytes
+        $this->assertSame('DEAD', NumericPortOids::decodeValue('ifAlias', '"DEAD"', hexStrings: true));
+        $this->assertSame('1234', NumericPortOids::decodeValue('ifName', '"1234"', hexStrings: true));
+        $this->assertSame('10', NumericPortOids::decodeValue('ifDescr', '"10"', hexStrings: true));
+
+        // ifAdminStatus only decodes RFC 2863 values 1..3; ifOperStatus decodes 1..7
+        $this->assertSame('testing', NumericPortOids::decodeValue('ifAdminStatus', '3'));
+        $this->assertSame('4', NumericPortOids::decodeValue('ifAdminStatus', '4'));
+        $this->assertSame('7', NumericPortOids::decodeValue('ifAdminStatus', '7'));
+        $this->assertSame('unknown', NumericPortOids::decodeValue('ifOperStatus', '4'));
+        $this->assertSame('lowerLayerDown', NumericPortOids::decodeValue('ifOperStatus', '7'));
     }
 
     public function testNoMibsForcesNumericOidFormatAndParseCliHandlesEmptyMibFlag(): void
@@ -203,6 +214,13 @@ final class NumericPortOidsTest extends TestCase
         $parsed = new NetSnmpOptions()->parseCli(['-m', '', '-M', '']);
         $this->assertSame([], $parsed->mibs);
         $this->assertSame([], $parsed->mibDirs);
+
+        // Trailing bare -m / -M with no value must preserve default mibs/mibDirs
+        $defaults = new SnmpQueryOptions;
+        $bareM = new NetSnmpOptions()->parseCli(['-m']);
+        $bareDir = new NetSnmpOptions()->parseCli(['-M']);
+        $this->assertSame($defaults->mibs, $bareM->mibs);
+        $this->assertSame($defaults->mibDirs, $bareDir->mibDirs);
     }
 
     public function testWalkAppliesOsUnorderedAndNoBulkOverridesAndUsesHexStrings(): void

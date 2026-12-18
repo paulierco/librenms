@@ -82,7 +82,7 @@ readonly class NetSnmp implements SnmpBackendInterface, SnmpTranslatorInterface
                 '-M', implode(':', $options->mibDirs ?: [LibrenmsConfig::get('mib_dir')]),
                 '-m', implode(':', $options->mibs),
             );
-        } else {
+        } elseif ($oidObj->isNumeric()) {
             array_push($cmd, '-M', '', '-m', '');
         }
 

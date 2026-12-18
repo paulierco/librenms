@@ -138,8 +138,8 @@ class ServiceConfig(DBConfig):
             ServiceConfig.memory_pressure_percent,
         )
         self.poller_renew_locks = (
-            os.getenv("DISPATCHER_RENEW_LOCKS")
-            or os.getenv("LIBRENMS_POLLER_RENEW_LOCKS")
+            (os.getenv("DISPATCHER_RENEW_LOCKS") or "").strip()
+            or (os.getenv("LIBRENMS_POLLER_RENEW_LOCKS") or "").strip()
             or ServiceConfig.poller_renew_locks
         )
 
@@ -234,8 +234,11 @@ class ServiceConfig(DBConfig):
         self.redis_port = int(
             os.getenv("REDIS_PORT", config.get("redis_port", ServiceConfig.redis_port))
         )
-        self.redis_scheme = os.getenv(
-            "REDIS_SCHEME", config.get("redis_scheme", ServiceConfig.redis_scheme)
+        self.redis_scheme = LibreNMS.normalize_redis_scheme(
+            os.getenv(
+                "REDIS_SCHEME", config.get("redis_scheme", ServiceConfig.redis_scheme)
+            ),
+            "REDIS_SCHEME",
         )
         self.redis_socket = os.getenv(
             "REDIS_SOCKET", config.get("redis_socket", ServiceConfig.redis_socket)
@@ -255,9 +258,14 @@ class ServiceConfig(DBConfig):
             "REDIS_SENTINEL_SERVICE",
             config.get("redis_sentinel_service", ServiceConfig.redis_sentinel_service),
         )
-        self.redis_sentinel_scheme = os.getenv(
+        self.redis_sentinel_scheme = LibreNMS.normalize_redis_scheme(
+            os.getenv(
+                "REDIS_SENTINEL_SCHEME",
+                config.get(
+                    "redis_sentinel_scheme", ServiceConfig.redis_sentinel_scheme
+                ),
+            ),
             "REDIS_SENTINEL_SCHEME",
-            config.get("redis_sentinel_scheme", ServiceConfig.redis_sentinel_scheme),
         )
         self.redis_timeout = int(
             os.getenv(
@@ -839,15 +847,25 @@ class Service:
         Exits if distributing poller is enabled and a Redis LockManager cannot be created.
         :return: Instance of LockManager
         """
+        redis_scheme = LibreNMS.normalize_redis_scheme(
+            getattr(self.config, "redis_scheme", None), "REDIS_SCHEME"
+        )
+        sentinel_scheme = LibreNMS.normalize_redis_scheme(
+            getattr(self.config, "redis_sentinel_scheme", None),
+            "REDIS_SENTINEL_SCHEME",
+        )
+        sentinel_ssl = sentinel_scheme in ("tls", "rediss")
+        redis_ssl = redis_scheme in ("tls", "rediss")
         try:
             sentinel_kwargs = {
                 "username": self.config.redis_sentinel_user,
                 "password": self.config.redis_sentinel_pass,
                 "socket_timeout": self.config.redis_timeout,
-                "unix_socket_path": self.config.redis_socket,
             }
-            if self.config.redis_sentinel_scheme is not None:
-                sentinel_kwargs["ssl"] = self.config.redis_sentinel_scheme == "tls"
+            if sentinel_scheme is not None:
+                sentinel_kwargs["ssl"] = sentinel_ssl
+            if self.config.redis_socket and not sentinel_ssl:
+                sentinel_kwargs["unix_socket_path"] = self.config.redis_socket
             return LibreNMS.RedisLock(
                 sentinel_kwargs=sentinel_kwargs,
                 namespace="librenms.lock",
@@ -860,7 +878,7 @@ class Service:
                 sentinel=self.config.redis_sentinel,
                 sentinel_service=self.config.redis_sentinel_service,
                 socket_timeout=self.config.redis_timeout,
-                ssl=(self.config.redis_scheme == "tls"),
+                ssl=redis_ssl,
             )
         except ImportError:
             if self.config.distributed:
@@ -881,6 +899,15 @@ class Service:
                         type(e).__name__, e
                     )
                 )
+                err_msg = str(e).lower()
+                if "eval" in err_msg and (
+                    "noperm" in err_msg
+                    or "permission" in err_msg
+                    or "unknown command" in err_msg
+                ):
+                    logger.critical(
+                        "Redis ACL must allow the EVAL command (e.g. +@scripting or +eval) for atomic distributed locks and queue initialization"
+                    )
                 self.exit(2)
 
         return LibreNMS.ThreadingLock()
@@ -962,7 +989,7 @@ class Service:
         if self.config.watchdog_enabled:
             self.watchdog_timer.stop()
 
-        self._stop_managers_and_wait()
+        self._stop_managers_and_wait(stop_dispatch=False)
 
         # try to release master lock
         logger.info(
@@ -991,16 +1018,21 @@ class Service:
             except AttributeError:
                 pass
 
-    def _stop_managers(self):
+    def _stop_managers(self, stop_dispatch=True):
         for manager in self.queue_managers.values():
-            manager.stop()
+            if not stop_dispatch and isinstance(
+                manager, LibreNMS.queuemanager.TimedQueueManager
+            ):
+                manager.stop(stop_dispatch=False)
+            else:
+                manager.stop()
 
-    def _stop_managers_and_wait(self):
+    def _stop_managers_and_wait(self, stop_dispatch=True):
         """
         Stop all QueueManagers, and wait for their processing threads to complete.
         We send the stop signal to all QueueManagers first, then wait for them to finish.
         """
-        self._stop_managers()
+        self._stop_managers(stop_dispatch=stop_dispatch)
 
         for manager in self.queue_managers.values():
             manager.stop_and_wait()

@@ -76,7 +76,14 @@ final class FastPollerEngineTest extends TestCase
             'synced_at' => microtime(true),
         ];
 
-        $v3pkt = SnmpV3::buildAuthenticated(777, Ber::buildGetPdu(777, ['.1.3.6.1.2.1.1.5.0']), $creds, $eng);
+        $respPdu = Ber::encTlv(
+            Ber::PDU_RESPONSE,
+            Ber::encInt(777) . Ber::encInt(0) . Ber::encInt(0) . Ber::encTlv(
+                Ber::TAG_SEQ,
+                Ber::encTlv(Ber::TAG_SEQ, Ber::encOid('.1.3.6.1.2.1.1.5.0') . Ber::encTlv(Ber::TAG_OCTET, 'core-rtr'))
+            )
+        );
+        $v3pkt = SnmpV3::buildAuthenticated(777, $respPdu, $creds, $eng);
         $o3 = Ber::decTlv($v3pkt, 0, strlen($v3pkt));
         $this->assertNotNull($o3);
         $v3ver = Ber::decTlv($v3pkt, $o3[1], $o3[1] + $o3[2]);
@@ -221,24 +228,26 @@ final class FastPollerEngineTest extends TestCase
         $this->assertSame('C:\\Users\\admin\\n', $parsed['section']['literal']);
         $this->assertSame(['a,b', 'c'], $parsed['section']['items']);
 
-        // Signed 32-bit hrStorage overflow wraps to unsigned 32-bit
+        // Signed 32-bit hrStorage overflow on used OID wraps to unsigned 32-bit when bounded by capacity and type=hrstorage
         $st = StorageBgpOffload::computeStorageRow(
             [
                 'storage_id' => 1,
+                'type' => 'hrstorage',
                 'storage_units' => 4096,
-                'storage_size' => 0,
+                'storage_size' => 2147483648 * 4096,
                 'storage_size_oid' => '.1.3.6.1.2.1.25.2.3.1.5.1',
                 'storage_used_oid' => '.1.3.6.1.2.1.25.2.3.1.6.1',
                 'storage_free_oid' => null,
                 'storage_perc_oid' => null,
             ],
             [
-                '.1.3.6.1.2.1.25.2.3.1.5.1' => -2147483648,
+                '.1.3.6.1.2.1.25.2.3.1.5.1' => 2147483648,
                 '.1.3.6.1.2.1.25.2.3.1.6.1' => -2147483648,
             ]
         );
         $this->assertNotNull($st);
         $this->assertSame(2147483648 * 4096, $st['storage_size']);
+        $this->assertSame(2147483648 * 4096, $st['storage_used']);
 
         // Partial BGP response must return null rather than zeroing counters or writing 'unknown'
         $this->assertNull(StorageBgpOffload::computeBgpPeerRow(
@@ -458,5 +467,720 @@ final class FastPollerEngineTest extends TestCase
         $this->assertFalse(FastPollerRunner::evaluateCycleSuccess($mixed, false, true, true, false, true, true, [], true));
         $this->assertFalse(FastPollerRunner::evaluateCycleSuccess($mixed, false, true, true, true, true, true, ['1:ports' => true], true));
         $this->assertFalse(FastPollerRunner::evaluateCycleSuccess($mixed, false, true, false, true, true, true, [], true));
+    }
+
+    public function testBerStrictIntMalformedVarbindOpaqueAndOidBounds(): void
+    {
+        // decIntStrict rejects empty, oversized, and non-minimal BER integers
+        $this->assertNull(Ber::decIntStrict('', 0, 0));
+        $this->assertNull(Ber::decIntStrict("\x00\x01", 0, 2, 5));
+        $this->assertNull(Ber::decIntStrict("\xFF\x80", 0, 2, 5));
+        $this->assertNull(Ber::decIntStrict("\x01\x02\x03\x04\x05\x06", 0, 6, 5));
+        $this->assertSame(128, Ber::decIntStrict("\x00\x80", 0, 2, 5));
+        $this->assertSame(-1, Ber::decIntStrict("\xFF", 0, 1, 5));
+        $this->assertSame(42, Ber::decIntStrict("\x2A", 0, 1, 5));
+
+        // Malformed varbind returns null instead of truncating/skipping entries
+        $badVb = Ber::encTlv(Ber::TAG_SEQ, Ber::encInt(1) . Ber::encInt(0));
+        $badPdu = Ber::encTlv(Ber::PDU_RESPONSE, Ber::encInt(1) . Ber::encInt(0) . Ber::encInt(0) . Ber::encTlv(Ber::TAG_SEQ, $badVb));
+        $this->assertNull(Ber::parsePdu($badPdu, 0, strlen($badPdu)));
+
+        $goodVb = Ber::encTlv(Ber::TAG_SEQ, Ber::encOid('.1.3.6.1.2.1.1.5.0') . Ber::encTlv(Ber::TAG_OCTET, 'ok'));
+        $mixedPdu = Ber::encTlv(Ber::PDU_RESPONSE, Ber::encInt(2) . Ber::encInt(0) . Ber::encInt(0) . Ber::encTlv(Ber::TAG_SEQ, $goodVb . $badVb));
+        $this->assertNull(Ber::parsePdu($mixedPdu, 0, strlen($mixedPdu)));
+
+        // Non-canonical req_id rejected by peekPduReqId & parsePdu
+        $nonMinPdu = Ber::encTlv(Ber::PDU_RESPONSE, "\x02\x02\x00\x01" . Ber::encInt(0) . Ber::encInt(0) . Ber::encTlv(Ber::TAG_SEQ, ''));
+        $this->assertNull(Ber::peekPduReqId($nonMinPdu, 0, strlen($nonMinPdu)));
+        $this->assertNull(Ber::parsePdu($nonMinPdu, 0, strlen($nonMinPdu)));
+
+        // Net-SNMP Opaque IEEE-754 Float and Double decode; unknown opaque returns null
+        $opaqueFloat = "\x9f\x78\x04" . pack('G', 42.5);
+        $opaqueDouble = "\x9f\x79\x08" . pack('E', 123.456789);
+        $opaqueUnknown = "\x01\x02\x03\x39";
+        $vbl = Ber::encTlv(Ber::TAG_SEQ, Ber::encOid('.1.3.6.1.4.1.1.1') . Ber::encTlv(Ber::TAG_OPAQUE, $opaqueFloat))
+            . Ber::encTlv(Ber::TAG_SEQ, Ber::encOid('.1.3.6.1.4.1.1.2') . Ber::encTlv(Ber::TAG_OPAQUE, $opaqueDouble))
+            . Ber::encTlv(Ber::TAG_SEQ, Ber::encOid('.1.3.6.1.4.1.1.3') . Ber::encTlv(Ber::TAG_OPAQUE, $opaqueUnknown));
+        $opPdu = Ber::encTlv(Ber::PDU_RESPONSE, Ber::encInt(10) . Ber::encInt(0) . Ber::encInt(0) . Ber::encTlv(Ber::TAG_SEQ, $vbl));
+        $parsedOp = Ber::parsePdu($opPdu, 0, strlen($opPdu));
+        $this->assertNotNull($parsedOp);
+        $this->assertEqualsWithDelta(42.5, $parsedOp['varbinds'][0][2], 0.0001);
+        $this->assertEqualsWithDelta(123.456789, $parsedOp['varbinds'][1][2], 0.0000001);
+        $this->assertNull($parsedOp['varbinds'][2][2]);
+
+        // decOid rejects overlong leading 0x80 VLQ bytes (X.690 §8.19.2)
+        $this->assertSame('', Ber::decOid("\x80\x2B\x06\x01", 0, 4));
+        $this->assertSame('', Ber::decOid("\x2B\x80\x06\x01", 0, 4));
+        $this->assertSame('.1.3.0.1', Ber::decOid("\x2B\x00\x01", 0, 3));
+
+        // encOid rejects arcs overflowing signed 64-bit integer and arc0*40 + arc1 overflow
+        foreach (['.1.3.9223372036854775808', '.2.9223372036854775807', '.2.9223372036854775728'] as $badOid) {
+            try {
+                Ber::encOid($badOid);
+                $this->fail("Expected InvalidArgumentException for {$badOid}");
+            } catch (\InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
+
+    public function testSnmpV3AlgoValidationKeyCacheCollisionRolloverAndTimeliness(): void
+    {
+        $this->assertSame('sha256', SnmpV3::authSpec('HMAC_SHA_256')['hash']);
+        $this->assertSame('aes-128-cfb', SnmpV3::privSpec('AES-128')['cipher']);
+        $this->assertSame('aes-256-cfb', SnmpV3::privSpec('AES_256_C')['cipher']);
+
+        foreach (['UNKNOWN', ''] as $badAuth) {
+            try {
+                SnmpV3::authSpec($badAuth);
+                $this->fail("Expected InvalidArgumentException for auth algo '{$badAuth}'");
+            } catch (\InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+        foreach (['BLOWFISH', ''] as $badPriv) {
+            try {
+                SnmpV3::privSpec($badPriv);
+                $this->fail("Expected InvalidArgumentException for priv algo '{$badPriv}'");
+            } catch (\InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+
+        // Delimiter collision in localizeKey cache key must not collide
+        $k1 = SnmpV3::localizeKey('a|b', 'sha256', 'c');
+        $k2 = SnmpV3::localizeKey('a', 'sha256', 'b|c');
+        $this->assertNotSame($k1, $k2);
+
+        $creds = [
+            'username' => 'ops',
+            'auth_level' => 'authPriv',
+            'auth_algo' => 'SHA_256',
+            'auth_pass' => 'AuthPass123456',
+            'priv_algo' => 'AES-128',
+            'priv_pass' => 'PrivPass123456',
+            'context_name' => 'vrf1',
+        ];
+        $engId = "\x80\x00\x1f\x88\x01\x02\x03\x04";
+        $mono = hrtime(true) / 1e9;
+        $eng = ['engine_id' => $engId, 'boots' => 5, 'time' => 200, 'synced_at' => microtime(true), 'synced_mono' => $mono];
+        $respPdu = Ber::encTlv(
+            Ber::PDU_RESPONSE,
+            Ber::encInt(100) . Ber::encInt(0) . Ber::encInt(0) . Ber::encTlv(
+                Ber::TAG_SEQ,
+                Ber::encTlv(Ber::TAG_SEQ, Ber::encOid('.1.3.6.1.2.1.1.5.0') . Ber::encTlv(Ber::TAG_OCTET, 'rtr'))
+            )
+        );
+        $pkt = SnmpV3::buildAuthenticated(100, $respPdu, $creds, $eng);
+        $top = Ber::decTlv($pkt, 0, strlen($pkt));
+        $this->assertNotNull($top);
+        $ver = Ber::decTlv($pkt, $top[1], $top[1] + $top[2]);
+        $this->assertNotNull($ver);
+
+        // Matching expectedEngine and context_name succeeds
+        $ok = SnmpV3::parseResponse($pkt, $ver[3], $top[1] + $top[2], $creds, false, $eng);
+        $this->assertNotNull($ok);
+        $this->assertSame('vrf1', $ok['context_name']);
+
+        // Mismatched context_name rejected
+        $this->assertNull(SnmpV3::parseResponse($pkt, $ver[3], $top[1] + $top[2], [...$creds, 'context_name' => 'other'], false, $eng));
+        // Mismatched engine_id rejected
+        $this->assertNull(SnmpV3::parseResponse($pkt, $ver[3], $top[1] + $top[2], $creds, false, [...$eng, 'engine_id' => "\x80\x00\x1f\x88\xFF\xFF\xFF\xFF"]));
+        // Clock delta > 150s rejected
+        $this->assertNull(SnmpV3::parseResponse($pkt, $ver[3], $top[1] + $top[2], $creds, false, [...$eng, 'time' => 400]));
+
+        // Reject PDU_GET in parseResponse
+        $getPkt = SnmpV3::buildAuthenticated(101, Ber::buildGetPdu(101, ['.1.3.6.1.2.1.1.5.0']), $creds, $eng);
+        $gTop = Ber::decTlv($getPkt, 0, strlen($getPkt));
+        $this->assertNotNull($gTop);
+        $gVer = Ber::decTlv($getPkt, $gTop[1], $gTop[1] + $gTop[2]);
+        $this->assertNotNull($gVer);
+        $this->assertNull(SnmpV3::parseResponse($getPkt, $gVer[3], $gTop[1] + $gTop[2], $creds));
+
+        // Reject !hasAuth && hasPriv (RFC 3414 §3.2.5)
+        $badHdr = Ber::encTlv(Ber::TAG_SEQ, Ber::encInt(102) . Ber::encInt(65507) . Ber::encTlv(Ber::TAG_OCTET, "\x02") . Ber::encInt(3));
+        $badUsm = Ber::encTlv(Ber::TAG_SEQ, Ber::encTlv(Ber::TAG_OCTET, $engId) . Ber::encInt(1) . Ber::encInt(1) . Ber::encTlv(Ber::TAG_OCTET, 'ops') . Ber::encTlv(Ber::TAG_OCTET, '') . Ber::encTlv(Ber::TAG_OCTET, str_repeat("\x01", 8)));
+        $badMsg = Ber::encTlv(Ber::TAG_SEQ, Ber::encInt(3) . $badHdr . Ber::encTlv(Ber::TAG_OCTET, $badUsm) . Ber::encTlv(Ber::TAG_OCTET, '12345678'));
+        $bTop = Ber::decTlv($badMsg, 0, strlen($badMsg));
+        $this->assertNotNull($bTop);
+        $bVer = Ber::decTlv($badMsg, $bTop[1], $bTop[1] + $bTop[2]);
+        $this->assertNotNull($bVer);
+        $this->assertNull(SnmpV3::parseResponse($badMsg, $bVer[3], $bTop[1] + $bTop[2], $creds));
+
+        // Authenticated usmStatsNotInTimeWindows Report is allowed even outside the 150s window
+        $repPdu = Ber::encTlv(
+            Ber::PDU_REPORT,
+            Ber::encInt(103) . Ber::encInt(0) . Ber::encInt(0) . Ber::encTlv(
+                Ber::TAG_SEQ,
+                Ber::encTlv(Ber::TAG_SEQ, Ber::encOid('.1.3.6.1.6.3.15.1.1.2.0') . Ber::encTlv(Ber::TAG_COUNTER32, "\x01"))
+            )
+        );
+        $repPkt = SnmpV3::buildAuthenticated(103, $repPdu, [...$creds, 'auth_level' => 'authNoPriv'], [...$eng, 'time' => 900]);
+        $rTop = Ber::decTlv($repPkt, 0, strlen($repPkt));
+        $this->assertNotNull($rTop);
+        $rVer = Ber::decTlv($repPkt, $rTop[1], $rTop[1] + $rTop[2]);
+        $this->assertNotNull($rVer);
+        $parsedRep = SnmpV3::parseResponse($repPkt, $rVer[3], $rTop[1] + $rTop[2], $creds, false, $eng);
+        $this->assertNotNull($parsedRep);
+        $this->assertTrue($parsedRep['is_report']);
+        $this->assertSame('.1.3.6.1.6.3.15.1.1.2.0', $parsedRep['report_oid']);
+
+        // RFC 3414 rollover & boot latching at 2147483647
+        $latchPkt = SnmpV3::buildAuthenticated(104, $respPdu, [...$creds, 'auth_level' => 'noAuthNoPriv', 'auth_algo' => ''], ['engine_id' => $engId, 'boots' => 2147483646, 'time' => 2147483647, 'synced_at' => microtime(true) - 5.0]);
+        $lTop = Ber::decTlv($latchPkt, 0, strlen($latchPkt));
+        $this->assertNotNull($lTop);
+        $lVer = Ber::decTlv($latchPkt, $lTop[1], $lTop[1] + $lTop[2]);
+        $this->assertNotNull($lVer);
+        $parsedLatch = SnmpV3::parseResponse($latchPkt, $lVer[3], $lTop[1] + $lTop[2], [...$creds, 'auth_level' => 'noAuthNoPriv', 'auth_algo' => '']);
+        $this->assertNotNull($parsedLatch);
+        $this->assertSame(2147483647, $parsedLatch['boots']);
+        $this->assertSame(0, $parsedLatch['time']);
+    }
+
+    public function testConfigTomlEscapesQuotedDottedKeysIntsAndNestedArrays(): void
+    {
+        $cfg = Config::fromToml(
+            "polling.max_retries = 3\n"
+            . "[section]\n"
+            . "\"a=b\" = \"val=1\\n\\t\\u0041\\U0001F600\"\n"
+            . "\"c.d\" = 2\n"
+            . "plus = +42\n"
+            . "big = 1_000_000\n"
+            . "hex = 0x1F_00\n"
+            . "oct = 0o7_5_5\n"
+            . "bin = 0b1010_0101\n"
+            . "min_i = -9223372036854775808\n"
+            . "nested = [[1, 2], ['a,b', 'c]d']]\n"
+        );
+        $this->assertSame(3, $cfg->data['general']['polling']['max_retries']);
+        $this->assertSame(3, $cfg->get('general', 'polling.max_retries'));
+        $this->assertSame("val=1\n\tA\u{1F600}", $cfg->get('section', 'a=b'));
+        $this->assertSame(2, $cfg->get('section', 'c.d'));
+        $this->assertSame(42, $cfg->get('section', 'plus'));
+        $this->assertSame(1_000_000, $cfg->get('section', 'big'));
+        $this->assertSame(0x1F00, $cfg->get('section', 'hex'));
+        $this->assertSame(0755, $cfg->get('section', 'oct'));
+        $this->assertSame(0b10100101, $cfg->get('section', 'bin'));
+        $this->assertSame(PHP_INT_MIN, $cfg->get('section', 'min_i'));
+        $this->assertSame([[1, 2], ['a,b', 'c]d']], $cfg->get('section', 'nested'));
+
+        foreach ([
+            "x = \"bad\\q\"\n",
+            "x = \"surr\\uD800\"\n",
+            "x = \"ok\" trailing\n",
+            "x = 'ok' trailing\n",
+            "x = 9223372036854775808\n",
+            "x = 0x8000000000000000\n",
+            "x = [[1, 2], [3]\n",
+        ] as $invalidToml) {
+            try {
+                Config::parseToml($invalidToml);
+                $this->fail("Expected InvalidArgumentException for TOML: {$invalidToml}");
+            } catch (\InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+
+        // Config::load() guards scalar section values when applying env overrides
+        $tmpCfg = tempnam(sys_get_temp_dir(), 'fp_cfg_');
+        $this->assertNotFalse($tmpCfg);
+        $prevEnv = getenv('LIBRENMS_DB_URL');
+        file_put_contents($tmpCfg, "[general]\nname = 'test'\n");
+        putenv('LIBRENMS_DB_URL=mysql://env/db');
+        try {
+            $loaded = Config::load($tmpCfg);
+            $this->assertSame('mysql://env/db', $loaded->get('database', 'url'));
+        } finally {
+            putenv($prevEnv === false ? 'LIBRENMS_DB_URL' : "LIBRENMS_DB_URL={$prevEnv}");
+            @unlink($tmpCfg);
+        }
+    }
+
+    public function testAsyncPollerV3RediscoveryV1NoSuchNameSensorDescrAndGuards(): void
+    {
+        // 1. Sensor RRD name uses sensor_descr when use_sensor_descr=true, TSDB includes sensor_descr tag,
+        //    binary OCTET STRING rejected, zero-divisor / overflow skipped, high ifHighSpeed rejected, zone ID fails cleanly
+        $srv = socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+        $this->assertNotFalse($srv);
+        $this->assertTrue(socket_bind($srv, '127.0.0.1', 0));
+        socket_set_nonblock($srv);
+        $srvPort = 0;
+        $srvIp = '';
+        socket_getsockname($srv, $srvIp, $srvPort);
+
+        $this->assertSame(
+            0,
+            (new AsyncSnmpPoller())->pollAll(
+                [[
+                    'device_id' => 99,
+                    'hostname' => 'zone-dev',
+                    'ip' => '[fe80::1%eth0]',
+                    'port' => 161,
+                    'version' => 2,
+                    'community' => 'public',
+                    'v3' => null,
+                    'ports_eligible' => false,
+                    'ports' => [],
+                    'processors' => [['processor_id' => 1, 'oid' => '.1.3.6.1.2.1.25.3.3.1.2.1', 'index' => '1', 'type' => 'hr', 'precision' => 1]],
+                    'processors_complete' => true,
+                    'mempools' => [],
+                    'mempools_complete' => true,
+                    'sensors' => [],
+                    'sensors_complete' => false,
+                    'storages' => [],
+                    'storage_complete' => false,
+                    'bgp_peers' => [],
+                    'bgp_complete' => false,
+                ]],
+                Config::fromToml("[polling]\nmin_timeout_ms = 500\nmax_retries = 0\n")
+            )['ok_devices']
+        );
+
+        socket_close($srv);
+
+        // ifHighSpeed > 2147483647 must be ignored (preserve previous ifSpeed)
+        $badHs = AsyncSnmpPoller::formatPortSamples(
+            deviceId: 10,
+            hostname: '..',
+            portsInventory: [1 => ['port_id' => 1, 'ifName' => 'eth0', 'ifDescr' => 'eth0', 'ifAlias' => '', 'ifOperStatus' => 'up', 'ifAdminStatus' => 'up', 'ifSpeed' => 1_000_000_000]],
+            portData: [1 => [
+                '.1.3.6.1.2.1.31.1.1.1.6' => '100',
+                '.1.3.6.1.2.1.31.1.1.1.10' => '200',
+                '.1.3.6.1.2.1.2.2.1.7' => 1,
+                '.1.3.6.1.2.1.2.2.1.8' => 1,
+                '.1.3.6.1.2.1.31.1.1.1.15' => 4_294_967_295,
+            ]],
+            devTs: 1_750_000_000,
+            rrdEnabled: true,
+            rrdActive: false,
+            rrdDir: '/tmp',
+            rrdOnlyExisting: false,
+            tsdbEnabled: false,
+            metaOnly: false,
+        );
+        $this->assertTrue($badHs['ports_ok']);
+        $this->assertSame(1_000_000_000, $badHs['port_updates'][0]['speed']);
+        $this->assertStringStartsWith('UPDATE _/port-id1.rrd ', $badHs['rrd_lines'][0]);
+
+        // End-to-end sensor_descr, binary rejection, and SNMPv1 noSuchName retry via loopback child responder
+        $tmpScript = tempnam(sys_get_temp_dir(), 'fp_mock_');
+        $this->assertNotFalse($tmpScript);
+        $readyFile = $tmpScript . '.port';
+        $mockPhp = <<<'PHP'
+<?php
+require $argv[1];
+use LibreNMS\FastPoller\Ber;
+use LibreNMS\FastPoller\SnmpV3;
+
+$sock = socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+socket_bind($sock, '127.0.0.1', 0);
+socket_getsockname($sock, $ip, $port);
+file_put_contents($argv[2], (string) $port);
+$creds = [
+    'username' => 'u',
+    'auth_level' => 'authNoPriv',
+    'auth_algo' => 'SHA256',
+    'auth_pass' => 'AuthPass123456',
+    'priv_algo' => '',
+    'priv_pass' => '',
+    'context_name' => '',
+];
+$engId = "\x80\x00\x1f\x88\x01\x02\x03\x04";
+$deadline = microtime(true) + 5.0;
+$v3Count = 0;
+while (microtime(true) < $deadline) {
+    $r = [$sock]; $w = null; $e = null;
+    if (@socket_select($r, $w, $e, 0, 100000) <= 0) {
+        continue;
+    }
+    $buf = ''; $fi = ''; $fp = 0;
+    $n = @socket_recvfrom($sock, $buf, 65535, 0, $fi, $fp);
+    if ($n === false || $n <= 0) {
+        continue;
+    }
+    $o = Ber::decTlv($buf, 0, $n);
+    $v = Ber::decTlv($buf, $o[1], $o[1] + $o[2]);
+    $ver = Ber::decInt($buf, $v[1], $v[2]);
+    if ($ver === 0) {
+        $c = Ber::decTlv($buf, $v[3], $o[1] + $o[2]);
+        $p = Ber::parsePdu($buf, $c[3], $o[1] + $o[2]);
+        $oids = array_column($p['varbinds'], 0);
+        if (count($oids) === 2) {
+            // Return noSuchName on index 2 (missing OID)
+            $resp = Ber::encTlv(Ber::PDU_RESPONSE, Ber::encInt($p['req_id']) . Ber::encInt(2) . Ber::encInt(2) . Ber::encTlv(Ber::TAG_SEQ, ''));
+        } else {
+            $vb = Ber::encTlv(Ber::TAG_SEQ, Ber::encOid($oids[0]) . Ber::encInt(255));
+            $resp = Ber::encTlv(Ber::PDU_RESPONSE, Ber::encInt($p['req_id']) . Ber::encInt(0) . Ber::encInt(0) . Ber::encTlv(Ber::TAG_SEQ, $vb));
+        }
+        $pkt = Ber::wrapV2c('public', $resp, 0);
+        socket_sendto($sock, $pkt, strlen($pkt), 0, $fi, $fp);
+    } elseif ($ver === 3) {
+        $h = Ber::decTlv($buf, $v[3], $o[1] + $o[2]);
+        $m = Ber::decTlv($buf, $h[1], $h[1] + $h[2]);
+        $msgId = Ber::decInt($buf, $m[1], $m[2]);
+        $sec = Ber::decTlv($buf, $h[3], $o[1] + $o[2]);
+        $usm = Ber::decTlv($buf, $sec[1], $sec[1] + $sec[2]);
+        $uEng = Ber::decTlv($buf, $usm[1], $usm[1] + $usm[2]);
+        $scoped = Ber::decTlv($buf, $sec[3], $o[1] + $o[2]);
+        $ce = Ber::decTlv($buf, $scoped[1], $scoped[1] + $scoped[2]);
+        $cn = Ber::decTlv($buf, $ce[3], $scoped[1] + $scoped[2]);
+        $p = Ber::parsePdu($buf, $cn[3], $scoped[1] + $scoped[2]);
+        $v3Count++;
+        if ($uEng[2] === 0 && $v3Count === 1) {
+            // Initial discovery reply
+            $rep = Ber::encTlv(Ber::PDU_REPORT, Ber::encInt($p['req_id']) . Ber::encInt(0) . Ber::encInt(0) . Ber::encTlv(Ber::TAG_SEQ, Ber::encTlv(Ber::TAG_SEQ, Ber::encOid('.1.3.6.1.6.3.15.1.1.4.0') . Ber::encTlv(Ber::TAG_COUNTER32, "\x01"))));
+            $pkt = SnmpV3::buildAuthenticated($msgId, $rep, [...$creds, 'auth_level' => 'noAuthNoPriv', 'auth_algo' => ''], ['engine_id' => $engId, 'boots' => 2, 'time' => 50, 'synced_at' => microtime(true)]);
+        } elseif ($v3Count === 2) {
+            // First authenticated request triggers unauthenticated usmStatsUnknownEngineIDs rediscovery
+            $rep = Ber::encTlv(Ber::PDU_REPORT, Ber::encInt($p['req_id']) . Ber::encInt(0) . Ber::encInt(0) . Ber::encTlv(Ber::TAG_SEQ, Ber::encTlv(Ber::TAG_SEQ, Ber::encOid('.1.3.6.1.6.3.15.1.1.4.0') . Ber::encTlv(Ber::TAG_COUNTER32, "\x02"))));
+            $pkt = SnmpV3::buildAuthenticated($msgId, $rep, [...$creds, 'auth_level' => 'noAuthNoPriv', 'auth_algo' => ''], ['engine_id' => $engId, 'boots' => 3, 'time' => 60, 'synced_at' => microtime(true)]);
+        } elseif ($uEng[2] === 0) {
+            // Subsequent discovery reply with bumped boots
+            $rep = Ber::encTlv(Ber::PDU_REPORT, Ber::encInt($p['req_id']) . Ber::encInt(0) . Ber::encInt(0) . Ber::encTlv(Ber::TAG_SEQ, Ber::encTlv(Ber::TAG_SEQ, Ber::encOid('.1.3.6.1.6.3.15.1.1.4.0') . Ber::encTlv(Ber::TAG_COUNTER32, "\x02"))));
+            $pkt = SnmpV3::buildAuthenticated($msgId, $rep, [...$creds, 'auth_level' => 'noAuthNoPriv', 'auth_algo' => ''], ['engine_id' => $engId, 'boots' => 3, 'time' => 60, 'synced_at' => microtime(true)]);
+        } else {
+            // Real scalar_get response
+            $oids = array_column($p['varbinds'], 0);
+            $vbl = '';
+            foreach ($oids as $oStr) {
+                $valTlv = $oStr === '.1.3.6.1.4.1.9999.2.2'
+                    ? Ber::encTlv(Ber::TAG_OCTET, "\x00\x35\x99")
+                    : Ber::encTlv(Ber::TAG_OCTET, '42.5 C');
+                $vbl .= Ber::encTlv(Ber::TAG_SEQ, Ber::encOid($oStr) . $valTlv);
+            }
+            $resp = Ber::encTlv(Ber::PDU_RESPONSE, Ber::encInt($p['req_id']) . Ber::encInt(0) . Ber::encInt(0) . Ber::encTlv(Ber::TAG_SEQ, $vbl));
+            $pkt = SnmpV3::buildAuthenticated($msgId, $resp, $creds, ['engine_id' => $engId, 'boots' => 3, 'time' => 61, 'synced_at' => microtime(true)]);
+        }
+        socket_sendto($sock, $pkt, strlen($pkt), 0, $fi, $fp);
+    }
+}
+socket_close($sock);
+PHP;
+        file_put_contents($tmpScript, $mockPhp);
+        $autoload = dirname(__DIR__, 2) . '/vendor/autoload.php';
+        $proc = proc_open([PHP_BINARY, $tmpScript, $autoload, $readyFile], [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes);
+        $this->assertIsResource($proc);
+        try {
+            $mockPort = 0;
+            for ($i = 0; $i < 50; $i++) {
+                if (is_file($readyFile) && (int) file_get_contents($readyFile) > 0) {
+                    $mockPort = (int) file_get_contents($readyFile);
+                    break;
+                }
+                usleep(20000);
+            }
+            $this->assertGreaterThan(0, $mockPort);
+
+            $cfg = Config::fromToml(
+                "[general]\nsnmp_concurrency = 4\n"
+                . "[polling]\npoll_ports = false\npoll_processors = true\npoll_mempools = false\npoll_sensors = true\nmin_timeout_ms = 1000\nmax_retries = 0\n"
+                . "[rrdcached]\nenabled = true\nonly_existing_files = false\n"
+                . "[tsdb]\nenabled = true\n"
+            );
+            $res = (new AsyncSnmpPoller())->pollAll([
+                [
+                    'device_id' => 1,
+                    'hostname' => 'v1-dev',
+                    'ip' => '127.0.0.1',
+                    'port' => $mockPort,
+                    'version' => 1,
+                    'community' => 'public',
+                    'v3' => null,
+                    'ports_eligible' => false,
+                    'ports' => [],
+                    'processors' => [],
+                    'processors_complete' => true,
+                    'mempools' => [],
+                    'mempools_complete' => true,
+                    'sensors' => [
+                        ['sensor_id' => 11, 'class' => 'temperature', 'type' => 'lm', 'index' => '1', 'sensor_descr' => 'Intake Temp', 'use_sensor_descr' => true, 'oid' => '.1.3.6.1.4.1.9999.1.1', 'divisor' => 10.0, 'multiplier' => 1.0],
+                        ['sensor_id' => 12, 'class' => 'temperature', 'type' => 'lm', 'index' => '2', 'sensor_descr' => 'Missing', 'use_sensor_descr' => false, 'oid' => '.1.3.6.1.4.1.9999.1.2', 'divisor' => 1.0, 'multiplier' => 1.0],
+                    ],
+                    'sensors_complete' => true,
+                    'storages' => [],
+                    'storage_complete' => false,
+                    'bgp_peers' => [],
+                    'bgp_complete' => false,
+                ],
+                [
+                    'device_id' => 2,
+                    'hostname' => 'v3-dev',
+                    'ip' => '127.0.0.1',
+                    'port' => $mockPort,
+                    'version' => 3,
+                    'community' => '',
+                    'v3' => [
+                        'username' => 'u',
+                        'auth_level' => 'authNoPriv',
+                        'auth_algo' => 'SHA256',
+                        'auth_pass' => 'AuthPass123456',
+                        'priv_algo' => '',
+                        'priv_pass' => '',
+                        'context_name' => '',
+                    ],
+                    'ports_eligible' => false,
+                    'ports' => [],
+                    'processors' => [],
+                    'processors_complete' => true,
+                    'mempools' => [],
+                    'mempools_complete' => true,
+                    'sensors' => [
+                        ['sensor_id' => 21, 'class' => 'temperature', 'type' => 'lm', 'index' => '1', 'sensor_descr' => 'CPU Temp', 'use_sensor_descr' => true, 'oid' => '.1.3.6.1.4.1.9999.2.1', 'divisor' => 1.0, 'multiplier' => 1.0],
+                    ],
+                    'sensors_complete' => true,
+                    'storages' => [],
+                    'storage_complete' => false,
+                    'bgp_peers' => [],
+                    'bgp_complete' => false,
+                ],
+            ], $cfg);
+
+            // v3 device completed rediscovery and resumed scalar_get cleanly with sensor_descr contract;
+            // v1 device retried after noSuchName (2 packets) + v3 device sent 4 packets = 6 packets total
+            $this->assertSame(6, $res['snmp_packets']);
+            $this->assertSame(1, $res['ok_devices']);
+            $this->assertSame(1, $res['sensors_polled']);
+            $this->assertEqualsWithDelta(42.5, $res['sensor_updates'][0]['val'], 0.001);
+            $this->assertStringStartsWith('UPDATE v3-dev/sensor-temperature-lm-CPU_Temp.rrd ', $res['rrd_lines'][0]);
+            $this->assertStringContainsString('sensor_descr=CPU\\ Temp', $res['tsdb_lines'][0]);
+
+            // Binary OCTET STRING must be rejected by extractNumber() rather than scraping digits
+            $binRes = (new AsyncSnmpPoller())->pollAll([
+                [
+                    'device_id' => 3,
+                    'hostname' => 'bin-dev',
+                    'ip' => '127.0.0.1',
+                    'port' => $mockPort,
+                    'version' => 3,
+                    'community' => '',
+                    'v3' => [
+                        'username' => 'u',
+                        'auth_level' => 'authNoPriv',
+                        'auth_algo' => 'SHA256',
+                        'auth_pass' => 'AuthPass123456',
+                        'priv_algo' => '',
+                        'priv_pass' => '',
+                        'context_name' => '',
+                    ],
+                    'ports_eligible' => false,
+                    'ports' => [],
+                    'processors' => [],
+                    'processors_complete' => true,
+                    'mempools' => [],
+                    'mempools_complete' => true,
+                    'sensors' => [
+                        ['sensor_id' => 31, 'class' => 'temperature', 'type' => 'lm', 'index' => '1', 'sensor_descr' => 'Bin', 'use_sensor_descr' => false, 'oid' => '.1.3.6.1.4.1.9999.2.2', 'divisor' => 1.0, 'multiplier' => 1.0],
+                        ['sensor_id' => 32, 'class' => 'temperature', 'type' => 'lm', 'index' => '2', 'sensor_descr' => 'ZeroDiv', 'use_sensor_descr' => false, 'oid' => '.1.3.6.1.4.1.9999.2.1', 'divisor' => 0.0, 'multiplier' => 1.0],
+                        ['sensor_id' => 33, 'class' => 'temperature', 'type' => 'lm', 'index' => '3', 'sensor_descr' => 'Overflow', 'use_sensor_descr' => false, 'oid' => '.1.3.6.1.4.1.9999.2.1', 'divisor' => 1e-308, 'multiplier' => 1e10],
+                    ],
+                    'sensors_complete' => true,
+                    'storages' => [],
+                    'storage_complete' => false,
+                    'bgp_peers' => [],
+                    'bgp_complete' => false,
+                ],
+            ], $cfg);
+            // Binary OCTET STRING, zero divisor, and post-scaling overflow must all be rejected
+            $this->assertSame(0, $binRes['ok_devices']);
+            $this->assertSame(0, $binRes['sensors_polled']);
+            $this->assertSame([], $binRes['sensor_updates']);
+            $this->assertSame(2, $binRes['snmp_packets']);
+        } finally {
+            foreach ($pipes as $p) {
+                fclose($p);
+            }
+            proc_terminate($proc);
+            proc_close($proc);
+            @unlink($tmpScript);
+            @unlink($readyFile);
+        }
+    }
+
+    public function testAsyncPollerGetBulkTooBigSplitNoSuchInstAndPermanentUsmError(): void
+    {
+        $tmpScript = tempnam(sys_get_temp_dir(), 'fp_bulk_');
+        $this->assertNotFalse($tmpScript);
+        $readyFile = $tmpScript . '.port';
+        $mockPhp = <<<'PHP'
+<?php
+require $argv[1];
+use LibreNMS\FastPoller\Ber;
+use LibreNMS\FastPoller\SnmpV3;
+
+$sock = socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+socket_bind($sock, '127.0.0.1', 0);
+socket_getsockname($sock, $ip, $port);
+file_put_contents($argv[2], (string) $port);
+$creds = [
+    'username' => 'u',
+    'auth_level' => 'authNoPriv',
+    'auth_algo' => 'SHA256',
+    'auth_pass' => 'AuthPass123456',
+    'priv_algo' => '',
+    'priv_pass' => '',
+    'context_name' => '',
+];
+$engId = "\x80\x00\x1f\x88\x01\x02\x03\x05";
+$deadline = microtime(true) + 5.0;
+while (microtime(true) < $deadline) {
+    $r = [$sock]; $w = null; $e = null;
+    if (@socket_select($r, $w, $e, 0, 100000) <= 0) {
+        continue;
+    }
+    $buf = ''; $fi = ''; $fp = 0;
+    $n = @socket_recvfrom($sock, $buf, 65535, 0, $fi, $fp);
+    if ($n === false || $n <= 0) {
+        continue;
+    }
+    $o = Ber::decTlv($buf, 0, $n);
+    $v = Ber::decTlv($buf, $o[1], $o[1] + $o[2]);
+    $ver = Ber::decInt($buf, $v[1], $v[2]);
+    if ($ver === 1) {
+        $c = Ber::decTlv($buf, $v[3], $o[1] + $o[2]);
+        $p = Ber::parsePdu($buf, $c[3], $o[1] + $o[2]);
+        $oids = array_column($p['varbinds'], 0);
+        // Force tooBig until columns are split to <= 3
+        if (count($oids) > 3) {
+            $resp = Ber::encTlv(Ber::PDU_RESPONSE, Ber::encInt($p['req_id']) . Ber::encInt(1) . Ber::encInt(0) . Ber::encTlv(Ber::TAG_SEQ, ''));
+        } else {
+            $vbl = '';
+            foreach ($oids as $oid) {
+                if (preg_match('/^(.+)\.(\d+)$/', $oid, $m) === 1 && in_array((int) $m[2], [1, 2], true) && ! str_ends_with($m[1], '.1.1.1')) {
+                    $idx = (int) $m[2];
+                } else {
+                    $idx = 0;
+                }
+                if (str_ends_with($oid, '.1')) {
+                    // After row 1, return row 2
+                    $nextOid = preg_replace('/\.1$/', '.2', $oid);
+                    $val = (str_contains($nextOid, '.2.2.1.7') || str_contains($nextOid, '.2.2.1.8')) ? Ber::encInt(1) : Ber::encTlv(Ber::TAG_COUNTER64, "\x20");
+                    $vbl .= Ber::encTlv(Ber::TAG_SEQ, Ber::encOid($nextOid) . $val);
+                } elseif (str_ends_with($oid, '.2')) {
+                    // Non-digit multi-arc suffix ends subtree without corrupting ifIndex=2
+                    $vbl .= Ber::encTlv(Ber::TAG_SEQ, Ber::encOid($oid . '.99') . Ber::encInt(999));
+                } else {
+                    // On initial walk return noSuchInstance at .1 on ifHCInOctets, valid data otherwise
+                    if ($oid === '.1.3.6.1.2.1.31.1.1.1.6') {
+                        $vbl .= Ber::encTlv(Ber::TAG_SEQ, Ber::encOid($oid . '.1') . Ber::encTlv(Ber::TAG_NO_SUCH_INST, ''));
+                    } else {
+                        $val = (str_contains($oid, '.2.2.1.7') || str_contains($oid, '.2.2.1.8')) ? Ber::encInt(1) : Ber::encTlv(Ber::TAG_COUNTER64, "\x10");
+                        $vbl .= Ber::encTlv(Ber::TAG_SEQ, Ber::encOid($oid . '.1') . $val);
+                    }
+                }
+            }
+            $resp = Ber::encTlv(Ber::PDU_RESPONSE, Ber::encInt($p['req_id']) . Ber::encInt(0) . Ber::encInt(0) . Ber::encTlv(Ber::TAG_SEQ, $vbl));
+        }
+        $pkt = Ber::wrapV2c('public', $resp, 1);
+        socket_sendto($sock, $pkt, strlen($pkt), 0, $fi, $fp);
+    } elseif ($ver === 3) {
+        $h = Ber::decTlv($buf, $v[3], $o[1] + $o[2]);
+        $m = Ber::decTlv($buf, $h[1], $h[1] + $h[2]);
+        $msgId = Ber::decInt($buf, $m[1], $m[2]);
+        $sec = Ber::decTlv($buf, $h[3], $o[1] + $o[2]);
+        $usm = Ber::decTlv($buf, $sec[1], $sec[1] + $sec[2]);
+        $uEng = Ber::decTlv($buf, $usm[1], $usm[1] + $usm[2]);
+        $scoped = Ber::decTlv($buf, $sec[3], $o[1] + $o[2]);
+        $ce = Ber::decTlv($buf, $scoped[1], $scoped[1] + $scoped[2]);
+        $cn = Ber::decTlv($buf, $ce[3], $scoped[1] + $scoped[2]);
+        $p = Ber::parsePdu($buf, $cn[3], $scoped[1] + $scoped[2]);
+        if ($uEng[2] === 0) {
+            $rep = Ber::encTlv(Ber::PDU_REPORT, Ber::encInt($p['req_id']) . Ber::encInt(0) . Ber::encInt(0) . Ber::encTlv(Ber::TAG_SEQ, Ber::encTlv(Ber::TAG_SEQ, Ber::encOid('.1.3.6.1.6.3.15.1.1.4.0') . Ber::encTlv(Ber::TAG_COUNTER32, "\x01"))));
+            $pkt = SnmpV3::buildAuthenticated($msgId, $rep, [...$creds, 'auth_level' => 'noAuthNoPriv', 'auth_algo' => ''], ['engine_id' => $engId, 'boots' => 1, 'time' => 10, 'synced_at' => microtime(true)]);
+        } else {
+            // Permanent USM error: usmStatsWrongDigests (.1.3.6.1.6.3.15.1.1.5.0)
+            $rep = Ber::encTlv(Ber::PDU_REPORT, Ber::encInt($p['req_id']) . Ber::encInt(0) . Ber::encInt(0) . Ber::encTlv(Ber::TAG_SEQ, Ber::encTlv(Ber::TAG_SEQ, Ber::encOid('.1.3.6.1.6.3.15.1.1.5.0') . Ber::encTlv(Ber::TAG_COUNTER32, "\x01"))));
+            $pkt = SnmpV3::buildAuthenticated($msgId, $rep, $creds, ['engine_id' => $engId, 'boots' => 1, 'time' => 10, 'synced_at' => microtime(true)]);
+        }
+        socket_sendto($sock, $pkt, strlen($pkt), 0, $fi, $fp);
+    }
+}
+socket_close($sock);
+PHP;
+        file_put_contents($tmpScript, $mockPhp);
+        $autoload = dirname(__DIR__, 2) . '/vendor/autoload.php';
+        $proc = proc_open([PHP_BINARY, $tmpScript, $autoload, $readyFile], [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes);
+        $this->assertIsResource($proc);
+        try {
+            $mockPort = 0;
+            for ($i = 0; $i < 50; $i++) {
+                if (is_file($readyFile) && (int) file_get_contents($readyFile) > 0) {
+                    $mockPort = (int) file_get_contents($readyFile);
+                    break;
+                }
+                usleep(20000);
+            }
+            $this->assertGreaterThan(0, $mockPort);
+
+            $cfg = Config::fromToml("[polling]\npoll_ports = true\npoll_processors = false\npoll_mempools = false\npoll_sensors = false\ninitial_max_repeaters = 10\nmin_timeout_ms = 1000\nmax_retries = 0\n");
+            $bulkRes = (new AsyncSnmpPoller())->pollAll([[
+                'device_id' => 10,
+                'hostname' => 'bulk-dev',
+                'ip' => '127.0.0.1',
+                'port' => $mockPort,
+                'version' => 2,
+                'community' => 'public',
+                'v3' => null,
+                'ports_eligible' => true,
+                'ports' => [
+                    2 => ['port_id' => 2, 'ifName' => 'eth2', 'ifDescr' => 'eth2', 'ifAlias' => '', 'ifOperStatus' => 'up', 'ifAdminStatus' => 'up', 'ifSpeed' => 1_000_000_000],
+                ],
+                'processors' => [],
+                'processors_complete' => true,
+                'mempools' => [],
+                'mempools_complete' => true,
+                'sensors' => [],
+                'sensors_complete' => false,
+                'storages' => [],
+                'storage_complete' => false,
+                'bgp_peers' => [],
+                'bgp_complete' => false,
+            ]], $cfg);
+            // Must succeed for port 2 after tooBig column splitting AND advancing past TAG_NO_SUCH_INST on row 1,
+            // without corrupting ifHCInOctets from non-digit suffix ".2.99" (counter stays 32, not 999)
+            $this->assertSame(1, $bulkRes['ok_devices']);
+            $this->assertSame(1, $bulkRes['ports_polled']);
+            $this->assertSame('32', $bulkRes['port_counters'][0]['in_oct']);
+
+            // Permanent USM error (wrongDigests) must fail fast with 2 packets (discovery + 1 request, no retries)
+            $v3ErrRes = (new AsyncSnmpPoller())->pollAll([[
+                'device_id' => 11,
+                'hostname' => 'v3-err',
+                'ip' => '127.0.0.1',
+                'port' => $mockPort,
+                'version' => 3,
+                'community' => '',
+                'v3' => [
+                    'username' => 'u',
+                    'auth_level' => 'authNoPriv',
+                    'auth_algo' => 'SHA256',
+                    'auth_pass' => 'AuthPass123456',
+                    'priv_algo' => '',
+                    'priv_pass' => '',
+                    'context_name' => '',
+                ],
+                'ports_eligible' => false,
+                'ports' => [],
+                'processors' => [],
+                'processors_complete' => true,
+                'mempools' => [],
+                'mempools_complete' => true,
+                'sensors' => [['sensor_id' => 1, 'class' => 'temperature', 'type' => 'lm', 'index' => '1', 'oid' => '.1.3.6.1.4.1.9999.3.1', 'divisor' => 1.0, 'multiplier' => 1.0]],
+                'sensors_complete' => true,
+                'storages' => [],
+                'storage_complete' => false,
+                'bgp_peers' => [],
+                'bgp_complete' => false,
+            ]], Config::fromToml("[polling]\npoll_ports = false\npoll_sensors = true\nmin_timeout_ms = 1000\nmax_retries = 0\n"));
+            $this->assertSame(1, $v3ErrRes['err_devices']);
+            $this->assertSame(2, $v3ErrRes['snmp_packets']);
+        } finally {
+            foreach ($pipes as $p) {
+                fclose($p);
+            }
+            proc_terminate($proc);
+            proc_close($proc);
+            @unlink($tmpScript);
+            @unlink($readyFile);
+        }
     }
 }

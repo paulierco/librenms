@@ -130,4 +130,92 @@ final class AsyncIcmpBurstSlaTest extends TestCase
             FastPingRun::resetDnsState();
         }
     }
+
+    public function test_ipv4_mapped_ipv6_normalization(): void
+    {
+        $this->assertSame('192.0.2.1', AsyncIcmpPinger::normalizeIp('::ffff:192.0.2.1'));
+        $this->assertSame('192.0.2.1', AsyncIcmpPinger::normalizeIp('::FFFF:192.0.2.1'));
+        $this->assertSame('192.0.2.1', AsyncIcmpPinger::normalizeIp('0:0:0:0:0:ffff:192.0.2.1'));
+        $this->assertSame('192.0.2.1', AsyncIcmpPinger::normalizeIp('::ffff:c000:0201'));
+        $this->assertSame('2001:db8::1', AsyncIcmpPinger::normalizeIp('2001:db8::1'));
+        $this->assertSame('192.0.2.1', AsyncIcmpPinger::normalizeIp('192.0.2.1'));
+
+        $rows = [
+            ['device_id' => 1, 'hostname' => 'mapped-any', 'primary_target' => '::ffff:192.0.2.1', 'fallback_ip' => '', 'family' => null],
+            ['device_id' => 2, 'hostname' => 'mapped-v4', 'primary_target' => '::FFFF:c000:0202', 'fallback_ip' => '', 'family' => AddressFamily::IPv4],
+            ['device_id' => 3, 'hostname' => 'mapped-v6', 'primary_target' => '::ffff:192.0.2.3', 'fallback_ip' => '', 'family' => AddressFamily::IPv6],
+        ];
+        $resolved = FastPingRun::resolvePingTargets($rows, 1_750_000_000.0);
+        $this->assertSame([
+            ['device_id' => 1, 'hostname' => 'mapped-any', 'ip' => '192.0.2.1'],
+            ['device_id' => 2, 'hostname' => 'mapped-v4', 'ip' => '192.0.2.2'],
+        ], $resolved);
+    }
+
+    public function test_dns_wall_clock_time_budget_defers_remaining_lookups(): void
+    {
+        FastPingRun::resetDnsState();
+        try {
+            $rows = [];
+            for ($i = 1; $i <= 10; $i++) {
+                $rows[] = [
+                    'device_id' => $i,
+                    'hostname' => "slow-{$i}.example.test",
+                    'primary_target' => "slow-{$i}.example.test",
+                    'fallback_ip' => '',
+                    'family' => AddressFamily::IPv4,
+                ];
+            }
+            $calls = 0;
+            $resolver = static function () use (&$calls): string {
+                $calls++;
+                usleep(30_000);
+
+                return '192.0.2.10';
+            };
+            $resolved = FastPingRun::resolvePingTargets($rows, 1_750_000_000.0, $resolver, 10, 0.04);
+            $this->assertLessThan(10, $calls);
+            $this->assertCount($calls, $resolved);
+            $this->assertSame(10 - $calls, FastPingRun::lastDeferredDnsCount());
+        } finally {
+            FastPingRun::resetDnsState();
+        }
+    }
+
+    public function test_dns_cache_eviction_retains_working_set_instead_of_full_flush(): void
+    {
+        FastPingRun::resetDnsState();
+        try {
+            $now = 1_750_000_000.0;
+            $seed = [];
+            for ($i = 1; $i <= 50_000; $i++) {
+                $seed["ipv4:h{$i}.example.test"] = [
+                    'ip' => '192.0.2.1',
+                    'expires' => $now + 100.0 + $i,
+                ];
+            }
+            $ref = new \ReflectionProperty(FastPingRun::class, 'dnsCache');
+            $ref->setValue(null, $seed);
+
+            FastPingRun::resolvePingTargets([
+                [
+                    'device_id' => 99999,
+                    'hostname' => 'new-host.example.test',
+                    'primary_target' => 'new-host.example.test',
+                    'fallback_ip' => '',
+                    'family' => AddressFamily::IPv4,
+                ],
+            ], $now, static fn (): string => '192.0.2.99', 10);
+
+            /** @var array<string, array{ip: string, expires: float}> $after */
+            $after = $ref->getValue(null);
+            // 10% (5,000) oldest entries evicted + 1 new entry added = 45,001
+            $this->assertCount(45_001, $after);
+            $this->assertArrayNotHasKey('ipv4:h1.example.test', $after);
+            $this->assertArrayHasKey('ipv4:h50000.example.test', $after);
+            $this->assertArrayHasKey('ipv4:new-host.example.test', $after);
+        } finally {
+            FastPingRun::resetDnsState();
+        }
+    }
 }

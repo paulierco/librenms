@@ -10,12 +10,22 @@ final class Db
     private string $dsn;
     private readonly string $dbUser;
     private readonly string $dbPass;
+    /** @var array<int, mixed> */
+    private readonly array $pdoOptions;
     private string $appKeyRaw = '';
     public bool $hasPollingMethodsSecrets;
     public bool $hasLegacySnmpCols;
     public bool $hasMempoolPollingMethod;
+    public bool $hasDevicesAttribsTable;
+    public bool $hasStorageTable;
+    public bool $hasBgpPeersTable;
+    public bool $hasBgpPeersCbgpTable;
+    public bool $hasConfigTable;
 
-    public function __construct(string $mysqlUrl, string $appKey = '')
+    /**
+     * @param  array<int, mixed>  $pdoOptions  Optional PDO driver options (e.g. TLS/SSL CA settings from Laravel DB config).
+     */
+    public function __construct(string $mysqlUrl, string $appKey = '', array $pdoOptions = [])
     {
         $u = parse_url($mysqlUrl);
         if ($u === false) {
@@ -23,9 +33,10 @@ final class Db
         }
         $host = trim((string) ($u['host'] ?? '127.0.0.1'), '[]');
         $port = $u['port'] ?? 3306;
-        $db = ltrim($u['path'] ?? '/librenms', '/');
+        $db = rawurldecode(ltrim($u['path'] ?? '/librenms', '/'));
         $this->dbUser = rawurldecode($u['user'] ?? 'librenms');
         $this->dbPass = rawurldecode($u['pass'] ?? '');
+        $this->pdoOptions = $pdoOptions;
 
         $queryParams = [];
         if (isset($u['query'])) {
@@ -51,11 +62,30 @@ final class Db
 
     private function connect(): void
     {
-        $this->pdo = new \PDO($this->dsn, $this->dbUser, $this->dbPass, [
+        $options = [
             \PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION,
             \PDO::ATTR_DEFAULT_FETCH_MODE => \PDO::FETCH_ASSOC,
             \PDO::ATTR_EMULATE_PREPARES => false,
-        ]);
+        ] + $this->pdoOptions;
+
+        $this->pdo = new \PDO($this->dsn, $this->dbUser, $this->dbPass, $options);
+    }
+
+    private static function isLostConnectionError(\PDOException $e): bool
+    {
+        $errNo = (int) ($e->errorInfo[1] ?? 0);
+        $msg = $e->getMessage();
+
+        return in_array($errNo, [2006, 2013], true)
+            || str_contains($msg, 'server has gone away')
+            || str_contains($msg, 'Lost connection');
+    }
+
+    private static function isDeadlockError(\PDOException $e): bool
+    {
+        $errNo = (int) ($e->errorInfo[1] ?? 0);
+
+        return in_array($errNo, [1205, 1213], true);
     }
 
     /**
@@ -84,12 +114,8 @@ final class Db
             try {
                 return $fn();
             } catch (\PDOException $e) {
-                $errNo = (int) ($e->errorInfo[1] ?? 0);
-                $msg = $e->getMessage();
-                $isLost = in_array($errNo, [2006, 2013], true)
-                    || str_contains($msg, 'server has gone away')
-                    || str_contains($msg, 'Lost connection');
-                $isDeadlock = in_array($errNo, [1205, 1213], true);
+                $isLost = self::isLostConnectionError($e);
+                $isDeadlock = self::isDeadlockError($e);
 
                 if ($attempt >= $maxAttempts || (! $isLost && ! $isDeadlock)) {
                     throw $e;
@@ -159,15 +185,20 @@ final class Db
     {
         $stmt = $this->pdo->query(
             'SELECT TABLE_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS '
-            . "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('devices','device_polling_methods','secrets','mempools')"
+            . "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('devices','device_polling_methods','secrets','mempools','devices_attribs','storage','bgpPeers','bgpPeers_cbgp','config')"
         );
         $cols = [];
         foreach ($stmt->fetchAll() as $r) {
-            $cols[$r['TABLE_NAME']][$r['COLUMN_NAME']] = true;
+            $cols[strtolower((string) $r['TABLE_NAME'])][strtolower((string) $r['COLUMN_NAME'])] = true;
         }
         $this->hasPollingMethodsSecrets = isset($cols['device_polling_methods']['secret_id'], $cols['secrets']['data']);
         $this->hasLegacySnmpCols = isset($cols['devices']['community'], $cols['devices']['snmpver']);
         $this->hasMempoolPollingMethod = isset($cols['mempools']['polling_method']);
+        $this->hasDevicesAttribsTable = isset($cols['devices_attribs']);
+        $this->hasStorageTable = isset($cols['storage']);
+        $this->hasBgpPeersTable = isset($cols['bgppeers']);
+        $this->hasBgpPeersCbgpTable = isset($cols['bgppeers_cbgp']);
+        $this->hasConfigTable = isset($cols['config']);
     }
 
     private static function isValidNumericOid(string $oid): bool
@@ -192,6 +223,7 @@ final class Db
     {
         $devices = [];
         $params = [];
+        $defaultPortAssoc = self::globalDefaultPortAssociationMode($this->pdo, $this->hasConfigTable);
         if ($this->hasPollingMethodsSecrets) {
             $sql = 'SELECT d.device_id, d.hostname, d.overwrite_ip, d.ip, d.poller_group, d.os, d.hardware, '
                  . 'CAST(dpm.settings AS CHAR) AS snmp_settings, s.id AS secret_id, s.secret_type, s.data AS secret_data '
@@ -262,7 +294,6 @@ final class Db
                 $portNum = (int) ($settings['port'] ?? 0);
                 $osName = (string) ($r['os'] ?? '');
                 $hardware = (string) ($r['hardware'] ?? '');
-                $defaultPortAssoc = self::globalDefaultPortAssociationMode($this->pdo);
                 $portAssoc = (string) ($settings['port_association_mode'] ?? $defaultPortAssoc);
                 if ($portAssoc === '') {
                     $portAssoc = $defaultPortAssoc;
@@ -328,7 +359,6 @@ final class Db
                 }
                 $osName = (string) ($r['os'] ?? '');
                 $hardware = (string) ($r['hardware'] ?? '');
-                $defaultPortAssoc = self::globalDefaultPortAssociationMode($this->pdo);
                 $portsEligible = ($defaultPortAssoc === '' || $defaultPortAssoc === '1' || strcasecmp($defaultPortAssoc, 'ifIndex') === 0)
                     && ! self::requiresPhpPortsFast($osName, $hardware);
                 $osCaps = self::osPollingCapabilities($osName);
@@ -369,23 +399,32 @@ final class Db
 
         // Load per-port alias (`ifName:<ifName>`) and speed (`ifSpeed:<ifName>`) overrides from devices_attribs
         $portOverrides = [];
-        try {
-            $attrSql = 'SELECT t.device_id, t.attrib_type, t.attrib_value FROM devices_attribs t' . $filterSql
-                . " AND (t.attrib_type LIKE 'ifName:%' OR t.attrib_type LIKE 'ifSpeed:%')";
-            $aStmt = $this->pdo->prepare($attrSql);
-            $aStmt->execute($params);
-            while ($ar = $aStmt->fetch()) {
-                $adid = (int) $ar['device_id'];
-                $atype = (string) $ar['attrib_type'];
-                $aval = (string) ($ar['attrib_value'] ?? '');
-                if (str_starts_with($atype, 'ifName:')) {
-                    $portOverrides[$adid]['alias'][substr($atype, 7)] = $aval;
-                } elseif (str_starts_with($atype, 'ifSpeed:') && is_numeric($aval)) {
-                    $portOverrides[$adid]['speed'][substr($atype, 8)] = (int) $aval;
+        if ($this->hasDevicesAttribsTable) {
+            try {
+                $attrSql = 'SELECT t.device_id, t.attrib_type, t.attrib_value FROM devices_attribs t' . $filterSql
+                    . " AND (t.attrib_type LIKE 'ifName:%' OR t.attrib_type LIKE 'ifSpeed:%')";
+                $aStmt = $this->pdo->prepare($attrSql);
+                $aStmt->execute($params);
+                while ($ar = $aStmt->fetch()) {
+                    $adid = (int) $ar['device_id'];
+                    $atype = (string) $ar['attrib_type'];
+                    $aval = (string) ($ar['attrib_value'] ?? '');
+                    if (str_starts_with($atype, 'ifName:')) {
+                        $portOverrides[$adid]['alias'][substr($atype, 7)] = $aval;
+                    } elseif (str_starts_with($atype, 'ifSpeed:') && is_numeric($aval)) {
+                        $portOverrides[$adid]['speed'][substr($atype, 8)] = (int) $aval;
+                    }
                 }
+            } catch (\PDOException $e) {
+                if (self::isLostConnectionError($e) || self::isDeadlockError($e)) {
+                    throw $e;
+                }
+                fwrite(STDERR, 'WARN devices_attribs query failed (disabling ports offload): ' . $e->getMessage() . "\n");
+                foreach ($devices as &$dev) {
+                    $dev['ports_eligible'] = false;
+                }
+                unset($dev);
             }
-        } catch (\Throwable) {
-            // Optional table/attributes; proceed without overrides if unavailable
         }
 
         $pStmt = $this->pdo->prepare(
@@ -396,10 +435,17 @@ final class Db
         while ($r = $pStmt->fetch()) {
             $did = (int) $r['device_id'];
             if (isset($devices[$did]) && $devices[$did]['ports_eligible']) {
+                $ifIdx = (int) $r['ifIndex'];
+                if (isset($devices[$did]['ports'][$ifIdx])) {
+                    fwrite(STDERR, "WARN duplicate ifIndex={$ifIdx} on device_id={$did}; deferring ports to PHP\n");
+                    $devices[$did]['ports_eligible'] = false;
+                    $devices[$did]['ports'] = [];
+                    continue;
+                }
                 $ifName = (string) ($r['ifName'] ?? '');
-                $devices[$did]['ports'][(int) $r['ifIndex']] = [
+                $devices[$did]['ports'][$ifIdx] = [
                     'port_id' => (int) $r['port_id'],
-                    'ifIndex' => (int) $r['ifIndex'],
+                    'ifIndex' => $ifIdx,
                     'ifName' => $ifName,
                     'ifDescr' => (string) ($r['ifDescr'] ?? ''),
                     'ifAlias' => (string) ($r['ifAlias'] ?? ''),
@@ -496,8 +542,10 @@ final class Db
             ];
         }
 
+        $sensorDescrByOs = [];
+        $osGroupByOs = [];
         $sStmt = $this->pdo->prepare(
-            'SELECT t.sensor_id, t.device_id, t.sensor_class, t.sensor_type, t.sensor_index, t.sensor_oid, t.poller_type, t.sensor_divisor, t.sensor_multiplier, t.user_func '
+            'SELECT t.sensor_id, t.device_id, t.sensor_class, t.sensor_type, t.sensor_index, t.sensor_descr, t.sensor_oid, t.poller_type, t.sensor_divisor, t.sensor_multiplier, t.user_func '
             . 'FROM sensors t' . $filterSql . ' AND t.sensor_deleted = 0'
         );
         $sStmt->execute($params);
@@ -510,8 +558,32 @@ final class Db
             $pollerType = strtolower((string) ($r['poller_type'] ?? 'snmp'));
             $userFunc = trim((string) ($r['user_func'] ?? ''));
             $sensorClass = strtolower((string) ($r['sensor_class'] ?? ''));
-            if ($pollerType !== 'snmp' || $userFunc !== '' || $sensorClass === 'state' || ! self::isValidNumericOid($oid)) {
-                // Device has IPMI / state / custom user_func / non-numeric sensor; keep PHP Sensors active for it
+            $devOs = (string) $devices[$did]['os'];
+            if (! array_key_exists($devOs, $osGroupByOs)) {
+                $osGroup = '';
+                if ($devOs !== '' && class_exists(\App\Facades\LibrenmsConfig::class)) {
+                    try {
+                        $osGroup = (string) \App\Facades\LibrenmsConfig::get("os.{$devOs}.group", '');
+                    } catch (\Throwable) {
+                        // Ignore when Laravel config not booted
+                    }
+                }
+                $osGroupByOs[$devOs] = $osGroup;
+            }
+            if (! array_key_exists($devOs, $sensorDescrByOs)) {
+                $useDescr = false;
+                if ($devOs !== '' && class_exists(\App\Facades\LibrenmsConfig::class)) {
+                    try {
+                        $useDescr = (bool) \App\Facades\LibrenmsConfig::getOsSetting($devOs, 'sensor_descr', false);
+                    } catch (\Throwable) {
+                        // Ignore when Laravel config not booted
+                    }
+                }
+                $sensorDescrByOs[$devOs] = $useDescr;
+            }
+            $hasLegacySensorInclude = self::hasLegacySensorInclude($sensorClass, $devOs, $osGroupByOs[$devOs]);
+            if ($pollerType !== 'snmp' || $userFunc !== '' || $sensorClass === 'state' || $hasLegacySensorInclude || ! self::isValidNumericOid($oid)) {
+                // Device has IPMI / state / custom user_func / legacy include / non-numeric sensor; keep PHP Sensors active for it
                 $devices[$did]['sensors_complete'] = false;
                 continue;
             }
@@ -528,6 +600,8 @@ final class Db
                 'class' => (string) $r['sensor_class'],
                 'type' => (string) $r['sensor_type'],
                 'index' => (string) $r['sensor_index'],
+                'sensor_descr' => (string) ($r['sensor_descr'] ?? ''),
+                'use_sensor_descr' => $sensorDescrByOs[$devOs],
                 'oid' => '.' . ltrim($oid, '.'),
                 'divisor' => $div,
                 'multiplier' => $mult,
@@ -535,86 +609,120 @@ final class Db
         }
 
         // Load numeric storage inventory for StorageBgpOffload
-        try {
-            $stStmt = $this->pdo->prepare(
-                'SELECT t.storage_id, t.device_id, t.type, t.storage_descr, t.storage_units, t.storage_size, '
-                . 't.storage_size_oid, t.storage_used_oid, t.storage_free_oid, t.storage_perc_oid '
-                . 'FROM storage t' . $filterSql
-            );
-            $stStmt->execute($params);
-            while ($r = $stStmt->fetch()) {
-                $did = (int) $r['device_id'];
-                if (! isset($devices[$did])) {
-                    continue;
+        if ($this->hasStorageTable) {
+            try {
+                $stStmt = $this->pdo->prepare(
+                    'SELECT t.storage_id, t.device_id, t.type, t.storage_descr, t.storage_units, t.storage_size, '
+                    . 't.storage_size_oid, t.storage_used_oid, t.storage_free_oid, t.storage_perc_oid '
+                    . 'FROM storage t' . $filterSql
+                );
+                $stStmt->execute($params);
+                while ($r = $stStmt->fetch()) {
+                    $did = (int) $r['device_id'];
+                    if (! isset($devices[$did])) {
+                        continue;
+                    }
+                    $row = [
+                        'storage_id' => (int) $r['storage_id'],
+                        'type' => (string) ($r['type'] ?? ''),
+                        'storage_descr' => (string) ($r['storage_descr'] ?? ''),
+                        'storage_size_oid' => $r['storage_size_oid'] !== null ? (string) $r['storage_size_oid'] : null,
+                        'storage_used_oid' => $r['storage_used_oid'] !== null ? (string) $r['storage_used_oid'] : null,
+                        'storage_free_oid' => $r['storage_free_oid'] !== null ? (string) $r['storage_free_oid'] : null,
+                        'storage_perc_oid' => $r['storage_perc_oid'] !== null ? (string) $r['storage_perc_oid'] : null,
+                        'storage_units' => max(1, (int) ($r['storage_units'] ?: 1)),
+                        'storage_size' => (int) ($r['storage_size'] ?? 0),
+                    ];
+                    if (StorageBgpOffload::buildStorageOids([$row]) === []) {
+                        $devices[$did]['storage_complete'] = false;
+                        continue;
+                    }
+                    $devices[$did]['storages'][] = $row;
                 }
-                $row = [
-                    'storage_id' => (int) $r['storage_id'],
-                    'type' => (string) ($r['type'] ?? ''),
-                    'storage_descr' => (string) ($r['storage_descr'] ?? ''),
-                    'storage_size_oid' => $r['storage_size_oid'] !== null ? (string) $r['storage_size_oid'] : null,
-                    'storage_used_oid' => $r['storage_used_oid'] !== null ? (string) $r['storage_used_oid'] : null,
-                    'storage_free_oid' => $r['storage_free_oid'] !== null ? (string) $r['storage_free_oid'] : null,
-                    'storage_perc_oid' => $r['storage_perc_oid'] !== null ? (string) $r['storage_perc_oid'] : null,
-                    'storage_units' => max(1, (int) ($r['storage_units'] ?: 1)),
-                    'storage_size' => (int) ($r['storage_size'] ?? 0),
-                ];
-                if (StorageBgpOffload::buildStorageOids([$row]) === []) {
-                    $devices[$did]['storage_complete'] = false;
-                    continue;
+            } catch (\PDOException $e) {
+                if (self::isLostConnectionError($e) || self::isDeadlockError($e)) {
+                    throw $e;
                 }
-                $devices[$did]['storages'][] = $row;
+                fwrite(STDERR, 'WARN storage query failed (disabling storage offload): ' . $e->getMessage() . "\n");
+                foreach ($devices as &$dev) {
+                    $dev['storage_complete'] = false;
+                    $dev['storages'] = [];
+                }
+                unset($dev);
             }
-        } catch (\Throwable) {
-            // Optional table; leave storage offload inactive
         }
 
         // Load IPv4 global-context BGP peers for StorageBgpOffload (IPv6, VRF-context, CBGP, or ASN-whitelisted devices stay on PHP)
-        try {
-            $hasBgpWhitelist = false;
-            if (class_exists(\App\Facades\LibrenmsConfig::class)) {
-                try {
-                    $wl = \App\Facades\LibrenmsConfig::get('alerts.bgp.whitelist', []);
-                    $hasBgpWhitelist = is_array($wl) && $wl !== [];
-                } catch (\Throwable) {
-                    // Ignore when Laravel config not booted
-                }
-            }
-            $cbgpDevices = [];
+        if ($this->hasBgpPeersTable) {
             try {
-                foreach ($this->pdo->query('SELECT DISTINCT device_id FROM bgpPeers_cbgp') ?: [] as $cr) {
-                    $cbgpDevices[(int) $cr['device_id']] = true;
+                $hasBgpWhitelist = false;
+                if (class_exists(\App\Facades\LibrenmsConfig::class)) {
+                    try {
+                        $wl = \App\Facades\LibrenmsConfig::get('alerts.bgp.whitelist', []);
+                        $hasBgpWhitelist = is_array($wl) && $wl !== [];
+                    } catch (\Throwable) {
+                        // Ignore when Laravel config not booted
+                    }
                 }
-            } catch (\Throwable) {
-                // Optional table
-            }
+                $cbgpDevices = [];
+                $cbgpFailed = false;
+                if ($this->hasBgpPeersCbgpTable) {
+                    try {
+                        foreach ($this->pdo->query('SELECT DISTINCT device_id FROM bgpPeers_cbgp') ?: [] as $cr) {
+                            $cbgpDevices[(int) $cr['device_id']] = true;
+                        }
+                    } catch (\PDOException $e) {
+                        if (self::isLostConnectionError($e) || self::isDeadlockError($e)) {
+                            throw $e;
+                        }
+                        fwrite(STDERR, 'WARN bgpPeers_cbgp query failed (disabling BGP offload): ' . $e->getMessage() . "\n");
+                        $cbgpFailed = true;
+                    }
+                }
 
-            $bgpStmt = $this->pdo->prepare(
-                'SELECT t.bgpPeer_id, t.device_id, t.bgpPeerIdentifier, t.context_name, t.vrf_id '
-                . 'FROM bgpPeers t' . $filterSql
-            );
-            $bgpStmt->execute($params);
-            while ($r = $bgpStmt->fetch()) {
-                $did = (int) $r['device_id'];
-                if (! isset($devices[$did])) {
-                    continue;
+                if ($cbgpFailed) {
+                    foreach ($devices as &$dev) {
+                        $dev['bgp_complete'] = false;
+                    }
+                    unset($dev);
+                } else {
+                    $bgpStmt = $this->pdo->prepare(
+                        'SELECT t.bgpPeer_id, t.device_id, t.bgpPeerIdentifier, t.context_name, t.vrf_id '
+                        . 'FROM bgpPeers t' . $filterSql
+                    );
+                    $bgpStmt->execute($params);
+                    while ($r = $bgpStmt->fetch()) {
+                        $did = (int) $r['device_id'];
+                        if (! isset($devices[$did])) {
+                            continue;
+                        }
+                        if ($hasBgpWhitelist || isset($cbgpDevices[$did])) {
+                            $devices[$did]['bgp_complete'] = false;
+                            continue;
+                        }
+                        $peerIp = trim((string) ($r['bgpPeerIdentifier'] ?? ''));
+                        $ctx = trim((string) ($r['context_name'] ?? ''));
+                        if ($ctx !== '' || $r['vrf_id'] !== null || filter_var($peerIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
+                            $devices[$did]['bgp_complete'] = false;
+                            continue;
+                        }
+                        $devices[$did]['bgp_peers'][] = [
+                            'bgpPeer_id' => (int) $r['bgpPeer_id'],
+                            'bgpPeerIdentifier' => $peerIp,
+                        ];
+                    }
                 }
-                if ($hasBgpWhitelist || isset($cbgpDevices[$did])) {
-                    $devices[$did]['bgp_complete'] = false;
-                    continue;
+            } catch (\PDOException $e) {
+                if (self::isLostConnectionError($e) || self::isDeadlockError($e)) {
+                    throw $e;
                 }
-                $peerIp = trim((string) ($r['bgpPeerIdentifier'] ?? ''));
-                $ctx = trim((string) ($r['context_name'] ?? ''));
-                if ($ctx !== '' || $r['vrf_id'] !== null || filter_var($peerIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
-                    $devices[$did]['bgp_complete'] = false;
-                    continue;
+                fwrite(STDERR, 'WARN bgpPeers query failed (disabling BGP offload): ' . $e->getMessage() . "\n");
+                foreach ($devices as &$dev) {
+                    $dev['bgp_complete'] = false;
+                    $dev['bgp_peers'] = [];
                 }
-                $devices[$did]['bgp_peers'][] = [
-                    'bgpPeer_id' => (int) $r['bgpPeer_id'],
-                    'bgpPeerIdentifier' => $peerIp,
-                ];
+                unset($dev);
             }
-        } catch (\Throwable) {
-            // Optional table; leave BGP offload inactive
         }
 
         return $devices;
@@ -623,7 +731,7 @@ final class Db
     /** @var array<string, array{custom_processors: bool, custom_sensors: bool, custom_storage: bool}> */
     private static array $osCapCache = [];
 
-    private static function globalDefaultPortAssociationMode(\PDO $pdo): string
+    private static function globalDefaultPortAssociationMode(\PDO $pdo, bool $hasConfigTable): string
     {
         if (class_exists(\App\Facades\LibrenmsConfig::class)) {
             try {
@@ -631,6 +739,9 @@ final class Db
             } catch (\Throwable) {
                 // Fall back to direct SQL lookup
             }
+        }
+        if (! $hasConfigTable) {
+            return 'ifIndex';
         }
         try {
             $stmt = $pdo->query("SELECT config_value FROM config WHERE config_name = 'default_port_association_mode' LIMIT 1");
@@ -640,11 +751,30 @@ final class Db
 
                 return is_string($decoded) ? $decoded : trim($val, '"');
             }
-        } catch (\Throwable) {
-            // Optional config table
+        } catch (\PDOException $e) {
+            if (self::isLostConnectionError($e) || self::isDeadlockError($e)) {
+                throw $e;
+            }
+            fwrite(STDERR, 'WARN config lookup for default_port_association_mode failed: ' . $e->getMessage() . "\n");
         }
 
         return 'ifIndex';
+    }
+
+    private static function hasLegacySensorInclude(string $sensorClass, string $os, string $osGroup): bool
+    {
+        if ($sensorClass === '' || preg_match('/^[A-Za-z0-9_.-]+$/', $sensorClass) !== 1) {
+            return false;
+        }
+        $base = dirname(__DIR__, 2) . "/includes/polling/sensors/{$sensorClass}";
+        if ($os !== '' && preg_match('/^[A-Za-z0-9_.-]+$/', $os) === 1 && is_file("{$base}/{$os}.inc.php")) {
+            return true;
+        }
+        if ($osGroup !== '' && preg_match('/^[A-Za-z0-9_.-]+$/', $osGroup) === 1 && is_file("{$base}/{$osGroup}.inc.php")) {
+            return true;
+        }
+
+        return false;
     }
 
     /**
@@ -815,7 +945,7 @@ final class Db
 
                             if ($emitEventlog) {
                                 $did = (int) $cur['device_id'];
-                                $ifName = (string) ($cur['ifName'] !== '' ? $cur['ifName'] : ($u['ifName'] ?? "port#{$pid}"));
+                                $ifName = (string) (($cur['ifName'] ?? '') !== '' ? $cur['ifName'] : ($u['ifName'] ?? "port#{$pid}"));
                                 $curOper = (string) ($cur['ifOperStatus'] ?? '');
                                 $curAdmin = (string) ($cur['ifAdminStatus'] ?? '');
                                 $curSpeed = (int) ($cur['ifSpeed'] ?? 0);
@@ -834,9 +964,9 @@ final class Db
 
                         if ($eligibleCount > 0) {
                             $sql = 'UPDATE ports p INNER JOIN (' . implode(' UNION ALL ', $union) . ') v ON p.port_id = v.port_id '
-                                 . 'SET p.ifOperStatus_prev = IF(CAST(p.ifOperStatus AS BINARY) <> CAST(v.ifOperStatus AS BINARY), p.ifOperStatus, p.ifOperStatus_prev), '
-                                 . 'p.ifAdminStatus_prev = IF(CAST(p.ifAdminStatus AS BINARY) <> CAST(v.ifAdminStatus AS BINARY), p.ifAdminStatus, p.ifAdminStatus_prev), '
-                                 . 'p.ifSpeed_prev = IF(p.ifSpeed <> v.ifSpeed, p.ifSpeed, p.ifSpeed_prev), '
+                                 . 'SET p.ifOperStatus_prev = IF(NOT (CAST(p.ifOperStatus AS BINARY) <=> CAST(v.ifOperStatus AS BINARY)), p.ifOperStatus, p.ifOperStatus_prev), '
+                                 . 'p.ifAdminStatus_prev = IF(NOT (CAST(p.ifAdminStatus AS BINARY) <=> CAST(v.ifAdminStatus AS BINARY)), p.ifAdminStatus, p.ifAdminStatus_prev), '
+                                 . 'p.ifSpeed_prev = IF(NOT (p.ifSpeed <=> v.ifSpeed), p.ifSpeed, p.ifSpeed_prev), '
                                  . 'p.ifOperStatus = v.ifOperStatus, p.ifAdminStatus = v.ifAdminStatus, p.ifSpeed = v.ifSpeed, p.ifAlias = v.ifAlias '
                                  . 'WHERE p.deleted = 0 AND p.disabled = 0';
                             $stmt = $this->pdo->prepare($sql);
@@ -931,7 +1061,7 @@ final class Db
                          . 'mempool_used = CASE mempool_id ' . implode(' ', $cUsed) . ' END, '
                          . 'mempool_total = CASE mempool_id ' . implode(' ', $cTot) . ' END, '
                          . 'mempool_free = CASE mempool_id ' . implode(' ', $cFree) . ' END '
-                         . "WHERE mempool_id IN ({$in})";
+                         . "WHERE mempool_id IN ({$in}) AND mempool_deleted = 0";
                     $stmt = $this->pdo->prepare($sql);
                     $stmt->execute(array_merge($pPerc, $pUsed, $pTot, $pFree, $ids));
 
@@ -941,6 +1071,10 @@ final class Db
         }
 
         if ($sensorUpdates !== []) {
+            $sensorUpdates = array_values(array_filter(
+                $sensorUpdates,
+                static fn (array $u): bool => is_finite((float) $u['val'])
+            ));
             usort($sensorUpdates, fn (array $a, array $b): int => $a['id'] <=> $b['id']);
             foreach (array_chunk($sensorUpdates, $safeBatch) as $chunk) {
                 $written += $this->withRetry(function () use ($chunk): int {
@@ -951,7 +1085,7 @@ final class Db
                             ? 'SELECT CAST(? AS UNSIGNED) AS sensor_id, CAST(? AS DOUBLE) AS new_val'
                             : 'SELECT ?, ?';
                         $params[] = $u['id'];
-                        $params[] = $u['val'];
+                        $params[] = (float) $u['val'];
                     }
                     // Preserve sensor_prev unless sensor_current actually changed
                     $sql = 'UPDATE sensors s INNER JOIN (' . implode(' UNION ALL ', $union) . ') v ON s.sensor_id = v.sensor_id '
@@ -967,6 +1101,14 @@ final class Db
         }
 
         if ($storageUpdates !== []) {
+            $storageUpdates = array_values(array_filter(
+                $storageUpdates,
+                static fn (array $u): bool => $u['storage_size'] > 0
+                    && $u['storage_used'] >= 0
+                    && $u['storage_free'] >= 0
+                    && $u['storage_perc'] >= 0
+                    && $u['storage_perc'] <= 100
+            ));
             usort($storageUpdates, fn (array $a, array $b): int => $a['storage_id'] <=> $b['storage_id']);
             foreach (array_chunk($storageUpdates, $safeBatch) as $chunk) {
                 $written += $this->withRetry(function () use ($chunk): int {
@@ -989,6 +1131,15 @@ final class Db
         }
 
         if ($bgpUpdates !== []) {
+            $isU32 = static fn (int $v): bool => $v >= 0 && $v <= 4_294_967_295;
+            $bgpUpdates = array_values(array_filter(
+                $bgpUpdates,
+                static fn (array $u): bool => $isU32($u['bgpPeerInUpdates'])
+                    && $isU32($u['bgpPeerOutUpdates'])
+                    && $isU32($u['bgpPeerInTotalMessages'])
+                    && $isU32($u['bgpPeerOutTotalMessages'])
+                    && $isU32($u['bgpPeerFsmEstablishedTime'])
+            ));
             usort($bgpUpdates, fn (array $a, array $b): int => $a['bgpPeer_id'] <=> $b['bgpPeer_id']);
             foreach (array_chunk($bgpUpdates, $safeBatch) as $chunk) {
                 $written += $this->withRetry(function () use ($chunk, $emitEventlog): int {
@@ -1060,11 +1211,16 @@ final class Db
 
                         if ($events !== []) {
                             $nowStr = date('Y-m-d H:i:s');
-                            $evStmt = $this->pdo->prepare(
-                                "INSERT INTO eventlog (device_id, datetime, message, type, reference, username, severity) VALUES (?, ?, ?, ?, ?, '', ?)"
-                            );
-                            foreach ($events as [$did, $msg, $type, $ref, $sev]) {
-                                $evStmt->execute([$did, $nowStr, $msg, $type, $ref, $sev]);
+                            foreach (array_chunk($events, 200) as $evChunk) {
+                                $ph = implode(',', array_fill(0, count($evChunk), "(?, ?, ?, ?, ?, '', ?)"));
+                                $evParams = [];
+                                foreach ($evChunk as [$did, $msg, $type, $ref, $sev]) {
+                                    array_push($evParams, $did, $nowStr, $msg, $type, $ref, $sev);
+                                }
+                                $evStmt = $this->pdo->prepare(
+                                    "INSERT INTO eventlog (device_id, datetime, message, type, reference, username, severity) VALUES {$ph}"
+                                );
+                                $evStmt->execute($evParams);
                             }
                         }
 
@@ -1097,6 +1253,10 @@ final class Db
      */
     public function flushPortRateUpdates(array $rateUpdates, int $batchSize = 500): int
     {
+        $rateUpdates = array_values(array_filter(
+            $rateUpdates,
+            static fn (array $u): bool => $u['in_oct_rate'] >= 0 && $u['out_oct_rate'] >= 0
+        ));
         if ($rateUpdates === []) {
             return 0;
         }

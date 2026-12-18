@@ -10,7 +10,7 @@ final class SnmpV3
 
     /** @var array<string, string> Cached Ku by algo|password */
     private static array $kuCache = [];
-    /** @var array<string, string> Cached Kul by algo|password|engineId */
+    /** @var array<string, string> Cached Kul by algo|len:password|engineId */
     private static array $kulCache = [];
     private static ?int $saltCounter = null;
 
@@ -24,14 +24,14 @@ final class SnmpV3
     /** @return array{hash:string, mac_len:int} */
     public static function authSpec(string $algo): array
     {
-        return match (strtoupper(str_replace('-', '', $algo))) {
-            'MD5' => ['hash' => 'md5', 'mac_len' => 12],
-            'SHA', 'SHA1' => ['hash' => 'sha1', 'mac_len' => 12],
-            'SHA224' => ['hash' => 'sha224', 'mac_len' => 16],
-            'SHA256' => ['hash' => 'sha256', 'mac_len' => 24],
-            'SHA384' => ['hash' => 'sha384', 'mac_len' => 32],
-            'SHA512' => ['hash' => 'sha512', 'mac_len' => 48],
-            default => ['hash' => 'sha1', 'mac_len' => 12],
+        return match (strtoupper(str_replace(['-', '_'], '', trim($algo)))) {
+            'MD5', 'HMACMD5' => ['hash' => 'md5', 'mac_len' => 12],
+            'SHA', 'SHA1', 'HMACSHA', 'HMACSHA1' => ['hash' => 'sha1', 'mac_len' => 12],
+            'SHA224', 'HMACSHA224' => ['hash' => 'sha224', 'mac_len' => 16],
+            'SHA256', 'HMACSHA256' => ['hash' => 'sha256', 'mac_len' => 24],
+            'SHA384', 'HMACSHA384' => ['hash' => 'sha384', 'mac_len' => 32],
+            'SHA512', 'HMACSHA512' => ['hash' => 'sha512', 'mac_len' => 48],
+            default => throw new \InvalidArgumentException("Unsupported SNMPv3 auth algorithm: {$algo}"),
         };
     }
 
@@ -67,7 +67,7 @@ final class SnmpV3
 
     public static function localizeKey(string $password, string $hashAlgo, string $engineId): string
     {
-        $key = $hashAlgo . '|' . $password . '|' . $engineId;
+        $key = "{$hashAlgo}|" . strlen($password) . ":{$password}|{$engineId}";
         if (isset(self::$kulCache[$key])) {
             return self::$kulCache[$key];
         }
@@ -89,14 +89,15 @@ final class SnmpV3
      */
     public static function privSpec(string $algo): array
     {
-        return match (strtoupper(str_replace(['-', '_'], '', $algo))) {
+        return match (strtoupper(str_replace(['-', '_'], '', trim($algo)))) {
             'DES' => ['mode' => 'des', 'cipher' => 'des-cbc', 'key_len' => 16, 'cisco_ext' => false],
-            '3DES', '3DESEDE' => ['mode' => '3des', 'cipher' => 'des-ede3-cbc', 'key_len' => 32, 'cisco_ext' => true],
-            'AES192' => ['mode' => 'aes', 'cipher' => 'aes-192-cfb', 'key_len' => 24, 'cisco_ext' => false],
-            'AES256' => ['mode' => 'aes', 'cipher' => 'aes-256-cfb', 'key_len' => 32, 'cisco_ext' => false],
-            'AES192C' => ['mode' => 'aes', 'cipher' => 'aes-192-cfb', 'key_len' => 24, 'cisco_ext' => true],
-            'AES256C' => ['mode' => 'aes', 'cipher' => 'aes-256-cfb', 'key_len' => 32, 'cisco_ext' => true],
-            default => ['mode' => 'aes', 'cipher' => 'aes-128-cfb', 'key_len' => 16, 'cisco_ext' => false],
+            '3DES', '3DESEDE', 'TDES' => ['mode' => '3des', 'cipher' => 'des-ede3-cbc', 'key_len' => 32, 'cisco_ext' => true],
+            'AES', 'AES128', 'AESCFB128', 'CFB128AES128' => ['mode' => 'aes', 'cipher' => 'aes-128-cfb', 'key_len' => 16, 'cisco_ext' => false],
+            'AES192', 'AES192BLUMENTHAL', 'CFB128AES192' => ['mode' => 'aes', 'cipher' => 'aes-192-cfb', 'key_len' => 24, 'cisco_ext' => false],
+            'AES256', 'AES256BLUMENTHAL', 'CFB128AES256' => ['mode' => 'aes', 'cipher' => 'aes-256-cfb', 'key_len' => 32, 'cisco_ext' => false],
+            'AES192C', 'AES192CISCO', 'AES192REEDER' => ['mode' => 'aes', 'cipher' => 'aes-192-cfb', 'key_len' => 24, 'cisco_ext' => true],
+            'AES256C', 'AES256CISCO', 'AES256REEDER' => ['mode' => 'aes', 'cipher' => 'aes-256-cfb', 'key_len' => 32, 'cisco_ext' => true],
+            default => throw new \InvalidArgumentException("Unsupported SNMPv3 privacy algorithm: {$algo}"),
         };
     }
 
@@ -140,18 +141,29 @@ final class SnmpV3
 
     /**
      * @param  array{username:string, auth_level:string, auth_algo:string, auth_pass:string, priv_algo:string, priv_pass:string, context_name:string}  $creds
-     * @param  array{engine_id:string, boots:int, time:int, synced_at:float}  $engine
+     * @param  array{engine_id:string, boots:int, time:int, synced_at:float, synced_mono?:float}  $engine
      */
     public static function buildAuthenticated(int $msgId, string $pdu, array $creds, array $engine): string
     {
         $level = strtolower($creds['auth_level']);
         $useAuth = $level === 'authnopriv' || $level === 'authpriv';
         $usePriv = $level === 'authpriv';
-        $spec = self::authSpec($creds['auth_algo']);
+        $spec = $useAuth ? self::authSpec($creds['auth_algo']) : null;
 
         $engId = $engine['engine_id'];
-        $boots = $engine['boots'];
-        $engTime = $engine['time'] + (int) max(0, floor(microtime(true) - $engine['synced_at']));
+        $boots = max(0, $engine['boots']);
+        $elapsed = isset($engine['synced_mono'])
+            ? (int) max(0, floor((hrtime(true) / 1e9) - $engine['synced_mono']))
+            : (int) max(0, floor(microtime(true) - $engine['synced_at']));
+        $engTime = max(0, $engine['time']) + $elapsed;
+        if ($engTime > 0x7FFFFFFF) {
+            $boots += intdiv($engTime, 2147483648);
+            $engTime %= 2147483648;
+        }
+        if ($boots >= 2147483647) {
+            $boots = 2147483647;
+            $engTime = 0;
+        }
 
         $scopedPlain = Ber::encTlv(
             Ber::TAG_SEQ,
@@ -204,7 +216,7 @@ final class SnmpV3
         }
 
         $flags = 0x04 | ($useAuth ? 0x01 : 0) | ($usePriv ? 0x02 : 0);
-        $zeroMac = $useAuth ? str_repeat("\x00", $spec['mac_len']) : '';
+        $zeroMac = $spec !== null ? str_repeat("\x00", $spec['mac_len']) : '';
 
         $usmPrefix = Ber::encTlv(Ber::TAG_OCTET, $engId)
             . Ber::encInt($boots)
@@ -224,7 +236,7 @@ final class SnmpV3
         $outerHeaderLen = 1 + strlen(Ber::encLen(strlen($outerBody)));
         $full = Ber::encTlv(Ber::TAG_SEQ, $outerBody);
 
-        if ($useAuth) {
+        if ($spec !== null) {
             $authKul = self::localizeKey($creds['auth_pass'], $spec['hash'], $engId);
             $mac = substr(hash_hmac($spec['hash'], $full, $authKul, true), 0, $spec['mac_len']);
             // Compute exact byte offset of msgAuthenticationParameters value bytes (never strpos)
@@ -240,72 +252,104 @@ final class SnmpV3
 
     /**
      * Parse incoming SNMPv3 message (either Report for engine discovery or authenticated/encrypted Response).
-     * Enforces RFC 3414/7860 security level, username, and HMAC verification on non-discovery messages.
+     * Enforces RFC 3414/7860 security level, username, context, ASN.1 tag checks, HMAC verification, and timeliness window.
      *
      * @param  array{username:string, auth_level:string, auth_algo:string, auth_pass:string, priv_algo:string, priv_pass:string, context_name:string}|null  $creds
-     * @return array{msg_id:int, engine_id:string, boots:int, time:int, pdu:array<string,mixed>, has_auth:bool, has_priv:bool, is_report:bool}|null
+     * @param  array{engine_id:string, boots:int, time:int, synced_at?:float, synced_mono?:float}|null  $expectedEngine
+     * @return array{msg_id:int, engine_id:string, boots:int, time:int, pdu:array<string,mixed>, has_auth:bool, has_priv:bool, is_report:bool, context_name:string, report_oid:?string}|null
      */
-    public static function parseResponse(string $buf, int $pos, int $end, ?array $creds, bool $allowUnauthReport = false): ?array
-    {
+    public static function parseResponse(
+        string $buf,
+        int $pos,
+        int $end,
+        ?array $creds,
+        bool $allowUnauthReport = false,
+        ?array $expectedEngine = null,
+    ): ?array {
         $hdr = Ber::decTlv($buf, $pos, $end);
-        if ($hdr === null) {
+        if ($hdr === null || $hdr[0] !== Ber::TAG_SEQ) {
             return null;
         }
         $hp = $hdr[1];
         $hEnd = $hdr[1] + $hdr[2];
         $mIdTlv = Ber::decTlv($buf, $hp, $hEnd);
-        if ($mIdTlv === null) {
+        if ($mIdTlv === null || $mIdTlv[0] !== Ber::TAG_INT) {
             return null;
         }
-        $msgId = Ber::decInt($buf, $mIdTlv[1], $mIdTlv[2]);
+        $msgId = Ber::decIntStrict($buf, $mIdTlv[1], $mIdTlv[2], 5);
+        if ($msgId === null) {
+            return null;
+        }
         $maxSzTlv = Ber::decTlv($buf, $mIdTlv[3], $hEnd);
-        if ($maxSzTlv === null) {
+        if ($maxSzTlv === null || $maxSzTlv[0] !== Ber::TAG_INT) {
+            return null;
+        }
+        $maxSz = Ber::decIntStrict($buf, $maxSzTlv[1], $maxSzTlv[2], 5);
+        if ($maxSz === null || $maxSz < 0 || $maxSz > 2147483647) {
             return null;
         }
         $flagsTlv = Ber::decTlv($buf, $maxSzTlv[3], $hEnd);
-        if ($flagsTlv === null) {
+        if ($flagsTlv === null || $flagsTlv[0] !== Ber::TAG_OCTET || $flagsTlv[2] !== 1) {
             return null;
         }
-        $flags = $flagsTlv[2] > 0 ? ord($buf[$flagsTlv[1]]) : 0;
+        $flags = ord($buf[$flagsTlv[1]]);
         $hasAuth = ($flags & 0x01) !== 0;
         $hasPriv = ($flags & 0x02) !== 0;
+        // RFC 3414 §3.2.5: privacy without authentication is invalid
+        if (! $hasAuth && $hasPriv) {
+            return null;
+        }
+        $secModelTlv = Ber::decTlv($buf, $flagsTlv[3], $hEnd);
+        if ($secModelTlv === null || $secModelTlv[0] !== Ber::TAG_INT) {
+            return null;
+        }
+        $secModel = Ber::decIntStrict($buf, $secModelTlv[1], $secModelTlv[2], 5);
+        if ($secModel !== 3) {
+            return null;
+        }
 
         $secOct = Ber::decTlv($buf, $hdr[3], $end);
-        if ($secOct === null) {
+        if ($secOct === null || $secOct[0] !== Ber::TAG_OCTET) {
             return null;
         }
         $usmSeq = Ber::decTlv($buf, $secOct[1], $secOct[1] + $secOct[2]);
-        if ($usmSeq === null) {
+        if ($usmSeq === null || $usmSeq[0] !== Ber::TAG_SEQ) {
             return null;
         }
         $uEnd = $usmSeq[1] + $usmSeq[2];
         $engTlv = Ber::decTlv($buf, $usmSeq[1], $uEnd);
-        if ($engTlv === null) {
+        if ($engTlv === null || $engTlv[0] !== Ber::TAG_OCTET) {
             return null;
         }
         $engineId = substr($buf, $engTlv[1], $engTlv[2]);
         $bootsTlv = Ber::decTlv($buf, $engTlv[3], $uEnd);
-        if ($bootsTlv === null) {
+        if ($bootsTlv === null || $bootsTlv[0] !== Ber::TAG_INT) {
             return null;
         }
-        $boots = Ber::decInt($buf, $bootsTlv[1], $bootsTlv[2]);
+        $boots = Ber::decIntStrict($buf, $bootsTlv[1], $bootsTlv[2], 5);
+        if ($boots === null || $boots < 0 || $boots > 2147483647) {
+            return null;
+        }
         $timeTlv = Ber::decTlv($buf, $bootsTlv[3], $uEnd);
-        if ($timeTlv === null) {
+        if ($timeTlv === null || $timeTlv[0] !== Ber::TAG_INT) {
             return null;
         }
-        $engTime = Ber::decInt($buf, $timeTlv[1], $timeTlv[2]);
+        $engTime = Ber::decIntStrict($buf, $timeTlv[1], $timeTlv[2], 5);
+        if ($engTime === null || $engTime < 0 || $engTime > 2147483647) {
+            return null;
+        }
         $userTlv = Ber::decTlv($buf, $timeTlv[3], $uEnd);
-        if ($userTlv === null) {
+        if ($userTlv === null || $userTlv[0] !== Ber::TAG_OCTET) {
             return null;
         }
         $msgUser = substr($buf, $userTlv[1], $userTlv[2]);
         $authTlv = Ber::decTlv($buf, $userTlv[3], $uEnd);
-        if ($authTlv === null) {
+        if ($authTlv === null || $authTlv[0] !== Ber::TAG_OCTET) {
             return null;
         }
         $receivedMac = substr($buf, $authTlv[1], $authTlv[2]);
         $privTlv = Ber::decTlv($buf, $authTlv[3], $uEnd);
-        if ($privTlv === null) {
+        if ($privTlv === null || $privTlv[0] !== Ber::TAG_OCTET) {
             return null;
         }
         $privParams = substr($buf, $privTlv[1], $privTlv[2]);
@@ -333,7 +377,7 @@ final class SnmpV3
         }
 
         if ($hasPriv) {
-            if ($creds === null || $creds['priv_pass'] === '' || strlen($privParams) !== 8) {
+            if ($scopedTlv[0] !== Ber::TAG_OCTET || $creds === null || $creds['priv_pass'] === '' || strlen($privParams) !== 8) {
                 return null;
             }
             $spec = self::authSpec($creds['auth_algo']);
@@ -361,39 +405,46 @@ final class SnmpV3
                 }
             }
             $spSeq = Ber::decTlv($plain, 0, strlen($plain));
-            if ($spSeq === null) {
+            if ($spSeq === null || $spSeq[0] !== Ber::TAG_SEQ) {
                 return null;
             }
             $spBuf = $plain;
             $spStart = $spSeq[1];
             $spEnd = $spSeq[1] + $spSeq[2];
         } else {
+            if ($scopedTlv[0] !== Ber::TAG_SEQ) {
+                return null;
+            }
             $spBuf = $buf;
             $spStart = $scopedTlv[1];
             $spEnd = $scopedTlv[1] + $scopedTlv[2];
         }
 
         $ctxEng = Ber::decTlv($spBuf, $spStart, $spEnd);
-        if ($ctxEng === null) {
+        if ($ctxEng === null || $ctxEng[0] !== Ber::TAG_OCTET) {
             return null;
         }
         $ctxName = Ber::decTlv($spBuf, $ctxEng[3], $spEnd);
-        if ($ctxName === null) {
+        if ($ctxName === null || $ctxName[0] !== Ber::TAG_OCTET) {
             return null;
         }
+        $contextName = substr($spBuf, $ctxName[1], $ctxName[2]);
         $pdu = Ber::parsePdu($spBuf, $ctxName[3], $spEnd);
-        if ($pdu === null) {
+        if ($pdu === null || ($pdu['tag'] !== Ber::PDU_RESPONSE && $pdu['tag'] !== Ber::PDU_REPORT)) {
             return null;
         }
 
         $isReport = $pdu['tag'] === Ber::PDU_REPORT;
+        $reportOid = ($isReport && isset($pdu['varbinds'][0][0]) && is_string($pdu['varbinds'][0][0]))
+            ? $pdu['varbinds'][0][0]
+            : null;
 
         // Never accept unauthenticated/uncredentialed non-Report SNMPv3 packets
         if ($creds === null && ! ($isReport && $allowUnauthReport)) {
             return null;
         }
 
-        // Enforce required security level & username on all non-report responses (and reports unless explicitly allowed)
+        // Enforce required security level, username, and contextName on all non-report responses (and reports unless explicitly allowed)
         if ($creds !== null && ! ($isReport && $allowUnauthReport)) {
             $level = strtolower($creds['auth_level']);
             $reqAuth = $level === 'authnopriv' || $level === 'authpriv';
@@ -408,6 +459,35 @@ final class SnmpV3
             if ($creds['username'] !== '' && $msgUser !== $creds['username']) {
                 return null;
             }
+            if (! $isReport && $contextName !== ($creds['context_name'] ?? '')) {
+                return null;
+            }
+        }
+
+        // RFC 3414 §3.2.7a timeliness check against expected engine state
+        if ($expectedEngine !== null && ! ($isReport && $allowUnauthReport)) {
+            if ($expectedEngine['engine_id'] !== '' && $engineId !== $expectedEngine['engine_id']) {
+                return null;
+            }
+            $isNotInTimeWindowReport = $isReport && $reportOid === '.1.3.6.1.6.3.15.1.1.2.0';
+            if (! $isNotInTimeWindowReport) {
+                $elapsed = isset($expectedEngine['synced_mono'])
+                    ? (int) max(0, floor((hrtime(true) / 1e9) - $expectedEngine['synced_mono']))
+                    : (int) max(0, floor(microtime(true) - ($expectedEngine['synced_at'] ?? microtime(true))));
+                $expectedBoots = max(0, $expectedEngine['boots']);
+                $expectedTime = max(0, $expectedEngine['time']) + $elapsed;
+                if ($expectedTime > 0x7FFFFFFF) {
+                    $expectedBoots += intdiv($expectedTime, 2147483648);
+                    $expectedTime %= 2147483648;
+                }
+                if ($expectedBoots >= 2147483647) {
+                    $expectedBoots = 2147483647;
+                    $expectedTime = 0;
+                }
+                if ($boots !== $expectedBoots || abs($engTime - $expectedTime) > 150) {
+                    return null;
+                }
+            }
         }
 
         return [
@@ -419,6 +499,8 @@ final class SnmpV3
             'has_auth' => $hasAuth,
             'has_priv' => $hasPriv,
             'is_report' => $isReport,
+            'context_name' => $contextName,
+            'report_oid' => $reportOid,
         ];
     }
 

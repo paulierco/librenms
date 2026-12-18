@@ -7,7 +7,6 @@ namespace LibreNMS\FastEvents;
 use App\Models\Device;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Facades\Schema;
 use LibreNMS\Enum\PollingMethodType;
 use LibreNMS\Enum\SecretType;
@@ -15,7 +14,7 @@ use LibreNMS\Polling\ModuleThrottle;
 
 /**
  * Non-blocking pure-PHP UDP syslog + SNMPv2c trap receiver with batched DB inserts
- * and immediate targeted-poll triggers (both Redis metadata and ModuleThrottle refresh).
+ * and immediate targeted-poll triggers via ModuleThrottle refresh.
  */
 final class AsyncEventReceiver
 {
@@ -130,7 +129,7 @@ final class AsyncEventReceiver
                         }
 
                         if (count($syslogBatch) >= 500 || count($eventlogBatch) >= 500) {
-                            $this->flush($syslogBatch, $eventlogBatch, $pendingTriggers, $redisPrefix);
+                            $this->flush($syslogBatch, $eventlogBatch, $pendingTriggers);
                             $syslogBatch = [];
                             $eventlogBatch = [];
                             $pendingTriggers = [];
@@ -141,7 +140,7 @@ final class AsyncEventReceiver
             }
 
             if ((microtime(true) - $lastFlush) >= $flushSec || count($syslogBatch) >= 500 || count($eventlogBatch) >= 500) {
-                $this->flush($syslogBatch, $eventlogBatch, $pendingTriggers, $redisPrefix);
+                $this->flush($syslogBatch, $eventlogBatch, $pendingTriggers);
                 $syslogBatch = [];
                 $eventlogBatch = [];
                 $pendingTriggers = [];
@@ -149,7 +148,7 @@ final class AsyncEventReceiver
             }
         }
 
-        $this->flush($syslogBatch, $eventlogBatch, $pendingTriggers, $redisPrefix);
+        $this->flush($syslogBatch, $eventlogBatch, $pendingTriggers);
 
         foreach ($sockets as $sock) {
             socket_close($sock);
@@ -277,7 +276,7 @@ final class AsyncEventReceiver
      * @param  list<array<string, mixed>>  $eventlogBatch
      * @param  array<int, array<string, bool>>  $pendingTriggers
      */
-    private function flush(array $syslogBatch, array $eventlogBatch, array $pendingTriggers, string $redisPrefix): void
+    private function flush(array $syslogBatch, array $eventlogBatch, array $pendingTriggers): void
     {
         if ($syslogBatch !== []) {
             try {
@@ -299,41 +298,9 @@ final class AsyncEventReceiver
             }
         }
 
-        if ($pendingTriggers !== []) {
-            $nowTs = (string) time();
-            $prefix = trim($redisPrefix, ':');
-            if ($prefix === '') {
-                $prefix = 'librenms:fastevents';
-            }
-            $throttleEnabled = ModuleThrottle::isEnabled();
-            try {
-                $redis = Redis::connection();
-                $rawClient = method_exists($redis, 'client') ? $redis->client() : null;
-
-                foreach ($pendingTriggers as $deviceId => $mods) {
-                    $key = "{$prefix}:trigger:{$deviceId}";
-                    $mergedMods = array_keys($mods);
-
-                    // Merge with any unexpired pending modules so bursts don't overwrite prior triggers
-                    $existingRaw = self::rawHget($redis, $rawClient, $key, 'modules');
-                    if (is_string($existingRaw) && $existingRaw !== '') {
-                        $mergedMods = array_values(array_unique(array_merge(
-                            array_filter(explode(',', $existingRaw), static fn (string $m): bool => $m !== ''),
-                            $mergedMods
-                        )));
-                    }
-
-                    self::rawHsetAndExpire($redis, $rawClient, $key, [
-                        'ts' => $nowTs,
-                        'modules' => implode(',', $mergedMods),
-                    ], 300);
-
-                    if ($throttleEnabled) {
-                        ModuleThrottle::triggerDeviceRefresh($deviceId);
-                    }
-                }
-            } catch (\Throwable $e) {
-                fwrite(STDERR, 'WARN fast-events Redis trigger publish failed: ' . $e->getMessage() . "\n");
+        if ($pendingTriggers !== [] && ModuleThrottle::isEnabled()) {
+            foreach (array_keys($pendingTriggers) as $deviceId) {
+                ModuleThrottle::triggerDeviceRefresh($deviceId);
             }
         }
     }
@@ -433,60 +400,5 @@ final class AsyncEventReceiver
         }
 
         return inet_ntop($bin) ?: '';
-    }
-
-    private static function rawHget(mixed $redis, mixed $rawClient, string $key, string $field): ?string
-    {
-        if (is_object($rawClient) && method_exists($rawClient, 'executeRaw')) {
-            $val = $rawClient->executeRaw(['HGET', $key, $field]);
-
-            return is_string($val) ? $val : null;
-        }
-        if (is_object($rawClient) && method_exists($rawClient, 'rawCommand')) {
-            $val = is_a($rawClient, 'RedisCluster')
-                ? $rawClient->rawcommand($key, 'HGET', $key, $field)
-                : $rawClient->rawCommand('HGET', $key, $field);
-
-            return is_string($val) ? $val : null;
-        }
-        $val = $redis->hGet($key, $field);
-
-        return is_string($val) ? $val : null;
-    }
-
-    /**
-     * @param  array<string, string>  $fields
-     */
-    private static function rawHsetAndExpire(mixed $redis, mixed $rawClient, string $key, array $fields, int $ttl): void
-    {
-        if (is_object($rawClient) && method_exists($rawClient, 'executeRaw')) {
-            $args = ['HSET', $key];
-            foreach ($fields as $f => $v) {
-                $args[] = $f;
-                $args[] = $v;
-            }
-            $rawClient->executeRaw($args);
-            $rawClient->executeRaw(['EXPIRE', $key, (string) $ttl]);
-
-            return;
-        }
-        if (is_object($rawClient) && method_exists($rawClient, 'rawCommand')) {
-            $args = is_a($rawClient, 'RedisCluster') ? [$key, 'HSET', $key] : ['HSET', $key];
-            foreach ($fields as $f => $v) {
-                $args[] = $f;
-                $args[] = $v;
-            }
-            $rawClient->rawCommand(...$args);
-            if (is_a($rawClient, 'RedisCluster')) {
-                $rawClient->rawcommand($key, 'EXPIRE', $key, (string) $ttl);
-            } else {
-                $rawClient->rawCommand('EXPIRE', $key, (string) $ttl);
-            }
-
-            return;
-        }
-
-        $redis->hMset($key, $fields);
-        $redis->expire($key, $ttl);
     }
 }

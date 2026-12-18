@@ -27,6 +27,8 @@ class VictoriaMetricsSeriesReader
 
     private const int HTTP_POOL_CONCURRENCY = 16;
 
+    private const int MAX_RESPONSE_BYTES = 10_485_760; // 10 MiB response cap
+
     /** @var array<string, string> */
     private const array PORT_COUNTER_MAP = [
         'INOCTETS' => 'ifInOctets',
@@ -41,6 +43,7 @@ class VictoriaMetricsSeriesReader
         'OUTMULTICASTPKTS' => 'ifOutMulticastPkts',
         'INBROADCASTPKTS' => 'ifInBroadcastPkts',
         'OUTBROADCASTPKTS' => 'ifOutBroadcastPkts',
+        'INUNKNOWNPROTOS' => 'ifInUnknownProtos',
     ];
 
     /**
@@ -99,10 +102,11 @@ class VictoriaMetricsSeriesReader
         /** @var array<int, string> $portIfNames */
         $portIfNames = [];
         if ($portIds !== []) {
+            foreach (array_values($portIds) as $pid) {
+                $portIfNames[$pid] = '';
+            }
             foreach (Port::query()->whereIn('port_id', array_values($portIds))->get(['port_id', 'ifName']) as $p) {
-                if ($p->ifName !== null && $p->ifName !== '') {
-                    $portIfNames[(int) $p->port_id] = (string) $p->ifName;
-                }
+                $portIfNames[(int) $p->port_id] = ($p->ifName !== null && $p->ifName !== '') ? (string) $p->ifName : '';
             }
         }
 
@@ -198,8 +202,10 @@ class VictoriaMetricsSeriesReader
                     foreach ($chunk as $key => $q) {
                         $pool->as($key)
                             ->timeout($timeout)
+                            ->withoutRedirecting()
                             ->withHeaders($headers)
-                            ->get($baseUrl . '/api/v1/query_range', [
+                            ->asForm()
+                            ->post($baseUrl . '/api/v1/query_range', [
                                 'query' => $q['promql'],
                                 'start' => $start,
                                 'end' => $end,
@@ -233,17 +239,40 @@ class VictoriaMetricsSeriesReader
 
                 return null;
             }
-            $json = $resp->json();
+            $contentLength = $resp->header('Content-Length');
+            if ($contentLength !== '' && is_numeric($contentLength) && (int) $contentLength > self::MAX_RESPONSE_BYTES) {
+                if ($q['optional']) {
+                    continue;
+                }
+
+                return null;
+            }
+            $body = $resp->body();
+            if (strlen($body) > self::MAX_RESPONSE_BYTES) {
+                if ($q['optional']) {
+                    continue;
+                }
+
+                return null;
+            }
+            $json = json_decode($body, true);
+            if (! is_array($json) || ($json['status'] ?? '') !== 'success') {
+                if ($q['optional']) {
+                    continue;
+                }
+
+                return null;
+            }
             $results = $json['data']['result'] ?? [];
             if (! is_array($results) || $results === []) {
-                if ($backend === 'auto' && ! $q['optional'] && ! $hasSum) {
+                if ($backend === 'auto' && ! $q['optional']) {
                     return null;
                 }
                 continue;
             }
             $values = $results[0]['values'] ?? [];
             if (! is_array($values)) {
-                if ($backend === 'auto' && ! $q['optional'] && ! $hasSum) {
+                if ($backend === 'auto' && ! $q['optional']) {
                     return null;
                 }
                 continue;
@@ -269,7 +298,7 @@ class VictoriaMetricsSeriesReader
                 }
             }
             if ($map === [] || $seriesEarliest === null || $seriesLatest === null) {
-                if ($backend === 'auto' && ! $q['optional'] && ! $hasSum) {
+                if ($backend === 'auto' && ! $q['optional']) {
                     return null;
                 }
                 continue;
@@ -295,13 +324,10 @@ class VictoriaMetricsSeriesReader
             return null;
         }
 
-        // In auto mode, fail back to RRD when VictoriaMetrics lacks start/end coverage for the window.
-        // Aggregate graphs (SeriesSum, e.g. 48-port switch) check best coverage across present members
-        // so a single newly added port does not force fallback to RRD.
+        // In auto mode, fail back to RRD when VictoriaMetrics lacks start/end coverage across
+        // all required series (including aggregate SeriesSum members so 1 port never hides 47 missing ports).
         $maxGap = max(900, (int) ($range * 0.25));
-        $checkEarliest = $hasSum ? $bestEarliestTs : $worstEarliestTs;
-        $checkLatest = $hasSum ? $bestLatestTs : $worstLatestTs;
-        if ($backend === 'auto' && ($checkEarliest === null || $checkLatest === null || $checkEarliest > $start + $maxGap || $checkLatest < $end - $maxGap)) {
+        if ($backend === 'auto' && ($worstEarliestTs === null || $worstLatestTs === null || $worstEarliestTs > $start + $maxGap || $worstLatestTs < $end - $maxGap)) {
             return null;
         }
 
@@ -334,7 +360,7 @@ class VictoriaMetricsSeriesReader
                         }
                     }
                     if (! $hasAnyValue) {
-                        if ($backend === 'auto' && ! $hasSum) {
+                        if ($backend === 'auto') {
                             return null;
                         }
                         continue;
@@ -428,27 +454,29 @@ class VictoriaMetricsSeriesReader
 
         // 1. Port traffic / error / discard / packet counters
         if ($meas === 'port' && isset(self::PORT_COUNTER_MAP[$field])) {
+            if ($host === null) {
+                return null;
+            }
             $altField = self::PORT_COUNTER_MAP[$field];
             $portId = isset($tags['id']) ? (int) $tags['id'] : 0;
             $selectors = [];
             if ($portId > 0) {
-                $selectors[] = "port_id=\"{$portId}\"";
-                $ifNameStr = $portIfNames[$portId] ?? null;
-                if ($ifNameStr === null && $host !== null) {
+                $selectors[] = "hostname=\"{$host}\",port_id=\"{$portId}\"";
+                if (array_key_exists($portId, $portIfNames)) {
+                    $ifNameStr = $portIfNames[$portId] !== '' ? $portIfNames[$portId] : null;
+                } else {
+                    $ifNameStr = null;
                     $port = Port::query()->find($portId, ['ifName']);
                     if ($port instanceof Port && $port->ifName !== null && $port->ifName !== '') {
                         $ifNameStr = (string) $port->ifName;
                     }
                 }
-                if ($host !== null && $ifNameStr !== null) {
+                if ($ifNameStr !== null) {
                     $ifName = self::escapeLabel($ifNameStr);
                     $selectors[] = "hostname=\"{$host}\",ifName=\"{$ifName}\"";
                 }
-            } elseif ($host !== null) {
+            } else {
                 $selectors[] = "hostname=\"{$host}\"";
-            }
-            if ($selectors === []) {
-                return null;
             }
             $parts = [];
             foreach ($selectors as $sel) {
@@ -468,8 +496,10 @@ class VictoriaMetricsSeriesReader
             if ($portId > 0) {
                 $parts[] = "port_poe_{$safeField}{hostname=\"{$host}\",id=\"{$portId}\"}";
                 $parts[] = "poe_{$safeField}{hostname=\"{$host}\",port_id=\"{$portId}\"}";
-                $ifNameStr = $portIfNames[$portId] ?? null;
-                if ($ifNameStr === null) {
+                if (array_key_exists($portId, $portIfNames)) {
+                    $ifNameStr = $portIfNames[$portId] !== '' ? $portIfNames[$portId] : null;
+                } else {
+                    $ifNameStr = null;
                     $port = Port::query()->find($portId, ['ifName']);
                     if ($port instanceof Port && $port->ifName !== null && $port->ifName !== '') {
                         $ifNameStr = (string) $port->ifName;
@@ -503,7 +533,7 @@ class VictoriaMetricsSeriesReader
             $pIdx = isset($tags['index']) ? self::escapeLabel((string) $tags['index']) : null;
             $parts = [];
             if (preg_match('/^proc_(\d+)$/', $seriesKey, $m) === 1) {
-                $parts[] = "processors_usage{processor_id=\"{$m[1]}\"}";
+                $parts[] = "processors_usage{hostname=\"{$host}\",processor_id=\"{$m[1]}\"}";
             }
             if ($pType !== null && $pIdx !== null) {
                 $parts[] = "processors_usage{hostname=\"{$host}\",processor_type=\"{$pType}\",processor_index=\"{$pIdx}\"}";
@@ -531,8 +561,8 @@ class VictoriaMetricsSeriesReader
                 $parts[] = "mempool_{$safeField}{hostname=\"{$host}\",mempool_type=\"{$mType}\",mempool_index=\"{$mIdx}\"}";
             }
             if (preg_match('/^(?:mempool|mem)_(\d+)$/', $seriesKey, $m) === 1) {
-                $parts[] = "mempool_{$safeField}{mempool_id=\"{$m[1]}\"}";
-                $parts[] = "mempools_{$safeField}{mempool_id=\"{$m[1]}\"}";
+                $parts[] = "mempool_{$safeField}{hostname=\"{$host}\",mempool_id=\"{$m[1]}\"}";
+                $parts[] = "mempools_{$safeField}{hostname=\"{$host}\",mempool_id=\"{$m[1]}\"}";
             }
             if ($parts !== []) {
                 return 'max(' . implode(' or ', $parts) . ')';
@@ -579,7 +609,11 @@ class VictoriaMetricsSeriesReader
             };
             $parts = ["{__name__=~\"icmp[-_]perf_{$safeField}\",hostname=\"{$host}\"}"];
             if ($slaField !== null) {
-                $parts[] = "{$slaField}{hostname=\"{$host}\"}";
+                if (str_starts_with($slaField, 'icmp_sla_rtt_')) {
+                    $parts[] = "{$slaField}{hostname=\"{$host}\"} and (icmp_sla_up{hostname=\"{$host}\"} > 0)";
+                } else {
+                    $parts[] = "{$slaField}{hostname=\"{$host}\"}";
+                }
             }
             $parts[] = "ping_{$safeField}{hostname=\"{$host}\"}";
 
@@ -595,7 +629,12 @@ class VictoriaMetricsSeriesReader
         }
 
         $isCounter = (str_starts_with($meas, 'netstats-') && ! in_array($field, ['tcpCurrEstab'], true))
-            || in_array($meas, ['vm.diskio', 'vm.diskops', 'vm.net', 'atm_vp', 'atm-vp'], true);
+            || in_array($meas, ['vm.diskio', 'vm.diskops', 'vm.net', 'atm_vp', 'atm-vp', 'ucd_diskio'], true);
+        $isGauge = in_array($meas, ['uptime', 'storage', 'sla', 'app', 'vm.cpu', 'vm.memory', 'vm.disk', 'availability', 'poller-perf', 'poller_perf', 'toner'], true)
+            || ($meas === 'netstats-tcp' && $field === 'tcpCurrEstab');
+        if (! $isCounter && ! $isGauge) {
+            return null;
+        }
 
         if (preg_match('/[^a-zA-Z0-9_]/', $meas) === 1) {
             $measRegex = preg_replace('/[^a-zA-Z0-9_]/', '[-._]', $meas) ?? $meas;

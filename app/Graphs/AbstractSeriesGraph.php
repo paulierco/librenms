@@ -86,12 +86,17 @@ abstract class AbstractSeriesGraph extends AbstractGraph
             if ($vmData !== null) {
                 $data = $vmData;
             } elseif ($effectiveBackend === 'victoriametrics' && (bool) LibrenmsConfig::get('victoriametrics.enable', false)) {
-                throw new NoGraphData(__('graph.errors.no_data_files'));
+                VictoriaMetricsSeriesReader::$lastBackend = 'victoriametrics';
+                throw new NoGraphData('No VictoriaMetrics data available for this graph.');
             } else {
                 $data = app(RrdSeriesReader::class)->read($series, $this->params->from, $this->params->to, $this->params->width);
             }
 
             if ($data->series === []) {
+                if (VictoriaMetricsSeriesReader::$lastBackend === 'victoriametrics') {
+                    throw new NoGraphData('No VictoriaMetrics data available for this graph.');
+                }
+
                 throw new NoGraphData(__('graph.errors.no_data_files'));
             }
 

@@ -1148,7 +1148,7 @@ mac_port_history:
     - { Field: device_id, Type: 'int unsigned', 'Null': false, Extra: '' }
     - { Field: port_id, Type: 'int unsigned', 'Null': false, Extra: '' }
     - { Field: mac_address, Type: varchar(17), 'Null': false, Extra: '' }
-    - { Field: vlan_id, Type: 'smallint unsigned', 'Null': false, Extra: '', Default: '0' }
+    - { Field: vlan_id, Type: 'int unsigned', 'Null': false, Extra: '', Default: '0' }
     - { Field: first_seen_at, Type: 'int unsigned', 'Null': false, Extra: '' }
     - { Field: last_seen_at, Type: 'int unsigned', 'Null': false, Extra: '' }
     - { Field: active, Type: tinyint, 'Null': false, Extra: '', Default: '1' }
@@ -2109,6 +2109,7 @@ port_activity:
     port_activity_first_seen_at_index: { Name: port_activity_first_seen_at_index, Columns: [first_seen_at], Unique: false, Type: BTREE }
     port_activity_last_traffic_at_index: { Name: port_activity_last_traffic_at_index, Columns: [last_traffic_at], Unique: false, Type: BTREE }
     port_activity_last_up_at_index: { Name: port_activity_last_up_at_index, Columns: [last_up_at], Unique: false, Type: BTREE }
+    port_activity_updated_at_index: { Name: port_activity_updated_at_index, Columns: [updated_at], Unique: false, Type: BTREE }
 port_groups:
   Columns:
     - { Field: id, Type: 'int unsigned', 'Null': false, Extra: auto_increment }

@@ -15,6 +15,8 @@ final class HotPathEngine
 {
     public const string OID_SYS_UPTIME = '.1.3.6.1.2.1.1.3.0';
     public const string OID_IF_NUMBER = '.1.3.6.1.2.1.2.1.0';
+    private const int SYS_UPTIME_MAX_32 = 4_294_967_295;
+    private const int SYS_UPTIME_ROLLOVER_WINDOW = 8_640_000; // 24h in TimeTicks (1/100s)
 
     /** @var array<int, array{uptime:int, if_number:int}> */
     private array $deviceMetaState = [];
@@ -24,24 +26,60 @@ final class HotPathEngine
 
     public static function scaleSensorValue(float $raw, int $divisor, int $multiplier): float
     {
-        $div = $divisor > 0 ? $divisor : 1;
-        $mul = $multiplier > 0 ? $multiplier : 1;
+        $div = $divisor !== 0 ? $divisor : 1;
+        $mul = $multiplier !== 0 ? $multiplier : 1;
 
         return ($raw * $mul) / $div;
     }
 
-    public function shouldFlushTelemetrySql(int $now, int $intervalSecs): bool
+    public function isTelemetrySqlFlushDue(int $now, int $intervalSecs): bool
     {
         if ($intervalSecs <= 0) {
             return false;
         }
-        if ($this->lastTelemetrySqlFlush === 0 || ($now - $this->lastTelemetrySqlFlush) >= $intervalSecs) {
-            $this->lastTelemetrySqlFlush = $now;
 
-            return true;
+        return $this->lastTelemetrySqlFlush === 0 || ($now - $this->lastTelemetrySqlFlush) >= $intervalSecs;
+    }
+
+    public function markTelemetrySqlFlushed(int $now): void
+    {
+        $this->lastTelemetrySqlFlush = $now;
+    }
+
+    public function shouldFlushTelemetrySql(int $now, int $intervalSecs): bool
+    {
+        if (! $this->isTelemetrySqlFlushDue($now, $intervalSecs)) {
+            return false;
         }
+        $this->markTelemetrySqlFlushed($now);
 
-        return false;
+        return true;
+    }
+
+    /**
+     * Prune stale device metadata and sensor alert cooldown entries for removed entities.
+     *
+     * @param  array<int, true>|list<int>  $activeDeviceIds
+     * @param  array<int, true>|list<int>  $activeSensorIds
+     */
+    public function pruneState(array $activeDeviceIds, array $activeSensorIds): void
+    {
+        $devSet = array_is_list($activeDeviceIds) ? array_fill_keys($activeDeviceIds, true) : $activeDeviceIds;
+        $sensorSet = array_is_list($activeSensorIds) ? array_fill_keys($activeSensorIds, true) : $activeSensorIds;
+
+        foreach (array_keys($this->deviceMetaState) as $did) {
+            if (! isset($devSet[$did])) {
+                unset($this->deviceMetaState[$did]);
+            }
+        }
+        foreach (array_keys($this->alertCooldowns) as $key) {
+            if (str_starts_with($key, 'sensor:')) {
+                $sid = (int) substr($key, 7);
+                if (! isset($sensorSet[$sid])) {
+                    unset($this->alertCooldowns[$key]);
+                }
+            }
+        }
     }
 
     /**
@@ -56,13 +94,19 @@ final class HotPathEngine
 
         if ($prev !== null) {
             if ($sysUpTime !== null && $prev['uptime'] > 0 && $sysUpTime < $prev['uptime']) {
-                $events[] = [
-                    'device_id' => $deviceId,
-                    'reason' => 'reboot_detected',
-                    'prev' => $prev['uptime'],
-                    'curr' => $sysUpTime,
-                    'ts' => $ts,
-                ];
+                // Ignore 32-bit sysUpTime TimeTicks rollover (~497.1 days) so it doesn't trigger a false reboot
+                $isRollover = $prev['uptime'] >= (self::SYS_UPTIME_MAX_32 - self::SYS_UPTIME_ROLLOVER_WINDOW)
+                    && $sysUpTime >= 0
+                    && $sysUpTime <= self::SYS_UPTIME_ROLLOVER_WINDOW;
+                if (! $isRollover) {
+                    $events[] = [
+                        'device_id' => $deviceId,
+                        'reason' => 'reboot_detected',
+                        'prev' => $prev['uptime'],
+                        'curr' => $sysUpTime,
+                        'ts' => $ts,
+                    ];
+                }
             }
             if ($ifNumber !== null && $prev['if_number'] > 0 && $ifNumber !== $prev['if_number']) {
                 $events[] = [
@@ -91,15 +135,19 @@ final class HotPathEngine
      */
     public function evaluateSensorAlert(int $deviceId, array $sensor, float $value, int $ts, int $cooldownSecs = 300): ?array
     {
+        if (! is_finite($value)) {
+            return null;
+        }
+
         $high = $sensor['limit_high'] ?? null;
         $low = $sensor['limit_low'] ?? null;
         $sid = (int) $sensor['sensor_id'];
         $descr = (string) ($sensor['descr'] ?? "sensor-{$sid}");
 
         $breach = null;
-        if ($high !== null && $value > (float) $high) {
+        if ($high !== null && is_finite((float) $high) && $value > (float) $high) {
             $breach = sprintf('Sensor %s above high limit (%.2f > %.2f)', $descr, $value, (float) $high);
-        } elseif ($low !== null && $value < (float) $low) {
+        } elseif ($low !== null && is_finite((float) $low) && $value < (float) $low) {
             $breach = sprintf('Sensor %s below low limit (%.2f < %.2f)', $descr, $value, (float) $low);
         }
 
@@ -155,25 +203,30 @@ final class HotPathEngine
         if (! $cfg->get('redis', 'enabled', false) || ($discoveryEvents === [] && $alerts === []) || ! class_exists(\Redis::class)) {
             return 0;
         }
-        $u = parse_url((string) $cfg->get('redis', 'url', 'redis://127.0.0.1:6379/0'));
-        $host = trim((string) ($u['host'] ?? '127.0.0.1'), '[]');
-        $port = (int) ($u['port'] ?? 6379);
-        $user = ! empty($u['user']) ? urldecode((string) $u['user']) : null;
-        $pass = ! empty($u['pass']) ? urldecode((string) $u['pass']) : null;
-        $scheme = strtolower((string) ($u['scheme'] ?? 'redis'));
-        $db = isset($u['path']) ? (int) ltrim($u['path'], '/') : 0;
+        $conn = Sinks::parseRedisUrl((string) $cfg->get('redis', 'url', 'redis://127.0.0.1:6379/0'));
+        $host = $conn['host'];
+        $port = $conn['port'];
+        $user = $conn['user'];
+        $pass = $conn['pass'];
+        $scheme = $conn['scheme'];
+        $db = $conn['db'];
 
         $redis = new \Redis();
-        $connectHost = ($scheme === 'rediss' || $scheme === 'tls')
-            ? 'tls://' . (str_contains($host, ':') ? "[{$host}]" : $host)
-            : (str_contains($host, ':') ? "[{$host}]" : $host);
-        if (! $redis->connect($connectHost, $port, 2.0)) {
+        if ($scheme === 'unix') {
+            $connected = $redis->connect($host);
+        } else {
+            $connectHost = ($scheme === 'rediss' || $scheme === 'tls')
+                ? 'tls://' . (str_contains($host, ':') ? "[{$host}]" : $host)
+                : (str_contains($host, ':') ? "[{$host}]" : $host);
+            $connected = $redis->connect($connectHost, $port, 2.0);
+        }
+        if (! $connected) {
             return 0;
         }
 
         try {
-            if ($pass !== null && $pass !== '') {
-                $authArg = ($user !== null && $user !== '') ? [$user, $pass] : $pass;
+            if (($pass !== null && $pass !== '') || ($user !== null && $user !== '')) {
+                $authArg = ($user !== null && $user !== '') ? [$user, $pass ?? ''] : $pass;
                 if (! $redis->auth($authArg)) {
                     return 0;
                 }
@@ -181,7 +234,10 @@ final class HotPathEngine
             if ($db > 0 && ! $redis->select($db)) {
                 return 0;
             }
-            $prefix = rtrim((string) $cfg->get('redis', 'key_prefix', 'librenms:fastpoller'), ':');
+            $prefix = trim((string) $cfg->get('redis', 'key_prefix', 'librenms:fastpoller'), ':');
+            if ($prefix === '') {
+                $prefix = 'librenms:fastpoller';
+            }
 
             $count = 0;
             $pipe = $redis->multi(\Redis::PIPELINE);
@@ -193,9 +249,22 @@ final class HotPathEngine
                 $pipe->rPush("{$prefix}:alerts", json_encode($al, JSON_THROW_ON_ERROR));
                 $count++;
             }
-            $pipe->exec();
+            $results = $pipe->exec();
+            if (! is_array($results) || count($results) !== $count) {
+                fwrite(STDERR, "WARN HotPathEngine Redis pipeline execution failed\n");
 
-            return $count;
+                return 0;
+            }
+            $okCount = 0;
+            foreach ($results as $val) {
+                if ($val === false) {
+                    fwrite(STDERR, "WARN HotPathEngine Redis pipeline command returned error\n");
+                    continue;
+                }
+                $okCount++;
+            }
+
+            return $okCount;
         } finally {
             $redis->close();
         }

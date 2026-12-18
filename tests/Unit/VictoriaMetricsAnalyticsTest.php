@@ -189,4 +189,48 @@ final class VictoriaMetricsAnalyticsTest extends TestCase
             && $req->isForm()
             && ($req['query'] ?? '') === 'up{hostname=~"sw-0001\\\\.site\\\\.example\\\\.test"}');
     }
+
+    public function test_url_normalization_ipv6_trailing_slash_scheme_allowlist_and_query_dedup(): void
+    {
+        // Trailing slash on default URL still allows host/port override
+        LibrenmsConfig::set('victoriametrics.url', 'http://127.0.0.1:8428/');
+        LibrenmsConfig::set('victoriametrics.host', '10.0.0.50');
+        LibrenmsConfig::set('victoriametrics.port', 9428);
+        $this->assertSame('http://10.0.0.50:9428', VictoriaMetricsAnalytics::resolveBaseUrl());
+
+        // Bracketed IPv6 preserves port and strips query/fragment
+        LibrenmsConfig::set('victoriametrics.url', 'http://[::1]:9428/?foo=bar#frag');
+        LibrenmsConfig::set('victoriametrics.host', '');
+        $this->assertSame('http://[::1]:9428', VictoriaMetricsAnalytics::resolveBaseUrl());
+
+        // Raw IPv6 host wraps in brackets and applies port
+        LibrenmsConfig::set('victoriametrics.url', '');
+        LibrenmsConfig::set('victoriametrics.host', '::1');
+        LibrenmsConfig::set('victoriametrics.port', 8429);
+        $this->assertSame('http://[::1]:8429', VictoriaMetricsAnalytics::resolveBaseUrl());
+
+        // Non-http/https schemes are rejected
+        LibrenmsConfig::set('victoriametrics.url', 'file:///etc/passwd');
+        LibrenmsConfig::set('victoriametrics.host', '');
+        $this->assertSame('', VictoriaMetricsAnalytics::resolveBaseUrl());
+
+        // escapePromRegex preserves CR/LF escapes instead of stripping them
+        $this->assertSame('sw01\\n', VictoriaMetricsAnalytics::escapePromRegex("sw01\n"));
+
+        // errorHotspots deduplicates per (hostname, ifName, __name__) and uses integrate()
+        $captured = [];
+        VictoriaMetricsAnalytics::setQueryRunner(static function (string $promql) use (&$captured): array {
+            $captured[] = $promql;
+
+            return [];
+        });
+        VictoriaMetricsAnalytics::errorHotspots('24h', 10);
+        VictoriaMetricsAnalytics::worstLatency('24h', 10);
+        VictoriaMetricsAnalytics::packetLossHotspots('24h', 10);
+
+        $this->assertStringContainsString('max by (hostname, ifName, __name__)', $captured[0]);
+        $this->assertStringContainsString('integrate(', $captured[0]);
+        $this->assertStringContainsString('by (hostname, target)', $captured[1]);
+        $this->assertStringContainsString('by (hostname, target)', $captured[2]);
+    }
 }

@@ -18,6 +18,8 @@ final class StorageBgpOffload
     public const string OID_BGP_PEER_IN_TOTAL = '.1.3.6.1.2.1.15.3.1.12';
     public const string OID_BGP_PEER_OUT_TOTAL = '.1.3.6.1.2.1.15.3.1.13';
     public const string OID_BGP_PEER_ESTABLISHED_TIME = '.1.3.6.1.2.1.15.3.1.16';
+    private const int UINT32_MAX = 4_294_967_295;
+    private const float INT64_OVERFLOW_BOUND = 9_223_372_036_854_775_808.0; // 2^63
 
     /** @var array<int, string> */
     private const array BGP_STATES = [
@@ -60,13 +62,14 @@ final class StorageBgpOffload
     /**
      * Compute normalized byte counters and percentage utilization for a storage row.
      *
-     * @param  array{storage_id:int, storage_size_oid:?string, storage_used_oid:?string, storage_free_oid:?string, storage_perc_oid:?string, storage_units:int, storage_size:int}  $storage
+     * @param  array{storage_id:int, type?:string, storage_size_oid:?string, storage_used_oid:?string, storage_free_oid:?string, storage_perc_oid:?string, storage_units:int, storage_size:int}  $storage
      * @param  array<string, int|float>  $oidValues
      * @return array{storage_id:int, storage_size:int, storage_used:int, storage_free:int, storage_perc:int}|null
      */
     public static function computeStorageRow(array $storage, array $oidValues): ?array
     {
         $units = max(1, (int) ($storage['storage_units'] ?? 1));
+        $isHrStorage = strtolower((string) ($storage['type'] ?? '')) === 'hrstorage';
         $lookup = static function (?string $oid) use ($oidValues): ?float {
             if ($oid === null || trim($oid) === '') {
                 return null;
@@ -76,22 +79,36 @@ final class StorageBgpOffload
             return array_key_exists($norm, $oidValues) ? (float) $oidValues[$norm] : null;
         };
 
-        $correctOverflow = static function (?float $val, ?float $maxUnits = null): ?float {
-            if ($val === null) {
+        $rawSizeVal = $lookup($storage['storage_size_oid'] ?? null);
+        if ($rawSizeVal !== null && is_finite($rawSizeVal) && $rawSizeVal >= 0.0) {
+            $size = self::safeNonNegInt($rawSizeVal * $units);
+            if ($size === null) {
+                return null;
+            }
+        } else {
+            // Reject negative / non-finite storage_size_oid values and fall back to stored storage_size
+            $size = (int) ($storage['storage_size'] ?? 0);
+        }
+
+        // Byte-based updates require a positive total size (never emit size=0, used>0, perc>0)
+        if ($size <= 0) {
+            return null;
+        }
+        $maxUnits = $size / $units;
+
+        $correctOverflow = static function (?float $val) use ($isHrStorage, $maxUnits): ?float {
+            if ($val === null || ! is_finite($val)) {
                 return null;
             }
             // -1 is the standard HOST-RESOURCES-MIB unknown/unavailable sentinel
             if ($val === -1.0) {
                 return null;
             }
-            // RFC 2790 hrStorage uses signed 32-bit Integer32; wrap negative overflow ONLY when bounded by capacity
-            if ($val < -1.0 && $val >= -2147483648.0) {
+            // RFC 2790 hrStorage uses signed 32-bit Integer32; wrap negative overflow ONLY for hrstorage and bounded by capacity
+            if ($isHrStorage && $maxUnits > 0.0 && $val < -1.0 && $val >= -2147483648.0) {
                 $wrapped = $val + 4294967296.0;
-                if ($maxUnits !== null && $maxUnits > 0.0 && $wrapped > $maxUnits) {
-                    return null;
-                }
 
-                return $wrapped;
+                return $wrapped <= $maxUnits ? $wrapped : null;
             }
             if ($val < 0.0) {
                 return null;
@@ -100,35 +117,43 @@ final class StorageBgpOffload
             return $val;
         };
 
-        $rawSize = $correctOverflow($lookup($storage['storage_size_oid'] ?? null));
-        $size = $rawSize !== null ? (int) round($rawSize * $units) : (int) ($storage['storage_size'] ?? 0);
-        $maxUnits = $size > 0 ? ($size / $units) : null;
-
-        $rawUsed = $correctOverflow($lookup($storage['storage_used_oid'] ?? null), $maxUnits);
-        $rawFree = $correctOverflow($lookup($storage['storage_free_oid'] ?? null), $maxUnits);
+        $rawUsed = $correctOverflow($lookup($storage['storage_used_oid'] ?? null));
+        $rawFree = $correctOverflow($lookup($storage['storage_free_oid'] ?? null));
         $rawPerc = $lookup($storage['storage_perc_oid'] ?? null);
-        if ($rawPerc !== null && ($rawPerc < 0.0 || $rawPerc > 100.0)) {
+        if ($rawPerc !== null && (! is_finite($rawPerc) || $rawPerc < 0.0 || $rawPerc > 100.0)) {
             $rawPerc = null;
         }
 
-        if ($size <= 0 && $rawPerc === null) {
-            return null;
-        }
-
         if ($rawUsed !== null) {
-            if ($size > 0 && ($rawUsed * $units) > ($size * 1.05)) {
+            if (($rawUsed * $units) > ($size * 1.05)) {
                 return null;
             }
-            $used = max(0, (int) round($rawUsed * $units));
-            $free = $rawFree !== null ? max(0, (int) round($rawFree * $units)) : max(0, $size - $used);
+            $used = self::safeNonNegInt($rawUsed * $units);
+            if ($used === null) {
+                return null;
+            }
+            if ($rawFree !== null) {
+                $free = self::safeNonNegInt($rawFree * $units);
+                if ($free === null) {
+                    return null;
+                }
+            } else {
+                $free = max(0, $size - $used);
+            }
         } elseif ($rawFree !== null) {
-            if ($size > 0 && ($rawFree * $units) > ($size * 1.05)) {
+            if (($rawFree * $units) > ($size * 1.05)) {
                 return null;
             }
-            $free = max(0, (int) round($rawFree * $units));
+            $free = self::safeNonNegInt($rawFree * $units);
+            if ($free === null) {
+                return null;
+            }
             $used = max(0, $size - $free);
-        } elseif ($rawPerc !== null && $size > 0) {
-            $used = max(0, (int) round($size * ($rawPerc / 100.0)));
+        } elseif ($rawPerc !== null) {
+            $used = self::safeNonNegInt($size * ($rawPerc / 100.0));
+            if ($used === null) {
+                return null;
+            }
             $free = max(0, $size - $used);
         } else {
             return null;
@@ -136,7 +161,7 @@ final class StorageBgpOffload
 
         $perc = $rawPerc !== null
             ? (int) round(max(0.0, min(100.0, $rawPerc)))
-            : ($size > 0 ? (int) round(max(0.0, min(100.0, ($used / $size) * 100.0))) : 0);
+            : (int) round(max(0.0, min(100.0, ($used / $size) * 100.0)));
 
         return [
             'storage_id' => (int) $storage['storage_id'],
@@ -145,6 +170,19 @@ final class StorageBgpOffload
             'storage_free' => $free,
             'storage_perc' => $perc,
         ];
+    }
+
+    private static function safeNonNegInt(float $val): ?int
+    {
+        if (! is_finite($val) || $val < 0.0) {
+            return null;
+        }
+        $rounded = round($val);
+        if (! is_finite($rounded) || $rounded < 0.0 || $rounded >= self::INT64_OVERFLOW_BOUND) {
+            return null;
+        }
+
+        return (int) $rounded;
     }
 
     /**
@@ -173,14 +211,26 @@ final class StorageBgpOffload
         return $oids;
     }
 
-    public static function decodeBgpState(int $code): string
+    public static function decodeBgpState(int $code): ?string
     {
-        return self::BGP_STATES[$code] ?? 'unknown';
+        return self::BGP_STATES[$code] ?? null;
     }
 
-    public static function decodeBgpAdminStatus(int $code): string
+    public static function decodeBgpAdminStatus(int $code): ?string
     {
-        return self::BGP_ADMIN_STATUS[$code] ?? 'unknown';
+        return self::BGP_ADMIN_STATUS[$code] ?? null;
+    }
+
+    private static function decodeUint32Counter(int|float $val): ?int
+    {
+        if (! is_finite((float) $val) || $val < 0 || $val > self::UINT32_MAX) {
+            return null;
+        }
+        if (is_float($val) && floor($val) !== $val) {
+            return null;
+        }
+
+        return (int) $val;
     }
 
     /**
@@ -214,13 +264,27 @@ final class StorageBgpOffload
             return null;
         }
 
-        $state = self::decodeBgpState((int) $oidValues[$stateKey]);
-        $admin = self::decodeBgpAdminStatus((int) $oidValues[$adminKey]);
-        $inUpd = max(0, (int) $oidValues[$inUpdKey]);
-        $outUpd = max(0, (int) $oidValues[$outUpdKey]);
-        $inTot = max(0, (int) $oidValues[$inTotKey]);
-        $outTot = max(0, (int) $oidValues[$outTotKey]);
-        $estTime = max(0, (int) $oidValues[$estTimeKey]);
+        $stateCode = self::decodeUint32Counter($oidValues[$stateKey]);
+        $adminCode = self::decodeUint32Counter($oidValues[$adminKey]);
+        $state = $stateCode !== null ? self::decodeBgpState($stateCode) : null;
+        $admin = $adminCode !== null ? self::decodeBgpAdminStatus($adminCode) : null;
+        $inUpd = self::decodeUint32Counter($oidValues[$inUpdKey]);
+        $outUpd = self::decodeUint32Counter($oidValues[$outUpdKey]);
+        $inTot = self::decodeUint32Counter($oidValues[$inTotKey]);
+        $outTot = self::decodeUint32Counter($oidValues[$outTotKey]);
+        $estTime = self::decodeUint32Counter($oidValues[$estTimeKey]);
+
+        if (
+            $state === null
+            || $admin === null
+            || $inUpd === null
+            || $outUpd === null
+            || $inTot === null
+            || $outTot === null
+            || $estTime === null
+        ) {
+            return null;
+        }
 
         $tsdbLine = sprintf(
             'bgp,hostname=%s,bgpPeerIdentifier=%s bgpPeerOutUpdates=%di,bgpPeerInUpdates=%di,bgpPeerOutTotal=%di,bgpPeerInTotal=%di,bgpPeerEstablished=%di %d',

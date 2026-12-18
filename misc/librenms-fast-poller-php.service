@@ -11,8 +11,9 @@ WorkingDirectory=/opt/librenms
 ExecStart=/usr/bin/php -d opcache.enable_cli=1 -d opcache.jit=tracing -d opcache.jit_buffer_size=32M /opt/librenms/lnms fast-poller:run
 Restart=on-failure
 RestartSec=3
+KillMode=mixed
 KillSignal=SIGTERM
-TimeoutStopSec=30
+TimeoutStopSec=45
 LimitNOFILE=65536
 
 [Install]

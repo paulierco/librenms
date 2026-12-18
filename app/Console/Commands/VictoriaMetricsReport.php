@@ -29,10 +29,25 @@ class VictoriaMetricsReport extends LnmsCommand
     public function handle(): int
     {
         $type = strtolower(trim((string) $this->argument('type')));
-        $window = VictoriaMetricsAnalytics::sanitizeWindow((string) $this->option('window'));
-        $z = max(0.5, (float) $this->option('z'));
+        $rawWindow = trim((string) $this->option('window'));
+        $windowSecs = VictoriaMetricsAnalytics::windowToSeconds($rawWindow);
+        if ($windowSecs === null || $windowSecs <= 0 || $windowSecs > VictoriaMetricsAnalytics::MAX_WINDOW_SECONDS) {
+            $this->error("Invalid --window '{$rawWindow}'. Expected a duration between 1s and 90d (e.g. 1h, 24h, 7d, 30d).");
+
+            return self::INVALID;
+        }
+        $window = $rawWindow;
+
+        $rawZ = (string) $this->option('z');
+        if (! is_numeric($rawZ) || ! is_finite((float) $rawZ)) {
+            $this->error("Invalid --z threshold '{$rawZ}'. Expected a finite number.");
+
+            return self::INVALID;
+        }
+        $z = max(0.5, min(20.0, (float) $rawZ));
         $limit = max(1, min(500, (int) $this->option('limit')));
 
+        $isAnomaly = str_starts_with($type, 'anomalies-');
         $rows = match ($type) {
             'top-traffic' => VictoriaMetricsAnalytics::topTraffic($window, $limit),
             'error-hotspots' => VictoriaMetricsAnalytics::errorHotspots($window, $limit),
@@ -50,22 +65,48 @@ class VictoriaMetricsReport extends LnmsCommand
             return self::INVALID;
         }
 
-        $queryError = VictoriaMetricsAnalytics::lastError();
+        $queryError = $isAnomaly
+            ? VictoriaMetricsAnomalyDetector::lastError()
+            : VictoriaMetricsAnalytics::lastError();
         if ($queryError !== null) {
             $this->error($queryError);
 
             return self::FAILURE;
         }
 
+        $anomalyMeta = $isAnomaly ? VictoriaMetricsAnomalyDetector::lastMeta() : null;
+
         if ((bool) $this->option('json')) {
-            $this->line((string) json_encode([
+            $payload = [
                 'report' => $type,
                 'window' => $window,
                 'count' => count($rows),
                 'results' => $rows,
-            ], JSON_PRETTY_PRINT));
+            ];
+            if ($anomalyMeta !== null) {
+                $payload['status'] = $anomalyMeta['status'];
+                $payload['anomaly_meta'] = $anomalyMeta;
+            }
+            $encoded = json_encode($payload, JSON_PRETTY_PRINT | JSON_INVALID_UTF8_SUBSTITUTE);
+            if ($encoded === false) {
+                $this->error('Failed to encode JSON output: ' . json_last_error_msg());
+
+                return self::FAILURE;
+            }
+            $this->line($encoded);
 
             return self::SUCCESS;
+        }
+
+        if ($anomalyMeta !== null && $anomalyMeta['status'] === 'insufficient_data') {
+            $this->warn(sprintf(
+                'Insufficient baseline data for %s (window=%s, current_series=%d, evaluated_series=%d, missing_baseline_series=%d).',
+                $type,
+                $window,
+                $anomalyMeta['current_series'],
+                $anomalyMeta['evaluated_series'],
+                $anomalyMeta['missing_baseline_series'],
+            ));
         }
 
         if ($rows === []) {

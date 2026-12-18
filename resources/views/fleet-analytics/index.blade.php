@@ -85,7 +85,7 @@
                                         @forelse($mapperResult['ports'] as $p)
                                             <tr>
                                                 <td><a href="{{ url('device/' . $p['device_id']) }}">{{ $p['hostname'] }}</a></td>
-                                                <td><a href="{{ url('device/' . $p['device_id'] . '/tab=port/port=' . $p['port_id'] . '/') }}">{{ $p['ifName'] }}</a></td>
+                                                <td><a href="{{ route('device.port', ['device' => $p['device_id'], 'port' => $p['port_id']]) }}">{{ $p['ifName'] }}</a></td>
                                                 <td>{{ $p['ifAlias'] }}</td>
                                                 <td>
                                                     <span class="label label-{{ $p['oper_status'] === 'up' ? 'success' : 'danger' }}">{{ $p['oper_status'] }}</span>
@@ -188,7 +188,7 @@
                                     @forelse($unusedPorts as $u)
                                         <tr>
                                             <td><a href="{{ url('device/' . $u['device_id']) }}">{{ $u['hostname'] }}</a></td>
-                                            <td><a href="{{ url('device/' . $u['device_id'] . '/tab=port/port=' . $u['port_id'] . '/') }}">{{ $u['ifName'] }}</a></td>
+                                            <td><a href="{{ route('device.port', ['device' => $u['device_id'], 'port' => $u['port_id']]) }}">{{ $u['ifName'] }}</a></td>
                                             <td>{{ $u['ifAlias'] }}</td>
                                             <td><span class="label label-danger">{{ $u['last_oper_status'] }}</span></td>
                                             <td>{{ ! empty($u['last_observed_at']) ? gmdate('Y-m-d H:i', (int) $u['last_observed_at']) : '—' }}</td>
@@ -223,7 +223,7 @@
                                         @foreach($uncertainPorts as $uc)
                                             <tr>
                                                 <td><a href="{{ url('device/' . $uc['device_id']) }}">{{ $uc['hostname'] }}</a></td>
-                                                <td><a href="{{ url('device/' . $uc['device_id'] . '/tab=port/port=' . $uc['port_id'] . '/') }}">{{ $uc['ifName'] }}</a></td>
+                                                <td><a href="{{ route('device.port', ['device' => $uc['device_id'], 'port' => $uc['port_id']]) }}">{{ $uc['ifName'] }}</a></td>
                                                 <td><span class="label label-warning">{{ $uc['reason'] }}</span></td>
                                                 <td>{{ $uc['last_oper_status'] }} / {{ $uc['current_oper_status'] }}</td>
                                                 <td>{{ ! empty($uc['last_observed_at']) ? gmdate('Y-m-d H:i', (int) $uc['last_observed_at']) : '—' }}</td>

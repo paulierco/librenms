@@ -12,6 +12,19 @@ namespace LibreNMS\Polling;
  */
 final class AsyncIcmpPinger
 {
+    public static function normalizeIp(string $ip): string
+    {
+        $bin = @inet_pton($ip);
+        if ($bin !== false && strlen($bin) === 16 && str_starts_with($bin, "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff")) {
+            $v4 = @inet_ntop(substr($bin, 12, 4));
+            if (is_string($v4)) {
+                return $v4;
+            }
+        }
+
+        return $ip;
+    }
+
     public static function checksum(string $data): int
     {
         if ((strlen($data) & 1) === 1) {
@@ -65,15 +78,20 @@ final class AsyncIcmpPinger
         // Drain frequently (<= 64 sends) to avoid inflating measured RTT/jitter on fast LAN targets
         $burst = min(64, max(16, $concurrency));
 
+        $normalizedTargets = [];
         $hasV4 = false;
         $hasV6 = false;
         foreach ($targets as $t) {
-            if (filter_var($t['ip'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false) {
+            $ip = self::normalizeIp($t['ip']);
+            $t['ip'] = $ip;
+            $normalizedTargets[] = $t;
+            if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false) {
                 $hasV6 = true;
             } else {
                 $hasV4 = true;
             }
         }
+        $targets = $normalizedTargets;
 
         $icmpId = random_int(1, 0xFFFF);
 
@@ -154,7 +172,7 @@ final class AsyncIcmpPinger
                         continue;
                     }
 
-                    if (ord($buf[$offset]) !== $replyType) {
+                    if (ord($buf[$offset]) !== $replyType || ord($buf[$offset + 1]) !== 0) {
                         continue;
                     }
                     if ($isRaw) {

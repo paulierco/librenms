@@ -155,6 +155,7 @@ class DispatcherRun extends LnmsCommand
         $lastClusterCheckin = 0.0;
         $lastClusterConfigReload = microtime(true);
         $lastRedisReconnect = 0.0;
+        $wasMaster = false;
         $cliWorkersOverride = $this->option('workers') !== null;
         $cliIntervalOverride = $this->option('interval') !== null;
         $intervalDevices = ['poller' => 0, 'discovery' => 0, 'services' => 0, 'alerting' => 0, 'billing' => 0, 'ping' => 0];
@@ -169,6 +170,7 @@ class DispatcherRun extends LnmsCommand
 
         $emitClusterHealth = static function (float $ts, bool $flushStats = true) use (
             &$lastClusterCheckin,
+            &$wasMaster,
             &$pollQueue,
             &$discoverQueue,
             &$servicesQueue,
@@ -204,13 +206,14 @@ class DispatcherRun extends LnmsCommand
                 'billing' => ['depth' => 0, 'devices' => $intervalDevices['billing'], 'worker_seconds' => $intervalSeconds['billing'], 'workers' => $billingEnabled ? 2 : 0, 'frequency' => $billingPollFreq],
                 'ping' => ['depth' => 0, 'devices' => $intervalDevices['ping'], 'worker_seconds' => $intervalSeconds['ping'], 'workers' => $pingEnabled ? 1 : 0, 'frequency' => $pingFreq],
             ] : [];
-            self::reportClusterHealth(
+            $wasMaster = self::reportClusterHealth(
                 nodeId: $nodeId,
                 pollerName: $pollerName,
                 pollerGroups: $pollerGroups,
                 persistPollerGroups: ! $cliGroupOverride,
                 lock: $lock,
                 stats: $statsPayload,
+                wasMaster: $wasMaster,
             );
             if ($flushStats) {
                 foreach (array_keys($intervalDevices) as $k) {
@@ -224,7 +227,7 @@ class DispatcherRun extends LnmsCommand
             $now = microtime(true);
 
             // Reconnect Redis with bounded backoff so alert-only / billing-only nodes also recover after a Redis outage
-            if ($requireDistributed && ! $lock->isDistributed() && ($now - $lastRedisReconnect) >= 10.0) {
+            if ($lock->shouldReconnect() && ($now - $lastRedisReconnect) >= 10.0) {
                 $lastRedisReconnect = $now;
                 if ($lock->reconnect()) {
                     $this->info('Reconnected to Redis distributed lock backend');
@@ -251,6 +254,13 @@ class DispatcherRun extends LnmsCommand
                                 $this->info("Hot-reloaded poller_frequency: {$pollerFreq}s -> {$newFreq}s");
                                 $pollerFreq = $newFreq;
                                 $pollerTimeout = max(10.0, (float) ($this->option('timeout') ?? max(30, $pollerFreq - 10)));
+                                $reconciledBucket = intdiv((int) $now, $pollerFreq) * $pollerFreq;
+                                if ($lastPollBucket !== -1) {
+                                    $lastPollBucket = $reconciledBucket;
+                                }
+                                if ($lastHealthBucket !== -1) {
+                                    $lastHealthBucket = $reconciledBucket;
+                                }
                             }
                         }
                     }
@@ -262,7 +272,7 @@ class DispatcherRun extends LnmsCommand
             // 1. Poller queue: wall-clock cycle buckets (matching librenms-service.py)
             // so poll duration never causes 60s cadence drift; per-cycle Redis locks
             // guarantee each device is polled at most once per cycle across all nodes.
-            $currentBucket = intdiv((int) $now, $pollerFreq);
+            $currentBucket = intdiv((int) $now, $pollerFreq) * $pollerFreq;
             if ($pollerEnabled && ($runOnce ? $lastPollBucket === -1 : $currentBucket !== $lastPollBucket)) {
                 // Report end-of-cycle cluster health once per bucket boundary (:00)
                 // before queuing the next cycle so Devices Pending reflects real overruns.
@@ -712,10 +722,12 @@ class DispatcherRun extends LnmsCommand
         bool $persistPollerGroups,
         RedisLock $lock,
         array $stats,
-    ): void {
+        bool $wasMaster = false,
+    ): bool {
+        $isMaster = false;
         try {
-            $isMaster = $lock->isHeldByUs('cluster:master')
-                ? $lock->renew('cluster:master', 120)
+            $isMaster = $wasMaster
+                ? ($lock->renew('cluster:master', 120) || $lock->acquire('cluster:master', 120))
                 : $lock->acquire('cluster:master', 120);
 
             $cluster = PollerCluster::query()->firstOrNew(['node_id' => $nodeId]);
@@ -747,6 +759,8 @@ class DispatcherRun extends LnmsCommand
         } catch (\Throwable) {
             // Best-effort UI heartbeat; never interrupt active polling
         }
+
+        return $isMaster;
     }
 
     /**
@@ -761,6 +775,8 @@ class DispatcherRun extends LnmsCommand
                 $groups[] = (int) $item;
             }
         }
+        $groups = array_unique($groups, SORT_NUMERIC);
+        sort($groups, SORT_NUMERIC);
 
         return $groups;
     }

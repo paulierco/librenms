@@ -57,7 +57,10 @@ LUA;
         $pass = $conn['pass'];
         $scheme = $conn['scheme'];
         $db = $conn['db'];
-        $prefix = rtrim((string) $cfg->get('redis', 'key_prefix', 'librenms:fastpoller'), ':');
+        $prefix = trim((string) $cfg->get('redis', 'key_prefix', 'librenms:fastpoller'), ':');
+        if ($prefix === '') {
+            $prefix = 'librenms:fastpoller';
+        }
         $ttl = max(30, (int) $cfg->get('redis', 'ttl_secs', 120));
         $ttlStr = (string) $ttl;
 
@@ -75,8 +78,8 @@ LUA;
         if (! $connected) {
             throw new \RuntimeException("Redis connect failed ({$host}:{$port})");
         }
-        if ($pass !== null && $pass !== '') {
-            $authArg = ($user !== null && $user !== '') ? [$user, $pass] : $pass;
+        if (($pass !== null && $pass !== '') || ($user !== null && $user !== '')) {
+            $authArg = ($user !== null && $user !== '') ? [$user, $pass ?? ''] : $pass;
             if (! $redis->auth($authArg)) {
                 $redis->close();
                 throw new \RuntimeException('Redis AUTH failed');
@@ -113,17 +116,24 @@ LUA;
                 }
                 $results = $pipe->exec();
                 if (! is_array($results) || count($results) !== count($isSuccessOp)) {
-                    throw new \RuntimeException('Redis pipeline execution failed');
+                    $lastErr = (string) ($redis->getLastError() ?? '');
+                    throw self::formatRedisClusterOrGenericError('Redis pipeline execution failed', $lastErr);
                 }
                 foreach ($results as $idx => $val) {
                     if ($val === false) {
-                        throw new \RuntimeException('Redis pipeline command returned error');
+                        $lastErr = (string) ($redis->getLastError() ?? '');
+                        throw self::formatRedisClusterOrGenericError('Redis pipeline command returned error', $lastErr);
                     }
                     if (($isSuccessOp[$idx] ?? false) && (int) $val === 1) {
                         $written++;
                     }
                 }
             }
+        } catch (\Throwable $e) {
+            if (self::isRedisClusterErrorMessage($e->getMessage())) {
+                throw self::formatRedisClusterOrGenericError('Redis write failed', $e->getMessage(), $e);
+            }
+            throw $e;
         } finally {
             $redis->close();
         }
@@ -149,7 +159,10 @@ LUA;
         $pass = $conn['pass'];
         $scheme = $conn['scheme'];
         $db = $conn['db'];
-        $prefix = rtrim((string) $cfg->get('redis', 'key_prefix', 'librenms:fastpoller'), ':');
+        $prefix = trim((string) $cfg->get('redis', 'key_prefix', 'librenms:fastpoller'), ':');
+        if ($prefix === '') {
+            $prefix = 'librenms:fastpoller';
+        }
         $ttlStr = (string) max(30, (int) $cfg->get('redis', 'ttl_secs', 120));
 
         $entries = [];
@@ -180,8 +193,8 @@ LUA;
                     return 0;
                 }
                 try {
-                    if ($pass !== null && $pass !== '') {
-                        $authArg = ($user !== null && $user !== '') ? [$user, $pass] : $pass;
+                    if (($pass !== null && $pass !== '') || ($user !== null && $user !== '')) {
+                        $authArg = ($user !== null && $user !== '') ? [$user, $pass ?? ''] : $pass;
                         if (! $redis->auth($authArg)) {
                             return 0;
                         }
@@ -276,45 +289,73 @@ LUA;
             $chunkLimit = ($shaSet !== null && $shaDel !== null) ? 250 : 32;
 
             foreach (array_chunk($deviceStates, $chunkLimit) as $chunk) {
-                $buf = '';
-                $isSuccessOp = [];
-                foreach ($chunk as $st) {
-                    $did = $st['device_id'];
-                    $ts = (string) $st['ts'];
-                    foreach (self::MODULE_FLAGS as $flag => $mod) {
-                        if (! array_key_exists($flag, $st) || $st[$flag] === null) {
-                            continue;
-                        }
-                        $k = "{$prefix}:device:{$did}:{$mod}";
-                        if ($st[$flag]) {
-                            $buf .= $shaSet !== null
-                                ? self::respEncode(['EVALSHA', $shaSet, '1', $k, $ts, $ttlStr])
-                                : self::respEncode(['EVAL', self::LUA_SET_IF_NEWER, '1', $k, $ts, $ttlStr]);
-                            $isSuccessOp[] = true;
-                        } else {
-                            $buf .= $shaDel !== null
-                                ? self::respEncode(['EVALSHA', $shaDel, '1', $k, $ts, $ttlStr])
-                                : self::respEncode(['EVAL', self::LUA_DEL_IF_NOT_NEWER, '1', $k, $ts, $ttlStr]);
-                            $isSuccessOp[] = false;
+                $attempt = 0;
+                while (true) {
+                    $attempt++;
+                    $buf = '';
+                    $isSuccessOp = [];
+                    foreach ($chunk as $st) {
+                        $did = $st['device_id'];
+                        $ts = (string) $st['ts'];
+                        foreach (self::MODULE_FLAGS as $flag => $mod) {
+                            if (! array_key_exists($flag, $st) || $st[$flag] === null) {
+                                continue;
+                            }
+                            $k = "{$prefix}:device:{$did}:{$mod}";
+                            if ($st[$flag]) {
+                                $buf .= $shaSet !== null
+                                    ? self::respEncode(['EVALSHA', $shaSet, '1', $k, $ts, $ttlStr])
+                                    : self::respEncode(['EVAL', self::LUA_SET_IF_NEWER, '1', $k, $ts, $ttlStr]);
+                                $isSuccessOp[] = true;
+                            } else {
+                                $buf .= $shaDel !== null
+                                    ? self::respEncode(['EVALSHA', $shaDel, '1', $k, $ts, $ttlStr])
+                                    : self::respEncode(['EVAL', self::LUA_DEL_IF_NOT_NEWER, '1', $k, $ts, $ttlStr]);
+                                $isSuccessOp[] = false;
+                            }
                         }
                     }
-                }
-                if ($isSuccessOp !== []) {
+                    if ($isSuccessOp === []) {
+                        break;
+                    }
                     if (! self::writeAllStream($sock, $buf)) {
                         throw new \RuntimeException('Redis RESP short write');
                     }
+                    $chunkWritten = 0;
+                    $sawNoScript = false;
+                    $firstError = null;
                     foreach ($isSuccessOp as $isOk) {
                         $line = fgets($sock);
                         if ($line === false) {
                             throw new \RuntimeException('Redis RESP read failed');
                         }
                         if (str_starts_with($line, '-')) {
-                            throw new \RuntimeException('Redis RESP error: ' . trim($line));
+                            $errText = trim($line);
+                            if (str_starts_with($errText, '-NOSCRIPT')) {
+                                $sawNoScript = true;
+                                continue;
+                            }
+                            $firstError ??= $errText;
+                            continue;
                         }
                         if ($isOk && trim($line) === ':1') {
-                            $written++;
+                            $chunkWritten++;
                         }
                     }
+                    if ($firstError !== null) {
+                        throw self::formatRedisClusterOrGenericError('Redis RESP error', $firstError);
+                    }
+                    if ($sawNoScript && $attempt === 1) {
+                        // Reload scripts after SCRIPT FLUSH / failover and retry chunk once (falls back to EVAL if reload fails)
+                        $shaSet = self::respScriptLoad($sock, self::LUA_SET_IF_NEWER);
+                        $shaDel = self::respScriptLoad($sock, self::LUA_DEL_IF_NOT_NEWER);
+                        continue;
+                    }
+                    if ($sawNoScript) {
+                        throw new \RuntimeException('Redis RESP error: -NOSCRIPT persisted after reload');
+                    }
+                    $written += $chunkWritten;
+                    break;
                 }
             }
         } finally {
@@ -327,21 +368,47 @@ LUA;
     /**
      * @return array{scheme: string, host: string, port: int, user: ?string, pass: ?string, db: int}
      */
-    private static function parseRedisUrl(string $rawUrl): array
+    public static function parseRedisUrl(string $rawUrl): array
     {
-        $u = parse_url($rawUrl) ?: [];
-        $scheme = strtolower((string) ($u['scheme'] ?? 'redis'));
-        $user = isset($u['user']) && $u['user'] !== '' ? rawurldecode((string) $u['user']) : null;
-        $pass = isset($u['pass']) && $u['pass'] !== '' ? rawurldecode((string) $u['pass']) : null;
-        if ($scheme === 'unix') {
-            $path = (string) ($u['path'] ?? '');
-            $host = trim((string) ($u['host'] ?? ''));
-            $sockPath = str_starts_with($path, '/') ? $path : ('/' . ltrim($host . $path, '/'));
+        $trimmed = trim($rawUrl);
+        if ($trimmed === '') {
+            throw new \InvalidArgumentException('Redis URL must not be empty');
+        }
+
+        // Parse unix://[user[:pass]@]/path/to.sock[?query] explicitly before parse_url(), which rejects unix:///path
+        if (stripos($trimmed, 'unix://') === 0) {
+            $rest = substr($trimmed, 7);
+            $query = '';
+            $qPos = strpos($rest, '?');
+            if ($qPos !== false) {
+                $query = substr($rest, $qPos + 1);
+                $rest = substr($rest, 0, $qPos);
+            }
+            if (preg_match('/^(?:([^\/@]+)@)?(\/.+)$/', $rest, $m) !== 1) {
+                throw new \InvalidArgumentException("Invalid unix Redis URL: {$rawUrl}");
+            }
+            $user = null;
+            $pass = null;
+            if ($m[1] !== '') {
+                $colon = strpos($m[1], ':');
+                if ($colon !== false) {
+                    $rawUser = substr($m[1], 0, $colon);
+                    $rawPass = substr($m[1], $colon + 1);
+                    $user = $rawUser !== '' ? rawurldecode($rawUser) : null;
+                    $pass = $rawPass !== '' ? rawurldecode($rawPass) : null;
+                } else {
+                    $user = rawurldecode($m[1]);
+                }
+            }
+            $sockPath = '/' . ltrim($m[2], '/');
+            if ($sockPath === '/') {
+                throw new \InvalidArgumentException("Invalid unix Redis URL (empty socket path): {$rawUrl}");
+            }
             $db = 0;
-            if (isset($u['query'])) {
+            if ($query !== '') {
                 $qp = [];
-                parse_str($u['query'], $qp);
-                if (isset($qp['db']) && is_numeric($qp['db'])) {
+                parse_str($query, $qp);
+                if (isset($qp['db']) && is_string($qp['db']) && ctype_digit($qp['db'])) {
                     $db = (int) $qp['db'];
                 }
             }
@@ -349,14 +416,55 @@ LUA;
             return ['scheme' => 'unix', 'host' => $sockPath, 'port' => 0, 'user' => $user, 'pass' => $pass, 'db' => $db];
         }
 
+        $u = parse_url($trimmed);
+        if ($u === false || ! isset($u['host']) || trim((string) $u['host'], '[]') === '') {
+            throw new \InvalidArgumentException("Invalid Redis URL: {$rawUrl}");
+        }
+        $scheme = strtolower((string) ($u['scheme'] ?? 'redis'));
+        $user = isset($u['user']) && $u['user'] !== '' ? rawurldecode((string) $u['user']) : null;
+        $pass = isset($u['pass']) && $u['pass'] !== '' ? rawurldecode((string) $u['pass']) : null;
+        $db = 0;
+        if (isset($u['path'])) {
+            $dbRaw = ltrim($u['path'], '/');
+            if ($dbRaw !== '' && ctype_digit($dbRaw)) {
+                $db = (int) $dbRaw;
+            }
+        }
+        if ($db === 0 && isset($u['query'])) {
+            $qp = [];
+            parse_str($u['query'], $qp);
+            if (isset($qp['db']) && is_string($qp['db']) && ctype_digit($qp['db'])) {
+                $db = (int) $qp['db'];
+            }
+        }
+
         return [
             'scheme' => $scheme,
-            'host' => trim((string) ($u['host'] ?? '127.0.0.1'), '[]'),
+            'host' => trim((string) $u['host'], '[]'),
             'port' => (int) ($u['port'] ?? 6379),
             'user' => $user,
             'pass' => $pass,
-            'db' => isset($u['path']) ? (int) ltrim($u['path'], '/') : 0,
+            'db' => $db,
         ];
+    }
+
+    private static function isRedisClusterErrorMessage(string $msg): bool
+    {
+        return str_contains($msg, 'MOVED ') || str_contains($msg, 'ASK ') || str_contains($msg, 'CLUSTERDOWN');
+    }
+
+    private static function formatRedisClusterOrGenericError(string $context, string $detail, ?\Throwable $previous = null): \RuntimeException
+    {
+        if (self::isRedisClusterErrorMessage($detail)) {
+            return new \RuntimeException(
+                "{$context}: Redis Cluster redirect/error is not supported by FastPoller standalone client ({$detail}). "
+                . 'Point FastPoller at a standalone/proxy Redis endpoint.',
+                0,
+                $previous
+            );
+        }
+
+        return new \RuntimeException($detail !== '' ? "{$context}: {$detail}" : $context, 0, $previous);
     }
 
     /** @return resource|null */
@@ -374,8 +482,8 @@ LUA;
         }
         stream_set_timeout($sock, 5);
 
-        if ($pass !== null && $pass !== '') {
-            $authCmd = ($user !== null && $user !== '') ? ['AUTH', $user, $pass] : ['AUTH', $pass];
+        if (($pass !== null && $pass !== '') || ($user !== null && $user !== '')) {
+            $authCmd = ($user !== null && $user !== '') ? ['AUTH', $user, $pass ?? ''] : ['AUTH', (string) $pass];
             if (! self::writeAllStream($sock, self::respEncode($authCmd))) {
                 fclose($sock);
 
@@ -500,7 +608,7 @@ LUA;
         }
         $addr = (string) $cfg->get('rrdcached', 'address', 'unix:/run/rrdcached/rrdcached.sock');
         if (str_starts_with($addr, 'unix:')) {
-            $target = 'unix://' . substr($addr, 5);
+            $target = 'unix:///' . ltrim(substr($addr, 5), '/');
         } else {
             $tcpAddr = preg_replace('/^tcp:\/{0,2}/i', '', $addr) ?? $addr;
             $target = 'tcp://' . $tcpAddr;
@@ -606,6 +714,7 @@ LUA;
                 CURLOPT_POSTFIELDS => $body,
                 CURLOPT_HTTPHEADER => $headers,
                 CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_CONNECTTIMEOUT => min(3, $timeoutSec),
                 CURLOPT_TIMEOUT => $timeoutSec,
             ]);
             $respBody = curl_exec($ch);
@@ -615,6 +724,7 @@ LUA;
             } else {
                 $err = curl_error($ch);
                 fwrite(STDERR, "WARN tsdb batch write failed (HTTP {$code}" . ($err !== '' ? ", {$err}" : '') . ")\n");
+                break;
             }
         }
 
@@ -623,7 +733,8 @@ LUA;
 
     public static function escapeTag(string $v): string
     {
-        $clean = str_replace(["\r", "\n"], ' ', $v);
+        $clean = preg_replace('/[\x00-\x1F\x7F]+/', ' ', $v) ?? str_replace(["\r", "\n"], ' ', $v);
+        $clean = trim($clean);
         if ($clean === '') {
             return '_blank_';
         }

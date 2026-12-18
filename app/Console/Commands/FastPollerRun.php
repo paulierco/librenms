@@ -8,6 +8,7 @@ use App\Console\LnmsCommand;
 use App\Facades\LibrenmsConfig;
 use LibreNMS\FastPoller\Config;
 use LibreNMS\FastPoller\FastPollerRunner;
+use LibreNMS\FastPoller\Sinks;
 use LibreNMS\Util\VictoriaMetricsAnalytics;
 use Symfony\Component\Console\Input\InputOption;
 
@@ -35,18 +36,30 @@ class FastPollerRun extends LnmsCommand
         $showConfig = (bool) $this->option('show-config');
 
         $pollerGroupRaw = (string) ($this->option('poller-group') ?? LibrenmsConfig::get('distributed_poller_group', ''));
-        $pollerGroups = self::parsePollerGroups($pollerGroupRaw);
+        try {
+            $pollerGroups = self::parsePollerGroups($pollerGroupRaw);
+        } catch (\InvalidArgumentException $e) {
+            $this->error($e->getMessage());
 
-        $interval = max(10, (int) ($this->option('interval') ?? LibrenmsConfig::get('fast_poller.snmp_interval_secs', 60)));
+            return self::INVALID;
+        }
+
+        $interval = max(5, (int) ($this->option('interval') ?? LibrenmsConfig::get('fast_poller.snmp_interval_secs', 60)));
         $concurrency = max(1, (int) ($this->option('concurrency') ?? LibrenmsConfig::get('fast_poller.snmp_concurrency', 256)));
 
-        $toml = self::renderRuntimeToml(
-            pollerGroups: $pollerGroups,
-            intervalSecs: $interval,
-            concurrency: $concurrency,
-            dryRun: $dryRun,
-            redactSecrets: $showConfig,
-        );
+        try {
+            $toml = self::renderRuntimeToml(
+                pollerGroups: $pollerGroups,
+                intervalSecs: $interval,
+                concurrency: $concurrency,
+                dryRun: $dryRun,
+                redactSecrets: $showConfig,
+            );
+        } catch (\InvalidArgumentException $e) {
+            $this->error($e->getMessage());
+
+            return self::INVALID;
+        }
 
         if ($showConfig) {
             $this->line($toml);
@@ -54,10 +67,26 @@ class FastPollerRun extends LnmsCommand
             return self::SUCCESS;
         }
 
+        $dbCfg = self::resolveActiveDbConfig();
+        $pdoOptions = is_array($dbCfg['options'] ?? null) ? $dbCfg['options'] : [];
+
         $cfg = Config::fromToml($toml);
-        $exitCode = FastPollerRunner::run($cfg, once: $once);
+        $exitCode = FastPollerRunner::run($cfg, once: $once, pdoOptions: $pdoOptions);
 
         return $exitCode === 0 ? self::SUCCESS : self::FAILURE;
+    }
+
+    /**
+     * Resolve the active Laravel database connection array (falling back to `mysql`).
+     *
+     * @return array<string, mixed>
+     */
+    private static function resolveActiveDbConfig(): array
+    {
+        $defaultConn = (string) config('database.default', 'mysql');
+        $dbCfg = (array) config("database.connections.{$defaultConn}", []);
+
+        return $dbCfg !== [] ? $dbCfg : (array) config('database.connections.mysql', []);
     }
 
     /**
@@ -72,23 +101,62 @@ class FastPollerRun extends LnmsCommand
         bool $dryRun,
         bool $redactSecrets = false,
     ): string {
-        $dbHost = trim((string) config('database.connections.mysql.host', '127.0.0.1'));
+        $dbCfg = self::resolveActiveDbConfig();
+        $rawHost = $dbCfg['write']['host'] ?? $dbCfg['host'] ?? '127.0.0.1';
+        if (is_array($rawHost)) {
+            $candidates = array_values(array_filter(
+                array_map(static fn (mixed $h): string => trim((string) $h), $rawHost),
+                static fn (string $h): bool => $h !== ''
+            ));
+            $rawHost = $candidates[0] ?? '127.0.0.1';
+        }
+        $dbHost = trim((string) $rawHost, '[]');
+        $dbPort = (int) ($dbCfg['write']['port'] ?? $dbCfg['port'] ?? 3306);
+        $dbName = (string) ($dbCfg['database'] ?? 'librenms');
+        $dbUser = (string) ($dbCfg['write']['username'] ?? $dbCfg['username'] ?? 'librenms');
+        $dbPass = (string) ($dbCfg['write']['password'] ?? $dbCfg['password'] ?? '');
+        $dbSocket = trim((string) ($dbCfg['unix_socket'] ?? ''));
+
+        $rawDbUrl = trim((string) ($dbCfg['url'] ?? ''));
+        if ($rawDbUrl !== '') {
+            $parsedDb = parse_url($rawDbUrl);
+            if ($parsedDb === false) {
+                throw new \InvalidArgumentException('Invalid database URL configured in active Laravel database connection');
+            }
+            if (isset($parsedDb['host']) && trim((string) $parsedDb['host'], '[]') !== '') {
+                $dbHost = trim((string) $parsedDb['host'], '[]');
+            }
+            if (isset($parsedDb['port'])) {
+                $dbPort = (int) $parsedDb['port'];
+            }
+            if (isset($parsedDb['path']) && ltrim($parsedDb['path'], '/') !== '') {
+                $dbName = rawurldecode(ltrim($parsedDb['path'], '/'));
+            }
+            if (isset($parsedDb['user'])) {
+                $dbUser = rawurldecode((string) $parsedDb['user']);
+            }
+            if (isset($parsedDb['pass'])) {
+                $dbPass = rawurldecode((string) $parsedDb['pass']);
+            }
+            if (isset($parsedDb['query'])) {
+                $qp = [];
+                parse_str($parsedDb['query'], $qp);
+                if (isset($qp['unix_socket']) && is_string($qp['unix_socket']) && trim($qp['unix_socket']) !== '') {
+                    $dbSocket = trim($qp['unix_socket']);
+                }
+            }
+        }
         if ($dbHost === '') {
             $dbHost = '127.0.0.1';
         }
         $dbHostFmt = str_contains($dbHost, ':') && ! str_starts_with($dbHost, '[') ? "[{$dbHost}]" : $dbHost;
-        $dbPort = (int) config('database.connections.mysql.port', 3306);
-        $dbName = (string) config('database.connections.mysql.database', 'librenms');
-        $dbUser = (string) config('database.connections.mysql.username', 'librenms');
-        $dbPass = (string) config('database.connections.mysql.password', '');
-        $dbSocket = trim((string) config('database.connections.mysql.unix_socket', ''));
         $dbUrl = sprintf(
             'mysql://%s:%s@%s:%d/%s%s',
             rawurlencode($dbUser),
             $redactSecrets ? '***' : rawurlencode($dbPass),
             $dbHostFmt,
             $dbPort,
-            $dbName,
+            rawurlencode($dbName),
             $dbSocket !== '' ? '?unix_socket=' . rawurlencode($dbSocket) : ''
         );
 
@@ -97,13 +165,16 @@ class FastPollerRun extends LnmsCommand
         $redisUrlCfg = trim((string) config('database.redis.default.url', ''));
         $redisUnixSocket = '';
         if ($redisUrlCfg !== '') {
-            $parsedRedis = parse_url($redisUrlCfg) ?: [];
-            $redisScheme = strtolower((string) ($parsedRedis['scheme'] ?? 'redis'));
-            $redisHost = trim((string) ($parsedRedis['host'] ?? ''), '[]');
-            $redisPort = (int) ($parsedRedis['port'] ?? 6379);
-            $redisUser = isset($parsedRedis['user']) ? rawurldecode((string) $parsedRedis['user']) : '';
-            $redisPass = isset($parsedRedis['pass']) ? rawurldecode((string) $parsedRedis['pass']) : '';
-            $redisDb = isset($parsedRedis['path']) ? (int) ltrim($parsedRedis['path'], '/') : 0;
+            $parsedRedis = Sinks::parseRedisUrl($redisUrlCfg);
+            $redisScheme = $parsedRedis['scheme'];
+            $redisHost = $parsedRedis['host'];
+            $redisPort = $parsedRedis['port'];
+            $redisUser = $parsedRedis['user'] ?? '';
+            $redisPass = $parsedRedis['pass'] ?? '';
+            $redisDb = $parsedRedis['db'];
+            if ($redisScheme === 'unix') {
+                $redisUnixSocket = $redisHost;
+            }
         } else {
             $rawScheme = strtolower((string) config('database.redis.default.scheme', 'tcp'));
             $redisScheme = ($rawScheme === 'tls' || $rawScheme === 'rediss') ? 'rediss' : 'redis';
@@ -120,14 +191,14 @@ class FastPollerRun extends LnmsCommand
         $redisHostFmt = str_contains($redisHost, ':') ? "[{$redisHost}]" : $redisHost;
         $hasRedisPass = $redisPass !== '' && $redisPass !== 'null';
         $hasRedisUser = $redisUser !== '' && $redisUser !== 'null';
-        $redisAuth = $hasRedisPass
-            ? ($hasRedisUser ? rawurlencode($redisUser) : '') . ':' . ($redactSecrets ? '***' : rawurlencode($redisPass)) . '@'
+        $redisAuth = ($hasRedisPass || $hasRedisUser)
+            ? ($hasRedisUser ? rawurlencode($redisUser) : '') . ':' . ($hasRedisPass ? ($redactSecrets ? '***' : rawurlencode($redisPass)) : '') . '@'
             : '';
         if ($redisEnabled && $redisUnixSocket !== '') {
             $redisUrl = sprintf(
                 'unix://%s%s?db=%d',
                 $redisAuth,
-                $redisUnixSocket,
+                '/' . ltrim($redisUnixSocket, '/'),
                 $redisDb
             );
         } elseif ($redisEnabled) {
@@ -138,6 +209,7 @@ class FastPollerRun extends LnmsCommand
 
         $redisPrefix = trim((string) LibrenmsConfig::get('fast_poller.redis_prefix', 'librenms:fastpoller'), ':');
         $staleSeconds = max(30, (int) LibrenmsConfig::get('fast_poller.stale_seconds', 180));
+        $ttlSecs = max($staleSeconds, $intervalSecs + 30);
         $writeBack = (bool) LibrenmsConfig::get('fast_poller.write_back_enabled', true);
         $metaOnly = (bool) LibrenmsConfig::get('fast_poller.metadata_changes_only', true);
         $rateFlush = max(0, (int) LibrenmsConfig::get('fast_poller.rate_flush_interval_secs', 300));
@@ -156,8 +228,17 @@ class FastPollerRun extends LnmsCommand
             ? '***'
             : (string) LibrenmsConfig::get('victoriametrics.token', '');
 
-        // Do not publish Redis skip markers when no time-series sink is active OR when local RRD is enabled without rrdcached
-        if ((! $rrdcachedEnabled && ! $vmEnabled) || ($rrdEnabled && ! $rrdcachedEnabled)) {
+        $hasAltDatastore = (bool) (
+            LibrenmsConfig::get('influxdb.enable', false)
+            || LibrenmsConfig::get('influxdbv2.enable', false)
+            || LibrenmsConfig::get('graphite.enable', false)
+            || LibrenmsConfig::get('opentsdb.enable', false)
+            || LibrenmsConfig::get('prometheus.enable', false)
+            || LibrenmsConfig::get('kafka.enable', false)
+        );
+        // Do not publish Redis skip markers when no time-series sink is active, local RRD is enabled without rrdcached,
+        // or an alternate datastore (matching FastPoller::isEnabled()) is enabled.
+        if ((! $rrdcachedEnabled && ! $vmEnabled) || ($rrdEnabled && ! $rrdcachedEnabled) || $hasAltDatastore) {
             $redisEnabled = false;
         }
 
@@ -204,7 +285,7 @@ class FastPollerRun extends LnmsCommand
             'enabled = ' . $b($redisEnabled),
             'url = ' . $q($redisUrl),
             'key_prefix = ' . $q($redisPrefix !== '' ? $redisPrefix : 'librenms:fastpoller'),
-            "ttl_secs = {$staleSeconds}",
+            "ttl_secs = {$ttlSecs}",
             '',
             '[rrdcached]',
             'enabled = ' . $b($rrdcachedEnabled),
@@ -233,10 +314,17 @@ class FastPollerRun extends LnmsCommand
         $groups = [];
         foreach (explode(',', trim($raw)) as $item) {
             $item = trim($item);
-            if ($item !== '' && ctype_digit($item)) {
-                $groups[] = (int) $item;
+            if ($item === '') {
+                continue;
             }
+            if (! ctype_digit($item)) {
+                throw new \InvalidArgumentException("Invalid poller group ID '{$item}': expected a non-negative integer");
+            }
+            $groups[] = (int) $item;
         }
+
+        $groups = array_values(array_unique($groups));
+        sort($groups);
 
         return $groups;
     }

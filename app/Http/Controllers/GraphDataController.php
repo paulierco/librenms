@@ -21,12 +21,16 @@ class GraphDataController extends Controller
             return response()->json(['message' => __('graph.image_only')], 404);
         }
 
+        VictoriaMetricsSeriesReader::$lastBackend = 'rrd';
+
         try {
             $data = $graph->getData();
 
             return response()->json($data)->header('X-Graph-Backend', VictoriaMetricsSeriesReader::$lastBackend);
         } catch (GraphException $graphException) {
-            return response()->json(['message' => $graphException->getMessage()], $graphException->httpStatus());
+            return response()
+                ->json(['message' => $graphException->getMessage()], $graphException->httpStatus())
+                ->header('X-Graph-Backend', VictoriaMetricsSeriesReader::$lastBackend);
         }
     }
 }

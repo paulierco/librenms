@@ -7812,28 +7812,28 @@
             "units": "seconds",
             "group": "poller",
             "section": "fast_poller",
-            "order": 8,
+            "order": 10,
             "type": "integer"
         },
         "fast_poller.snmp_concurrency": {
             "default": 256,
             "group": "poller",
             "section": "fast_poller",
-            "order": 9,
+            "order": 11,
             "type": "integer"
         },
         "fast_poller.write_back_enabled": {
             "default": true,
             "group": "poller",
             "section": "fast_poller",
-            "order": 10,
+            "order": 12,
             "type": "boolean"
         },
         "fast_poller.metadata_changes_only": {
             "default": true,
             "group": "poller",
             "section": "fast_poller",
-            "order": 11,
+            "order": 13,
             "type": "boolean"
         },
         "fast_poller.rate_flush_interval_secs": {
@@ -7841,7 +7841,7 @@
             "units": "seconds",
             "group": "poller",
             "section": "fast_poller",
-            "order": 12,
+            "order": 14,
             "type": "integer"
         },
         "victoriametrics.enable": {
@@ -7889,7 +7889,7 @@
         "graph.backend": {
             "group": "webui",
             "section": "graph",
-            "order": 6,
+            "order": 9,
             "type": "select",
             "options": {
                 "rrd": "RRD (Default)",
@@ -7922,6 +7922,9 @@
                 "entity-state": 1800,
                 "packages": 3600
             },
+            "group": "poller",
+            "section": "poller_module_throttle",
+            "order": 2,
             "type": "array"
         },
         "snmp.adaptive.enable": {

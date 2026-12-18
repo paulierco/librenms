@@ -29,15 +29,19 @@ final class PortActivityTracker
     /** Monitoring gaps longer than this restart the continuous inactivity window and disqualify stale rows */
     public const int MAX_MONITORING_GAP_SECS = 172800;
 
-    private static ?bool $hasPortActivityTable = null;
-    private static ?bool $hasMacHistoryTable = null;
-    private static ?bool $hasIpv6NdTable = null;
+    /** Seconds before re-checking Schema::hasTable() when a table was previously missing */
+    private const int MISSING_TABLE_RETRY_SECS = 60;
+
+    /** @var array<string, true> */
+    private static array $existingTables = [];
+
+    /** @var array<string, int> */
+    private static array $missingTableCheckedAt = [];
 
     public static function resetSchemaCache(): void
     {
-        self::$hasPortActivityTable = null;
-        self::$hasMacHistoryTable = null;
-        self::$hasIpv6NdTable = null;
+        self::$existingTables = [];
+        self::$missingTableCheckedAt = [];
     }
 
     /**
@@ -99,7 +103,7 @@ final class PortActivityTracker
             $prev = $existing[$pid] ?? null;
 
             if ($prev === null) {
-                $upserts[] = [
+                $entry = [
                     'port_id' => $pid,
                     'device_id' => $row['device_id'],
                     'last_oper_status' => $status,
@@ -109,6 +113,8 @@ final class PortActivityTracker
                     'state_changes' => 0,
                     'updated_at' => $nowTs,
                 ];
+                $upserts[$pid] = $entry;
+                $existing[$pid] = $entry;
 
                 continue;
             }
@@ -126,23 +132,32 @@ final class PortActivityTracker
                 continue;
             }
 
-            // Restart the continuous observation baseline after a material monitoring gap so unobserved intervals
-            // cannot be counted toward consecutive inactivity.
-            $firstSeenAt = $monitoringGap ? $nowTs : ($prev['first_seen_at'] ?? $nowTs);
+            // Restart the continuous observation baseline after a material monitoring gap (or invalid <= 0 value)
+            // so unobserved intervals cannot be counted toward or hide rows from consecutive inactivity queries.
+            $prevFirstSeen = (int) ($prev['first_seen_at'] ?? 0);
+            $firstSeenAt = ($monitoringGap || $prevFirstSeen <= 0) ? $nowTs : $prevFirstSeen;
+            $nextLastUp = $isUp
+                ? ($prev['last_up_at'] !== null ? max($prev['last_up_at'], $nowTs) : $nowTs)
+                : $prev['last_up_at'];
+            $nextLastTraffic = $hasTraffic
+                ? ($prev['last_traffic_at'] !== null ? max($prev['last_traffic_at'], $nowTs) : $nowTs)
+                : $prev['last_traffic_at'];
 
-            $upserts[] = [
+            $entry = [
                 'port_id' => $pid,
                 'device_id' => $row['device_id'],
                 'last_oper_status' => $status,
                 'first_seen_at' => $firstSeenAt,
-                'last_up_at' => $isUp ? $nowTs : $prev['last_up_at'],
-                'last_traffic_at' => $hasTraffic ? $nowTs : $prev['last_traffic_at'],
+                'last_up_at' => $nextLastUp,
+                'last_traffic_at' => $nextLastTraffic,
                 'state_changes' => $prev['state_changes'] + ($statusChanged ? 1 : 0),
                 'updated_at' => $nowTs,
             ];
+            $upserts[$pid] = $entry;
+            $existing[$pid] = $entry;
         }
 
-        return $upserts;
+        return array_values($upserts);
     }
 
     /**
@@ -157,35 +172,14 @@ final class PortActivityTracker
         }
 
         $ts = $nowTs ?? time();
+        $grouped = self::groupObservedByPortId($observed);
         try {
-            $existing = [];
-            foreach (DB::table('port_activity')
-                ->where('device_id', $deviceId)
-                ->get(['port_id', 'last_oper_status', 'first_seen_at', 'last_up_at', 'last_traffic_at', 'state_changes', 'updated_at']) as $row) {
-                $existing[(int) $row->port_id] = [
-                    'last_oper_status' => (string) $row->last_oper_status,
-                    'first_seen_at' => (int) $row->first_seen_at,
-                    'last_up_at' => $row->last_up_at !== null ? (int) $row->last_up_at : null,
-                    'last_traffic_at' => $row->last_traffic_at !== null ? (int) $row->last_traffic_at : null,
-                    'state_changes' => (int) $row->state_changes,
-                    'updated_at' => (int) $row->updated_at,
-                ];
-            }
-
-            $upserts = self::computeActivityDelta($observed, $existing, $ts, $refreshIntervalSecs);
-            if ($upserts === []) {
-                return;
-            }
-
-            foreach (array_chunk($upserts, 500) as $chunk) {
-                DB::table('port_activity')->upsert(
-                    $chunk,
-                    ['port_id'],
-                    ['device_id', 'last_oper_status', 'first_seen_at', 'last_up_at', 'last_traffic_at', 'state_changes', 'updated_at'],
-                );
+            foreach (array_chunk($grouped, 500, true) as $chunkGroups) {
+                $chunk = self::flattenGroupedRows($chunkGroups);
+                self::upsertActivityChunk(array_keys($chunkGroups), $chunk, $ts, $refreshIntervalSecs);
             }
         } catch (\Throwable $throwable) {
-            Log::debug('PortActivityTracker::recordPortActivity failed: ' . $throwable->getMessage());
+            Log::warning('PortActivityTracker::recordPortActivity failed: ' . $throwable->getMessage());
         }
     }
 
@@ -314,40 +308,47 @@ final class PortActivityTracker
 
         $ts = $nowTs ?? time();
         try {
-            $active = [];
-            foreach (DB::table('mac_port_history')
-                ->where('device_id', $deviceId)
-                ->where('active', true)
-                ->get(['id', 'device_id', 'port_id', 'mac_address', 'vlan_id', 'last_seen_at']) as $row) {
-                $active[] = [
-                    'id' => (int) $row->id,
-                    'device_id' => (int) $row->device_id,
-                    'port_id' => (int) $row->port_id,
-                    'mac_address' => (string) $row->mac_address,
-                    'vlan_id' => (int) $row->vlan_id,
-                    'last_seen_at' => (int) $row->last_seen_at,
-                ];
-            }
+            DB::transaction(static function () use ($deviceId, $observed, $ts, $touchIntervalSecs, $unresolvedMacs): void {
+                $active = [];
+                foreach (DB::table('mac_port_history')
+                    ->where('device_id', $deviceId)
+                    ->where('active', true)
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get(['id', 'device_id', 'port_id', 'mac_address', 'vlan_id', 'last_seen_at']) as $row) {
+                    $active[] = [
+                        'id' => (int) $row->id,
+                        'device_id' => (int) $row->device_id,
+                        'port_id' => (int) $row->port_id,
+                        'mac_address' => (string) $row->mac_address,
+                        'vlan_id' => (int) $row->vlan_id,
+                        'last_seen_at' => (int) $row->last_seen_at,
+                    ];
+                }
 
-            $delta = self::computeMacDelta($observed, $active, $ts, $touchIntervalSecs, $unresolvedMacs);
+                $delta = self::computeMacDelta($observed, $active, $ts, $touchIntervalSecs, $unresolvedMacs);
 
-            if ($delta['close'] !== []) {
-                foreach (array_chunk($delta['close'], 500) as $ids) {
-                    DB::table('mac_port_history')->whereIntegerInRaw('id', $ids)->update(['active' => false]);
+                if ($delta['close'] !== []) {
+                    foreach (array_chunk($delta['close'], 500) as $ids) {
+                        DB::table('mac_port_history')->whereIntegerInRaw('id', $ids)->update(['active' => false]);
+                    }
                 }
-            }
-            if ($delta['touch'] !== []) {
-                foreach (array_chunk($delta['touch'], 500) as $ids) {
-                    DB::table('mac_port_history')->whereIntegerInRaw('id', $ids)->update(['last_seen_at' => $ts]);
+                if ($delta['touch'] !== []) {
+                    foreach (array_chunk($delta['touch'], 500) as $ids) {
+                        DB::table('mac_port_history')
+                            ->whereIntegerInRaw('id', $ids)
+                            ->where('last_seen_at', '<', $ts)
+                            ->update(['last_seen_at' => $ts]);
+                    }
                 }
-            }
-            if ($delta['insert'] !== []) {
-                foreach (array_chunk($delta['insert'], 500) as $chunk) {
-                    DB::table('mac_port_history')->insert($chunk);
+                if ($delta['insert'] !== []) {
+                    foreach (array_chunk($delta['insert'], 500) as $chunk) {
+                        DB::table('mac_port_history')->insert($chunk);
+                    }
                 }
-            }
+            });
         } catch (\Throwable $throwable) {
-            Log::debug('PortActivityTracker::recordMacObservations failed: ' . $throwable->getMessage());
+            Log::warning('PortActivityTracker::recordMacObservations failed: ' . $throwable->getMessage());
         }
     }
 
@@ -360,7 +361,7 @@ final class PortActivityTracker
      * separately via `uncertainPorts()`.
      *
      * @param  list<int>|null  $allowedDeviceIds
-     * @return list<array{device_id:int, hostname:string, port_id:int, ifName:string, ifAlias:string, last_oper_status:string, last_up_at:?int, last_traffic_at:?int, last_observed_at:int, unused_days:int}>
+     * @return list<array{device_id:int, hostname:string, port_id:int, ifName:string, ifAlias:string, ifAdminStatus:string, last_oper_status:string, last_up_at:?int, last_traffic_at:?int, last_observed_at:int, unused_days:int}>
      */
     public static function unusedPorts(
         int $days = 90,
@@ -415,6 +416,7 @@ final class PortActivityTracker
                 'pa.port_id',
                 'p.ifName',
                 'p.ifAlias',
+                'p.ifAdminStatus',
                 'pa.last_oper_status',
                 'pa.first_seen_at',
                 'pa.last_up_at',
@@ -435,6 +437,7 @@ final class PortActivityTracker
                 'port_id' => (int) $r->port_id,
                 'ifName' => (string) ($r->ifName ?? ''),
                 'ifAlias' => (string) ($r->ifAlias ?? ''),
+                'ifAdminStatus' => (string) ($r->ifAdminStatus ?? ''),
                 'last_oper_status' => (string) $r->last_oper_status,
                 'last_up_at' => $r->last_up_at !== null ? (int) $r->last_up_at : null,
                 'last_traffic_at' => $r->last_traffic_at !== null ? (int) $r->last_traffic_at : null,
@@ -546,6 +549,7 @@ final class PortActivityTracker
                 'port_id' => (int) $r->port_id,
                 'ifName' => (string) ($r->ifName ?? ''),
                 'ifAlias' => (string) ($r->ifAlias ?? ''),
+                'ifAdminStatus' => (string) ($r->ifAdminStatus ?? ''),
                 'last_oper_status' => (string) $r->last_oper_status,
                 'current_oper_status' => $curStatus,
                 'last_observed_at' => (int) $r->updated_at,
@@ -626,43 +630,140 @@ final class PortActivityTracker
 
         $now = $nowTs ?? time();
         $written = 0;
+        $grouped = self::groupObservedByPortId($observed);
 
-        try {
-            foreach (array_chunk($observed, 500) as $chunk) {
-                $portIds = array_values(array_unique(array_map(static fn (array $r): int => $r['port_id'], $chunk)));
-                $existingRows = DB::table('port_activity')
-                    ->whereIntegerInRaw('port_id', $portIds)
-                    ->get(['port_id', 'last_oper_status', 'first_seen_at', 'last_up_at', 'last_traffic_at', 'state_changes', 'updated_at']);
+        foreach (array_chunk($grouped, 500, true) as $chunkGroups) {
+            $chunk = self::flattenGroupedRows($chunkGroups);
+            $portIds = array_keys($chunkGroups);
 
-                $existing = [];
-                foreach ($existingRows as $r) {
-                    $existing[(int) $r->port_id] = [
-                        'last_oper_status' => (string) $r->last_oper_status,
-                        'first_seen_at' => (int) $r->first_seen_at,
-                        'last_up_at' => $r->last_up_at !== null ? (int) $r->last_up_at : null,
-                        'last_traffic_at' => $r->last_traffic_at !== null ? (int) $r->last_traffic_at : null,
-                        'state_changes' => (int) $r->state_changes,
-                        'updated_at' => (int) $r->updated_at,
-                    ];
+            try {
+                $written += self::upsertActivityChunk($portIds, $chunk, $now, $refreshIntervalSecs);
+            } catch (\Throwable $throwable) {
+                if (! self::isLostConnection($throwable)) {
+                    Log::warning('PortActivityTracker::flushBatchActivity failed: ' . $throwable->getMessage());
+
+                    return $written;
                 }
 
-                $delta = self::computeActivityDelta($chunk, $existing, $now, $refreshIntervalSecs);
-                if ($delta !== []) {
-                    DB::table('port_activity')->upsert(
-                        $delta,
-                        ['port_id'],
-                        ['device_id', 'last_oper_status', 'first_seen_at', 'last_up_at', 'last_traffic_at', 'state_changes', 'updated_at']
-                    );
-                    $written += count($delta);
+                try {
+                    DB::reconnect();
+                    $written += self::upsertActivityChunk($portIds, $chunk, $now, $refreshIntervalSecs);
+                } catch (\Throwable $retryThrowable) {
+                    Log::warning('PortActivityTracker::flushBatchActivity failed: ' . $retryThrowable->getMessage());
+
+                    return $written;
                 }
             }
-        } catch (\Throwable $throwable) {
-            Log::debug('PortActivityTracker::flushBatchActivity failed: ' . $throwable->getMessage());
-
-            return $written;
         }
 
         return $written;
+    }
+
+    /**
+     * Group observed activity rows by `port_id` sorted ascending to keep duplicate observations
+     * together and establish deterministic lock ordering across overlapping poll batches.
+     *
+     * @param  list<array{port_id:int, device_id:int, oper_status:string, has_traffic:bool}>  $observed
+     * @return array<int, list<array{port_id:int, device_id:int, oper_status:string, has_traffic:bool}>>
+     */
+    private static function groupObservedByPortId(array $observed): array
+    {
+        $grouped = [];
+        foreach ($observed as $row) {
+            $grouped[$row['port_id']][] = $row;
+        }
+        ksort($grouped);
+
+        return $grouped;
+    }
+
+    /**
+     * @param  array<int, list<array{port_id:int, device_id:int, oper_status:string, has_traffic:bool}>>  $chunkGroups
+     * @return list<array{port_id:int, device_id:int, oper_status:string, has_traffic:bool}>
+     */
+    private static function flattenGroupedRows(array $chunkGroups): array
+    {
+        $chunk = [];
+        foreach ($chunkGroups as $rows) {
+            foreach ($rows as $row) {
+                $chunk[] = $row;
+            }
+        }
+
+        return $chunk;
+    }
+
+    /**
+     * Transactionally lock existing rows for `$portIds`, compute deltas, guard monotonic timestamps, and upsert.
+     *
+     * @param  list<int>  $portIds
+     * @param  list<array{port_id:int, device_id:int, oper_status:string, has_traffic:bool}>  $chunk
+     */
+    private static function upsertActivityChunk(array $portIds, array $chunk, int $now, int $refreshIntervalSecs): int
+    {
+        return DB::transaction(static function () use ($portIds, $chunk, $now, $refreshIntervalSecs): int {
+            $existingRows = DB::table('port_activity')
+                ->whereIntegerInRaw('port_id', $portIds)
+                ->orderBy('port_id')
+                ->lockForUpdate()
+                ->get(['port_id', 'last_oper_status', 'first_seen_at', 'last_up_at', 'last_traffic_at', 'state_changes', 'updated_at']);
+
+            $existing = [];
+            foreach ($existingRows as $r) {
+                $existing[(int) $r->port_id] = [
+                    'last_oper_status' => (string) $r->last_oper_status,
+                    'first_seen_at' => (int) $r->first_seen_at,
+                    'last_up_at' => $r->last_up_at !== null ? (int) $r->last_up_at : null,
+                    'last_traffic_at' => $r->last_traffic_at !== null ? (int) $r->last_traffic_at : null,
+                    'state_changes' => (int) $r->state_changes,
+                    'updated_at' => (int) $r->updated_at,
+                ];
+            }
+
+            $delta = self::computeActivityDelta($chunk, $existing, $now, $refreshIntervalSecs);
+            $guarded = [];
+            foreach ($delta as $row) {
+                $prev = $existing[$row['port_id']] ?? null;
+                if ($prev !== null) {
+                    if ($prev['updated_at'] > $row['updated_at']) {
+                        continue;
+                    }
+                    if ($prev['last_up_at'] !== null) {
+                        $row['last_up_at'] = $row['last_up_at'] !== null
+                            ? max($prev['last_up_at'], $row['last_up_at'])
+                            : $prev['last_up_at'];
+                    }
+                    if ($prev['last_traffic_at'] !== null) {
+                        $row['last_traffic_at'] = $row['last_traffic_at'] !== null
+                            ? max($prev['last_traffic_at'], $row['last_traffic_at'])
+                            : $prev['last_traffic_at'];
+                    }
+                }
+                $guarded[] = $row;
+            }
+
+            if ($guarded === []) {
+                return 0;
+            }
+
+            DB::table('port_activity')->upsert(
+                $guarded,
+                ['port_id'],
+                ['device_id', 'last_oper_status', 'first_seen_at', 'last_up_at', 'last_traffic_at', 'state_changes', 'updated_at'],
+            );
+
+            return count($guarded);
+        });
+    }
+
+    private static function isLostConnection(\Throwable $throwable): bool
+    {
+        $msg = $throwable->getMessage();
+
+        return str_contains($msg, '2006')
+            || str_contains($msg, '2013')
+            || stripos($msg, 'gone away') !== false
+            || stripos($msg, 'Lost connection') !== false;
     }
 
     /**
@@ -702,9 +803,12 @@ final class PortActivityTracker
 
         $macHistory = [];
         $matchedPortIds = [];
-        $portMacs = [];
-        $portIps = [];
-        $portVlans = [];
+        /** @var array<int, array<string, true>> $portMacSets */
+        $portMacSets = [];
+        /** @var array<int, array<string, true>> $portIpSets */
+        $portIpSets = [];
+        /** @var array<int, array<string, true>> $portVlanSets */
+        $portVlanSets = [];
 
         if ($type === 'ip') {
             $isV6 = filter_var($q, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
@@ -723,11 +827,14 @@ final class PortActivityTracker
                 }
                 $candidates = array_values(array_unique($candidates));
                 if (self::hasIpv6NdTable()) {
-                    $ndQuery = DB::table('ipv6_nd')->whereIn('ipv6_address', $candidates);
+                    $ndQuery = DB::table('ipv6_nd as nd')
+                        ->join('ports as mp', 'mp.port_id', '=', 'nd.port_id')
+                        ->where('mp.deleted', 0)
+                        ->whereIn('nd.ipv6_address', $candidates);
                     if ($allowedDeviceIds !== null) {
-                        $ndQuery->whereIntegerInRaw('device_id', $allowedDeviceIds);
+                        $ndQuery->whereIntegerInRaw('mp.device_id', $allowedDeviceIds);
                     }
-                    foreach ($ndQuery->limit($limit)->get(['port_id', 'mac_address', 'ipv6_address']) as $r) {
+                    foreach ($ndQuery->limit($limit)->get(['nd.port_id', 'nd.mac_address', 'nd.ipv6_address']) as $r) {
                         $neighborRows[] = [
                             'port_id' => (int) $r->port_id,
                             'mac_address' => (string) $r->mac_address,
@@ -736,10 +843,12 @@ final class PortActivityTracker
                     }
                 }
             } else {
-                $arpQuery = DB::table('ipv4_mac as m')->where('m.ipv4_address', $q);
+                $arpQuery = DB::table('ipv4_mac as m')
+                    ->join('ports as mp', 'mp.port_id', '=', 'm.port_id')
+                    ->where('mp.deleted', 0)
+                    ->where('m.ipv4_address', $q);
                 if ($allowedDeviceIds !== null) {
-                    $arpQuery->join('ports as mp', 'mp.port_id', '=', 'm.port_id')
-                        ->whereIntegerInRaw('mp.device_id', $allowedDeviceIds);
+                    $arpQuery->whereIntegerInRaw('mp.device_id', $allowedDeviceIds);
                 }
                 foreach ($arpQuery->limit($limit)->get(['m.port_id', 'm.mac_address', 'm.ipv4_address']) as $r) {
                     $neighborRows[] = [
@@ -752,73 +861,85 @@ final class PortActivityTracker
 
             /** @var array<string, string> $rawMacToNorm */
             $rawMacToNorm = [];
-            /** @var array<string, string> $normMacToIp */
-            $normMacToIp = [];
+            /** @var array<string, array<string, true>> $normMacToIps */
+            $normMacToIps = [];
             foreach ($neighborRows as $r) {
                 $pid = $r['port_id'];
                 $mac = self::normalizeMac($r['mac_address']);
                 if ($pid > 0) {
                     $matchedPortIds[$pid] = true;
-                    $portIps[$pid] = $r['ip_address'];
+                    if ($r['ip_address'] !== '') {
+                        $portIpSets[$pid][$r['ip_address']] = true;
+                    }
                     if ($mac !== '') {
-                        $portMacs[$pid] = $mac;
+                        $portMacSets[$pid][$mac] = true;
                     }
                 }
                 if ($mac !== '') {
                     $rawMacToNorm[str_replace(':', '', $mac)] = $mac;
-                    $normMacToIp[$mac] = $r['ip_address'];
+                    if ($r['ip_address'] !== '') {
+                        $normMacToIps[$mac][$r['ip_address']] = true;
+                    }
                 }
             }
 
             // Batch FDB + MAC history lookups for all resolved MACs (eliminates N+1 queries and duplicate history)
             if ($rawMacToNorm !== []) {
-                $fdbQuery = DB::table('ports_fdb')->whereIn('mac_address', array_keys($rawMacToNorm));
+                $fdbQuery = DB::table('ports_fdb as f')
+                    ->join('ports as fp', 'fp.port_id', '=', 'f.port_id')
+                    ->where('fp.deleted', 0)
+                    ->whereIn('f.mac_address', array_keys($rawMacToNorm));
                 if ($allowedDeviceIds !== null) {
-                    $fdbQuery->whereIntegerInRaw('device_id', $allowedDeviceIds);
+                    $fdbQuery->whereIntegerInRaw('fp.device_id', $allowedDeviceIds);
                 }
-                foreach ($fdbQuery->limit($limit)->get(['port_id', 'mac_address', 'vlan']) as $f) {
+                foreach ($fdbQuery->limit($limit)->get(['f.port_id', 'f.mac_address', 'f.vlan']) as $f) {
                     $fpid = (int) $f->port_id;
                     $normMac = $rawMacToNorm[strtolower((string) $f->mac_address)] ?? self::normalizeMac((string) $f->mac_address);
                     if ($fpid > 0 && $normMac !== '') {
                         $matchedPortIds[$fpid] = true;
-                        $portMacs[$fpid] = $normMac;
-                        if (isset($normMacToIp[$normMac])) {
-                            $portIps[$fpid] = $normMacToIp[$normMac];
+                        $portMacSets[$fpid][$normMac] = true;
+                        foreach (array_keys($normMacToIps[$normMac] ?? []) as $ipVal) {
+                            $portIpSets[$fpid][$ipVal] = true;
                         }
                         if ($f->vlan !== null && (int) $f->vlan > 0) {
-                            $portVlans[$fpid] = (string) (int) $f->vlan;
+                            $portVlanSets[$fpid][(string) (int) $f->vlan] = true;
                         }
                     }
                 }
-                $macHistory = self::findMacHistoryBatch(array_values($rawMacToNorm), 50, $allowedDeviceIds);
+                $macHistory = self::findMacHistoryBatch(array_values($rawMacToNorm), $limit, $allowedDeviceIds);
             }
         } elseif ($type === 'mac') {
             $normMac = self::normalizeMac($q);
             $rawMac = str_replace(':', '', $normMac);
-            $macHistory = self::findMacHistory($normMac, 50, $allowedDeviceIds);
+            $macHistory = self::findMacHistory($normMac, $limit, $allowedDeviceIds);
             $fdbPortIds = [];
 
-            $fdbQuery = DB::table('ports_fdb')->where('mac_address', $rawMac);
+            $fdbQuery = DB::table('ports_fdb as f')
+                ->join('ports as fp', 'fp.port_id', '=', 'f.port_id')
+                ->where('fp.deleted', 0)
+                ->where('f.mac_address', $rawMac);
             if ($allowedDeviceIds !== null) {
-                $fdbQuery->whereIntegerInRaw('device_id', $allowedDeviceIds);
+                $fdbQuery->whereIntegerInRaw('fp.device_id', $allowedDeviceIds);
             }
-            foreach ($fdbQuery->limit($limit)->get(['port_id', 'vlan']) as $f) {
+            foreach ($fdbQuery->limit($limit)->get(['f.port_id', 'f.vlan']) as $f) {
                 $pid = (int) $f->port_id;
                 if ($pid > 0) {
                     $matchedPortIds[$pid] = true;
                     $fdbPortIds[$pid] = true;
-                    $portMacs[$pid] = $normMac;
+                    $portMacSets[$pid][$normMac] = true;
                     if ($f->vlan !== null && (int) $f->vlan > 0) {
-                        $portVlans[$pid] = (string) (int) $f->vlan;
+                        $portVlanSets[$pid][(string) (int) $f->vlan] = true;
                     }
                 }
             }
 
             $resolvedIps = [];
-            $arpQuery = DB::table('ipv4_mac as m')->where('m.mac_address', $rawMac);
+            $arpQuery = DB::table('ipv4_mac as m')
+                ->join('ports as mp', 'mp.port_id', '=', 'm.port_id')
+                ->where('mp.deleted', 0)
+                ->where('m.mac_address', $rawMac);
             if ($allowedDeviceIds !== null) {
-                $arpQuery->join('ports as mp', 'mp.port_id', '=', 'm.port_id')
-                    ->whereIntegerInRaw('mp.device_id', $allowedDeviceIds);
+                $arpQuery->whereIntegerInRaw('mp.device_id', $allowedDeviceIds);
             }
             foreach ($arpQuery->limit($limit)->get(['m.port_id', 'm.ipv4_address']) as $a) {
                 $pid = (int) $a->port_id;
@@ -828,17 +949,22 @@ final class PortActivityTracker
                 }
                 if ($pid > 0) {
                     $matchedPortIds[$pid] = true;
-                    $portMacs[$pid] = $normMac;
-                    $portIps[$pid] = $ipStr;
+                    $portMacSets[$pid][$normMac] = true;
+                    if ($ipStr !== '') {
+                        $portIpSets[$pid][$ipStr] = true;
+                    }
                 }
             }
 
             if (self::hasIpv6NdTable()) {
-                $ndQuery = DB::table('ipv6_nd')->whereIn('mac_address', [$rawMac, $normMac]);
+                $ndQuery = DB::table('ipv6_nd as nd')
+                    ->join('ports as mp', 'mp.port_id', '=', 'nd.port_id')
+                    ->where('mp.deleted', 0)
+                    ->whereIn('nd.mac_address', [$rawMac, $normMac]);
                 if ($allowedDeviceIds !== null) {
-                    $ndQuery->whereIntegerInRaw('device_id', $allowedDeviceIds);
+                    $ndQuery->whereIntegerInRaw('mp.device_id', $allowedDeviceIds);
                 }
-                foreach ($ndQuery->limit($limit)->get(['port_id', 'ipv6_address']) as $nd) {
+                foreach ($ndQuery->limit($limit)->get(['nd.port_id', 'nd.ipv6_address']) as $nd) {
                     $pid = (int) $nd->port_id;
                     $ipStr = (string) $nd->ipv6_address;
                     if ($ipStr !== '') {
@@ -846,9 +972,9 @@ final class PortActivityTracker
                     }
                     if ($pid > 0) {
                         $matchedPortIds[$pid] = true;
-                        $portMacs[$pid] = $normMac;
-                        if (! isset($portIps[$pid]) || $portIps[$pid] === '') {
-                            $portIps[$pid] = $ipStr;
+                        $portMacSets[$pid][$normMac] = true;
+                        if ($ipStr !== '') {
+                            $portIpSets[$pid][$ipStr] = true;
                         }
                     }
                 }
@@ -856,10 +982,12 @@ final class PortActivityTracker
 
             // Propagate resolved IP(s) from L3 ARP/ND tables onto L2 access-switch FDB ports
             if ($resolvedIps !== []) {
-                $ipSummary = implode(', ', array_slice(array_keys($resolvedIps), 0, 3));
+                $ipList = array_slice(array_keys($resolvedIps), 0, 3);
                 foreach (array_keys($fdbPortIds) as $fpid) {
-                    if (! isset($portIps[$fpid]) || $portIps[$fpid] === '') {
-                        $portIps[$fpid] = $ipSummary;
+                    if (! isset($portIpSets[$fpid]) || $portIpSets[$fpid] === []) {
+                        foreach ($ipList as $ipVal) {
+                            $portIpSets[$fpid][$ipVal] = true;
+                        }
                     }
                 }
             }
@@ -922,9 +1050,9 @@ final class PortActivityTracker
                 'ifAlias' => (string) ($r->ifAlias ?? ''),
                 'oper_status' => (string) ($r->ifOperStatus ?? 'unknown'),
                 'speed_mbps' => (int) round(((int) ($r->ifSpeed ?? 0)) / 1_000_000),
-                'vlan' => $portVlans[$pid] ?? (string) ($r->ifVlan ?? ''),
-                'mac_address' => $portMacs[$pid] ?? '',
-                'ip_address' => $portIps[$pid] ?? '',
+                'vlan' => isset($portVlanSets[$pid]) ? implode(', ', array_keys($portVlanSets[$pid])) : (string) ($r->ifVlan ?? ''),
+                'mac_address' => isset($portMacSets[$pid]) ? implode(', ', array_keys($portMacSets[$pid])) : '',
+                'ip_address' => isset($portIpSets[$pid]) ? implode(', ', array_keys($portIpSets[$pid])) : '',
                 'last_active' => $lastTs > 0 ? gmdate('Y-m-d H:i', $lastTs) : '—',
             ];
         }
@@ -992,42 +1120,44 @@ final class PortActivityTracker
         return $out;
     }
 
-    private static function hasIpv6NdTable(): bool
+    private static function hasTableCached(string $table): bool
     {
-        if (self::$hasIpv6NdTable !== null) {
-            return self::$hasIpv6NdTable;
+        if (isset(self::$existingTables[$table])) {
+            return true;
+        }
+
+        $now = time();
+        if (isset(self::$missingTableCheckedAt[$table]) && ($now - self::$missingTableCheckedAt[$table]) < self::MISSING_TABLE_RETRY_SECS) {
+            return false;
         }
 
         try {
-            return self::$hasIpv6NdTable = Schema::hasTable('ipv6_nd');
+            if (Schema::hasTable($table)) {
+                self::$existingTables[$table] = true;
+                unset(self::$missingTableCheckedAt[$table]);
+
+                return true;
+            }
+            self::$missingTableCheckedAt[$table] = $now;
+
+            return false;
         } catch (\Throwable) {
             return false;
         }
+    }
+
+    private static function hasIpv6NdTable(): bool
+    {
+        return self::hasTableCached('ipv6_nd');
     }
 
     private static function hasPortActivityTable(): bool
     {
-        if (self::$hasPortActivityTable !== null) {
-            return self::$hasPortActivityTable;
-        }
-
-        try {
-            return self::$hasPortActivityTable = Schema::hasTable('port_activity');
-        } catch (\Throwable) {
-            return false;
-        }
+        return self::hasTableCached('port_activity');
     }
 
     private static function hasMacHistoryTable(): bool
     {
-        if (self::$hasMacHistoryTable !== null) {
-            return self::$hasMacHistoryTable;
-        }
-
-        try {
-            return self::$hasMacHistoryTable = Schema::hasTable('mac_port_history');
-        } catch (\Throwable) {
-            return false;
-        }
+        return self::hasTableCached('mac_port_history');
     }
 }

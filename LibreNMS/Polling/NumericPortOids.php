@@ -123,7 +123,14 @@ final class NumericPortOids
     ];
 
     /** @var array<int, string> */
-    private const array IF_STATUS_ENUM = [
+    private const array IF_ADMIN_STATUS_ENUM = [
+        1 => 'up',
+        2 => 'down',
+        3 => 'testing',
+    ];
+
+    /** @var array<int, string> */
+    private const array IF_OPER_STATUS_ENUM = [
         1 => 'up',
         2 => 'down',
         3 => 'testing',
@@ -558,8 +565,11 @@ final class NumericPortOids
         $trimmed = trim($value);
 
         return match ($field) {
-            'ifAdminStatus', 'ifOperStatus' => ctype_digit($trimmed)
-                ? (self::IF_STATUS_ENUM[(int) $trimmed] ?? $trimmed)
+            'ifAdminStatus' => ctype_digit($trimmed)
+                ? (self::IF_ADMIN_STATUS_ENUM[(int) $trimmed] ?? $trimmed)
+                : $trimmed,
+            'ifOperStatus' => ctype_digit($trimmed)
+                ? (self::IF_OPER_STATUS_ENUM[(int) $trimmed] ?? $trimmed)
                 : $trimmed,
             'ifConnectorPresent', 'ifPromiscuousMode' => ctype_digit($trimmed)
                 ? (self::TRUTH_VALUE_ENUM[(int) $trimmed] ?? $trimmed)
@@ -594,10 +604,11 @@ final class NumericPortOids
     private static function decodeTextString(string $trimmed, bool $hexStrings): string
     {
         $explicitHex = preg_match('/^Hex-STRING:\s*/i', $trimmed) === 1;
-        $candidate = $explicitHex ? (preg_replace('/^Hex-STRING:\s*/i', '', $trimmed) ?? $trimmed) : $trimmed;
-        $candidate = self::stripOuterQuotes(trim($candidate));
+        $body = $explicitHex ? trim(preg_replace('/^Hex-STRING:\s*/i', '', $trimmed) ?? $trimmed) : $trimmed;
+        $wasQuoted = strlen($body) >= 2 && str_starts_with($body, '"') && str_ends_with($body, '"');
+        $candidate = $wasQuoted ? substr($body, 1, -1) : $body;
 
-        if (($hexStrings || $explicitHex) && $candidate !== '') {
+        if (($explicitHex || ($hexStrings && ! $wasQuoted)) && $candidate !== '') {
             $compact = preg_replace('/\s+/', '', $candidate) ?? '';
             if (strlen($compact) % 2 === 0 && ctype_xdigit($compact)) {
                 $binary = hex2bin($compact);

@@ -9,7 +9,7 @@ User=librenms
 Group=librenms
 WorkingDirectory=/opt/librenms
 ExecStart=/usr/bin/php -d opcache.enable_cli=1 -d opcache.jit=tracing -d opcache.jit_buffer_size=32M /opt/librenms/lnms fast-events:run
-Restart=always
+Restart=on-failure
 RestartSec=3
 KillSignal=SIGTERM
 TimeoutStopSec=15

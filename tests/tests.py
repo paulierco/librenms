@@ -153,28 +153,68 @@ class TestLocks(unittest.TestCase):
 class TestTimer(unittest.TestCase):
     def setUp(self):
         self.counter = 0
+        self.tick_event = threading.Event()
 
     def count(self):
         self.counter += 1
+        self.tick_event.set()
 
     def test_recurring_timer(self):
         self.assertEqual(0, self.counter)
-        timer = LibreNMS.RecurringTimer(0.5, self.count)
+        timer = LibreNMS.RecurringTimer(0.05, self.count, "test-recurring")
+        with mock.patch("LibreNMS.normalize_wait", return_value=0.05):
+            timer.start()
+            self.addCleanup(timer.stop)
+            self.assertTrue(self.tick_event.wait(1.0), "Timer did not fire first tick")
+            self.tick_event.clear()
+            self.assertTrue(self.tick_event.wait(1.0), "Timer did not fire second tick")
+            timer.stop()
+            self.assertTrue(timer._event.is_set())
+            stopped_count = self.counter
+            self.tick_event.clear()
+            self.assertFalse(self.tick_event.wait(0.2), "Timer fired after stop()")
+            self.assertEqual(stopped_count, self.counter)
+            timer.start()
+            self.assertTrue(
+                self.tick_event.wait(1.0), "Timer did not fire after restart"
+            )
+            self.assertGreater(self.counter, stopped_count)
+            timer.stop()
+
+    def test_recurring_timer_double_start_refuses_duplicate_if_stuck(self):
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def blocking_target():
+            calls.append(1)
+            entered.set()
+            release.wait(3.0)
+
+        timer = LibreNMS.RecurringTimer(0.05, blocking_target, "stuck-timer")
+        with mock.patch("LibreNMS.normalize_wait", return_value=0.02):
+            timer.start()
+            self.assertTrue(entered.wait(1.0))
+            first_thread = timer._timer_thread
+            with mock.patch.object(LibreNMS.logger, "warning") as warn_mock:
+                timer.start()
+            self.assertIs(timer._timer_thread, first_thread)
+            self.assertTrue(
+                any("still alive" in c.args[0] for c in warn_mock.call_args_list)
+            )
+            release.set()
+            timer.stop()
+            self.assertFalse(first_thread.is_alive())
+            self.assertEqual(1, len(calls))
+
+    def test_recurring_timer_zero_duration_survives(self):
+        timer = LibreNMS.RecurringTimer(0, self.count, "zero-timer")
         timer.start()
-        self.assertEqual(0, self.counter)
-        sleep(0.5)
-        self.assertEqual(1, self.counter)
-        self.assertEqual(1, self.counter)
-        sleep(0.5)
-        self.assertEqual(2, self.counter)
+        self.addCleanup(timer.stop)
+        sleep(0.1)
+        self.assertTrue(timer._timer_thread.is_alive())
         timer.stop()
-        self.assertTrue(timer._event.is_set())
-        sleep(0.5)
-        self.assertEqual(2, self.counter)
-        timer.start()
-        sleep(0.5)
-        self.assertEqual(3, self.counter)
-        timer.stop()
+        self.assertFalse(timer._timer_thread.is_alive())
 
 
 class TestMemoryFraction(unittest.TestCase):
@@ -1420,11 +1460,15 @@ class TestLockRenewal(unittest.TestCase):
             ("   ", True),
             (True, True),
             (False, False),
+            (1, True),
+            (0, False),
             ("1", True),
+            ("  1  ", True),
             ("true", True),
             ("yes", True),
             ("on", True),
             ("0", False),
+            ("  false  ", False),
             ("false", False),
             ("no", False),
             ("off", False),
@@ -1451,24 +1495,98 @@ class TestLockRenewal(unittest.TestCase):
             ]
         )
         attempts = []
+        retried = threading.Event()
 
         class _FlakyRedisLock(LibreNMS.ThreadingLock):
             def renew_lock(self, name, owner, expiration):
                 res = next(results, LibreNMS.RenewalResult.RENEWED)
                 attempts.append(res)
+                if len(attempts) >= 2:
+                    retried.set()
                 return res
 
         renewer = LockRenewer(_FlakyRedisLock(), enabled=True, type_desc="poller")
-        renewer._RESOLUTION = 0.05
+        renewer._RESOLUTION = 0.02
+        renewer._CIRCUIT_BACKOFF_BASE = 0.05
         renewer.start()
         self.addCleanup(renewer.stop)
 
-        with renewer.keep("poller.device.flaky", "owner-1", 0.15, max_duration=5.0):
-            sleep(0.30)
+        with renewer.keep("poller.device.flaky", "owner-1", 1.0, max_duration=5.0):
+            self.assertTrue(retried.wait(2.0), "LockRenewer did not retry after ERROR")
 
         self.assertGreaterEqual(len(attempts), 2)
         self.assertIs(attempts[0], LibreNMS.RenewalResult.ERROR)
         self.assertIs(attempts[1], LibreNMS.RenewalResult.RENEWED)
+
+    def test_lock_renewer_circuit_breaker_backoff_and_reset(self):
+        from LibreNMS.queuemanager import LockRenewer, _LeaseEntry
+
+        clock = {"now": 100.0}
+        calls = []
+        response = {"result": LibreNMS.RenewalResult.ERROR}
+
+        class _BackoffLock(LibreNMS.ThreadingLock):
+            def renew_lock(self, name, owner, expiration):
+                calls.append((name, clock["now"]))
+                return response["result"]
+
+        renewer = LockRenewer(_BackoffLock(), enabled=True, type_desc="poller")
+        entry_a = _LeaseEntry("owner-1", 300, 0.0, 100.0, 1000.0)
+        entry_b = _LeaseEntry("owner-1", 300, 0.0, 100.0, 1000.0)
+        renewer._held["poller.device.a"] = entry_a
+        renewer._held["poller.device.b"] = entry_b
+
+        expected_backoffs = [1.0, 2.0, 4.0, 8.0, 15.0, 15.0]
+        with mock.patch(
+            "LibreNMS.queuemanager.time.monotonic", side_effect=lambda: clock["now"]
+        ):
+            for idx, expected_delay in enumerate(expected_backoffs):
+                before_count = len(calls)
+                entry_a.next_due = clock["now"]
+                entry_b.next_due = clock["now"]
+                renewer._renew_once()
+                # Only one entry probed per outage tick (remaining entry skipped)
+                self.assertEqual(before_count + 1, len(calls))
+                self.assertEqual(clock["now"] + expected_delay, renewer._backoff_until)
+                self.assertEqual(idx + 1, renewer._backoff_failures)
+                # Calls inside backoff window are suppressed
+                clock["now"] += expected_delay - 0.1
+                renewer._renew_once()
+                self.assertEqual(before_count + 1, len(calls))
+                clock["now"] += 0.1
+
+            # Clean response resets circuit breaker immediately
+            response["result"] = LibreNMS.RenewalResult.RENEWED
+            entry_a.next_due = clock["now"]
+            entry_b.next_due = clock["now"]
+            renewer._renew_once()
+            self.assertEqual(0, renewer._backoff_failures)
+            self.assertEqual(0.0, renewer._backoff_until)
+            self.assertEqual(len(expected_backoffs) + 2, len(calls))
+
+    def test_lock_renewer_stop_bounded_timeout(self):
+        from LibreNMS.queuemanager import LockRenewer
+        import time as time_mod
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        class _HangingLock(LibreNMS.ThreadingLock):
+            def renew_lock(self, name, owner, expiration):
+                entered.set()
+                release.wait(2.0)
+                return LibreNMS.RenewalResult.RENEWED
+
+        renewer = LockRenewer(_HangingLock(), enabled=True, type_desc="poller")
+        renewer._RESOLUTION = 0.02
+        renewer.start()
+        with renewer.keep("poller.device.hang", "owner-1", 1.0, max_duration=5.0):
+            self.assertTrue(entered.wait(1.0))
+            started = time_mod.monotonic()
+            renewer.stop(timeout=0.05)
+            elapsed = time_mod.monotonic() - started
+            self.assertLess(elapsed, 0.5)
+        release.set()
 
     def test_lock_renewer_caps_retry_delay_by_remaining_lease_time(self):
         from LibreNMS.queuemanager import LockRenewer, _LeaseEntry
@@ -1528,20 +1646,36 @@ class TestLockRenewal(unittest.TestCase):
 
         lm = LibreNMS.ThreadingLock()
         renewer = LockRenewer(lm, enabled=True, type_desc="poller")
-        renewer._RESOLUTION = 0.05
+        renewer._RESOLUTION = 0.02
         renewer.start()
         self.addCleanup(renewer.stop)
 
-        self.assertTrue(lm.lock("poller.device.42", "owner-1", 1))
-        with mock.patch.object(lm, "renew_lock", wraps=lm.renew_lock) as renew_spy:
-            with renewer.keep("poller.device.42", "owner-1", 0.3, max_duration=5.0):
-                sleep(0.35)
-            calls_at_exit = renew_spy.call_count
+        self.assertTrue(lm.lock("poller.device.42", "owner-1", 1.0))
+        initial_expiry = lm._locks["poller.device.42"][1]
+        twice_renewed = threading.Event()
+        orig_renew = lm.renew_lock
+
+        def tracking_renew(*args, **kwargs):
+            res = orig_renew(*args, **kwargs)
+            if tracking_renew.count + 1 >= 2:
+                twice_renewed.set()
+            tracking_renew.count += 1
+            return res
+
+        tracking_renew.count = 0
+        with mock.patch.object(lm, "renew_lock", side_effect=tracking_renew):
+            with renewer.keep("poller.device.42", "owner-1", 1.0, max_duration=5.0):
+                self.assertTrue(
+                    twice_renewed.wait(2.0), "Lock was not renewed at least twice"
+                )
+            extended_expiry = lm._locks["poller.device.42"][1]
+            self.assertGreater(extended_expiry, initial_expiry)
+            calls_at_exit = tracking_renew.count
             self.assertGreaterEqual(calls_at_exit, 2)
             # Re-lock for short down_retry after keep() exits: renewer must not touch it
-            self.assertTrue(lm.lock("poller.device.42", "owner-1", 0.2, True))
-            sleep(0.25)
-            self.assertEqual(calls_at_exit, renew_spy.call_count)
+            self.assertTrue(lm.lock("poller.device.42", "owner-1", 0.25, True))
+            sleep(0.45)
+            self.assertEqual(calls_at_exit, tracking_renew.count)
             self.assertFalse(lm.check_lock("poller.device.42"))
 
     def test_lock_renewer_stops_on_lost_ownership_and_max_duration(self):
@@ -1549,23 +1683,40 @@ class TestLockRenewal(unittest.TestCase):
 
         lm = LibreNMS.ThreadingLock()
         renewer = LockRenewer(lm, enabled=True, type_desc="poller")
-        renewer._RESOLUTION = 0.05
+        renewer._RESOLUTION = 0.02
         renewer.start()
         self.addCleanup(renewer.stop)
 
         # Lost ownership: lock not held by owner-1 -> stops renewing after first failed tick
-        with mock.patch.object(lm, "renew_lock", wraps=lm.renew_lock) as renew_spy:
-            with renewer.keep("poller.device.lost", "owner-1", 0.15, max_duration=5.0):
-                sleep(0.30)
+        lost_called = threading.Event()
+        orig_renew = lm.renew_lock
+
+        def spy_lost(*args, **kwargs):
+            res = orig_renew(*args, **kwargs)
+            lost_called.set()
+            return res
+
+        with mock.patch.object(lm, "renew_lock", side_effect=spy_lost) as renew_spy:
+            with renewer.keep("poller.device.lost", "owner-1", 0.5, max_duration=5.0):
+                self.assertTrue(lost_called.wait(2.0))
+                sleep(0.25)
             self.assertEqual(1, renew_spy.call_count)
 
         # Max renewal duration reached -> stops renewing bounded lease
         self.assertTrue(lm.lock("poller.device.slow", "owner-1", 10))
-        with mock.patch.object(lm, "renew_lock", wraps=lm.renew_lock) as renew_spy:
-            with renewer.keep("poller.device.slow", "owner-1", 0.15, max_duration=0.14):
-                sleep(0.25)
+        cap_called = threading.Event()
+
+        def spy_cap(*args, **kwargs):
+            res = orig_renew(*args, **kwargs)
+            cap_called.set()
+            return res
+
+        with mock.patch.object(lm, "renew_lock", side_effect=spy_cap) as renew_spy:
+            with renewer.keep("poller.device.slow", "owner-1", 0.5, max_duration=0.45):
+                self.assertTrue(cap_called.wait(2.0))
+                sleep(0.55)
                 count_after_cap = renew_spy.call_count
-                sleep(0.20)
+                sleep(0.25)
                 self.assertEqual(count_after_cap, renew_spy.call_count)
             self.assertGreaterEqual(count_after_cap, 1)
 
@@ -1573,23 +1724,28 @@ class TestLockRenewal(unittest.TestCase):
         from LibreNMS.queuemanager import LockRenewer
 
         calls = {"bad": 0, "good": 0}
+        done = threading.Event()
 
         class _ExplodingLock(LibreNMS.ThreadingLock):
             def renew_lock(self, name, owner, expiration):
                 if name.endswith("bad"):
                     calls["bad"] += 1
+                    if calls["good"] >= 2 and calls["bad"] >= 2:
+                        done.set()
                     raise RuntimeError("transient error")
                 calls["good"] += 1
+                if calls["good"] >= 2 and calls["bad"] >= 2:
+                    done.set()
                 return True
 
         renewer = LockRenewer(_ExplodingLock(), enabled=True, type_desc="poller")
-        renewer._RESOLUTION = 0.05
+        renewer._RESOLUTION = 0.02
         renewer.start()
         self.addCleanup(renewer.stop)
 
-        with renewer.keep("poller.device.bad", "owner-1", 0.15, max_duration=5.0):
-            with renewer.keep("poller.device.good", "owner-1", 0.15, max_duration=5.0):
-                sleep(0.30)
+        with renewer.keep("poller.device.bad", "owner-1", 1.0, max_duration=5.0):
+            with renewer.keep("poller.device.good", "owner-1", 1.0, max_duration=5.0):
+                self.assertTrue(done.wait(2.0), "Expected both locks to be attempted")
 
         self.assertGreaterEqual(calls["good"], 2)
         self.assertGreaterEqual(calls["bad"], 2)
@@ -1643,6 +1799,192 @@ class TestLockRenewal(unittest.TestCase):
         still_master = svc.dispatch_immediate_devices([], lease_checked_at=stale_ts)
         self.assertFalse(still_master)
         self.assertEqual(len(renew_calls), 1)
+
+    def test_put_many_and_check_locks_abort_remaining_chunks_on_redis_error(self):
+        import redis as redis_mod
+
+        rq = LibreNMS.RedisUniqueQueue.__new__(LibreNMS.RedisUniqueQueue)
+        rq.key = "librenms.queue:poller:0"
+        rq._redis = mock.MagicMock()
+        rq._redis.zadd.side_effect = [
+            1,
+            redis_mod.exceptions.ConnectionError("lost"),
+            1,
+        ]
+        self.assertFalse(rq.put_many([1, 2, 3, 4, 5, 6], batch_size=2))
+        self.assertEqual(2, rq._redis.zadd.call_count)
+
+        rl = LibreNMS.RedisLock.__new__(LibreNMS.RedisLock)
+        rl._namespace = "librenms.lock"
+        rl._redis = mock.MagicMock()
+        rl._redis.mget.side_effect = [
+            ["owner-1", None],
+            redis_mod.exceptions.TimeoutError("timed out"),
+            [None, None],
+        ]
+        res = rl.check_locks(["d0", "d1", "d2", "d3", "d4", "d5"], batch_size=2)
+        self.assertEqual(2, rl._redis.mget.call_count)
+        self.assertEqual(
+            {
+                "d0": True,
+                "d1": False,
+                "d2": True,
+                "d3": True,
+                "d4": True,
+                "d5": True,
+            },
+            res,
+        )
+
+    def test_service_config_populate_normalizes_schemes_and_renew_locks_env(self):
+        base_config = {
+            "schedule_type": {},
+            "rrd": {},
+        }
+        with mock.patch("LibreNMS.get_config_data", return_value=base_config):
+            # Whitespace-only DISPATCHER_RENEW_LOCKS must fall back to legacy alias
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "DISPATCHER_RENEW_LOCKS": "   ",
+                    "LIBRENMS_POLLER_RENEW_LOCKS": "0",
+                    "REDIS_SENTINEL_SCHEME": "TLS",
+                    "REDIS_SCHEME": "  REDISS  ",
+                },
+                clear=True,
+            ):
+                cfg = LibreNMS.ServiceConfig()
+                cfg.populate()
+                self.assertEqual("0", cfg.poller_renew_locks)
+                self.assertEqual("tls", cfg.redis_sentinel_scheme)
+                self.assertEqual("rediss", cfg.redis_scheme)
+
+            # Empty string REDIS_SENTINEL_SCHEME normalizes to None
+            with mock.patch.dict(
+                os.environ,
+                {"REDIS_SENTINEL_SCHEME": "   ", "REDIS_SCHEME": ""},
+                clear=True,
+            ):
+                cfg = LibreNMS.ServiceConfig()
+                cfg.populate()
+                self.assertIsNone(cfg.redis_sentinel_scheme)
+                self.assertIsNone(cfg.redis_scheme)
+
+            # Invalid REDIS_SENTINEL_SCHEME raises ValueError loudly
+            with mock.patch.dict(
+                os.environ,
+                {"REDIS_SENTINEL_SCHEME": "http"},
+                clear=True,
+            ):
+                cfg = LibreNMS.ServiceConfig()
+                with self.assertRaises(ValueError):
+                    cfg.populate()
+
+    def test_sentinel_tls_omits_unix_socket_path_in_lock_and_queue_managers(self):
+        cfg = _DummyQueueConfig(enabled=False)
+        cfg.redis_host = "redis-host"
+        cfg.redis_port = 6379
+        cfg.redis_db = 0
+        cfg.redis_user = None
+        cfg.redis_pass = None
+        cfg.redis_socket = "/var/run/redis/redis.sock"
+        cfg.redis_scheme = "rediss"
+        cfg.redis_timeout = 10
+        cfg.redis_sentinel = "127.0.0.1:26379"
+        cfg.redis_sentinel_user = None
+        cfg.redis_sentinel_pass = None
+        cfg.redis_sentinel_service = "mymaster"
+        cfg.redis_sentinel_scheme = " TLS "
+
+        svc = LibreNMS.Service.__new__(LibreNMS.Service)
+        svc.config = cfg
+        with mock.patch("LibreNMS.RedisLock") as rl_cls:
+            svc.create_lock_manager()
+            self.assertTrue(rl_cls.call_args.kwargs["ssl"])
+            self.assertTrue(rl_cls.call_args.kwargs["sentinel_kwargs"]["ssl"])
+            self.assertNotIn(
+                "unix_socket_path", rl_cls.call_args.kwargs["sentinel_kwargs"]
+            )
+
+        qm = LibreNMS.PollerQueueManager(cfg, LibreNMS.ThreadingLock())
+        with mock.patch("LibreNMS.RedisUniqueQueue") as rq_cls:
+            qm._create_queue("poller", 0)
+            self.assertTrue(rq_cls.call_args.kwargs["ssl"])
+            self.assertTrue(rq_cls.call_args.kwargs["sentinel_kwargs"]["ssl"])
+            self.assertNotIn(
+                "unix_socket_path", rq_cls.call_args.kwargs["sentinel_kwargs"]
+            )
+
+        # Invalid scheme propagates ValueError instead of falling back silently
+        cfg.redis_sentinel_scheme = "bogus"
+        with self.assertRaises(ValueError):
+            svc.create_lock_manager()
+        with self.assertRaises(ValueError):
+            qm._create_queue("poller", 0)
+
+    def test_post_work_batch_forwards_start_offset_without_base_time(self):
+        cfg = _DummyQueueConfig(enabled=False)
+        mgr = LibreNMS.PollerQueueManager(cfg, LibreNMS.ThreadingLock())
+        fake_q = mock.MagicMock()
+        fake_q.put_many.return_value = True
+        mgr._queues["poller:0"] = fake_q
+
+        self.assertTrue(mgr.post_work_batch([10, 11], 0, start_offset=250))
+        fake_q.put_many.assert_called_once_with(
+            [10, 11], base_time=None, start_offset=250
+        )
+
+    def test_service_worker_logs_accurate_status_per_work_result(self):
+        import LibreNMS.queuemanager as qm_mod
+
+        cfg = _DummyQueueConfig(enabled=False)
+        mgr = LibreNMS.PollerQueueManager(cfg, LibreNMS.ThreadingLock())
+        fake_queue = mock.MagicMock()
+        items = iter([1, 2, 3])
+
+        def next_item(*_args, **_kwargs):
+            try:
+                return next(items)
+            except StopIteration:
+                mgr.stop()
+                return None
+
+        fake_queue.get.side_effect = next_item
+        mgr._queues["poller:0"] = fake_queue
+
+        with mock.patch(
+            "LibreNMS.call_script", side_effect=[(0, "ok"), (6, "down"), (1, "err")]
+        ), mock.patch.object(qm_mod.logger, "info") as info_mock, mock.patch.object(
+            qm_mod.logger, "warning"
+        ) as warn_mock:
+            mgr._service_worker(0)
+
+        info_msgs = [c.args[0] for c in info_mock.call_args_list]
+        warn_msgs = [c.args[0] for c in warn_mock.call_args_list]
+        self.assertTrue(any(m.startswith("Finished ") for m in info_msgs))
+        self.assertTrue(any(m.startswith("Unreachable ") for m in info_msgs))
+        self.assertTrue(any(m.startswith("Failed ") for m in warn_msgs))
+        self.assertFalse(any(m.startswith("Completed ") for m in info_msgs + warn_msgs))
+
+    def test_service_shutdown_stops_dispatch_once_per_manager(self):
+        cfg = _DummyQueueConfig(enabled=False)
+        cfg.watchdog_enabled = False
+        lm = LibreNMS.ThreadingLock()
+        alert_mgr = LibreNMS.AlertQueueManager(cfg, lm)
+        svc = LibreNMS.Service.__new__(LibreNMS.Service)
+        svc.config = cfg
+        svc.queue_managers = {"alerting": alert_mgr}
+        svc._release_master = mock.MagicMock()
+        svc.daily_timer = mock.MagicMock()
+        svc.stats_timer = mock.MagicMock()
+        svc.systemd_watchdog_timer = mock.MagicMock()
+        svc.exit = mock.MagicMock()
+
+        with mock.patch.object(
+            alert_mgr, "stop_dispatch", wraps=alert_mgr.stop_dispatch
+        ) as stop_disp:
+            svc.shutdown()
+            self.assertEqual(1, stop_disp.call_count)
 
 
 if __name__ == "__main__":

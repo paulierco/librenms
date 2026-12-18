@@ -23,6 +23,8 @@ final class VictoriaMetricsAnalytics
 
     private const int HOSTNAME_SELECTOR_MAX_BYTES = 1500;
 
+    private const int MAX_RESPONSE_BYTES = 10_485_760; // 10 MiB response cap
+
     /** @var (callable(string): list<array{metric:array<string, string>, value:float}>)|null */
     private static $queryRunner = null;
 
@@ -163,7 +165,6 @@ final class VictoriaMetricsAnalytics
     public static function errorHotspots(string $window = '24h', int $limit = 25, ?array $allowedHostnames = null): array
     {
         $w = self::sanitizeWindow($window);
-        $wSec = self::windowToSeconds($w) ?? 86400;
         $k = max(1, min(500, $limit));
         $selectors = self::chunkHostnameSelectors($allowedHostnames);
         if ($selectors === []) {
@@ -176,15 +177,14 @@ final class VictoriaMetricsAnalytics
         foreach ($selectors as $sel) {
             $extra = $sel !== '' ? ',' . $sel : '';
             $promql = sprintf(
-                'topk(%d, ((sum by (hostname, ifName) (increase({__name__=~"ports_INERRORS|ports_OUTERRORS|ports_INDISCARDS|ports_OUTDISCARDS"%s}[%s])) > 0) or (sum by (hostname, ifName) (increase({__name__=~"ports_ifInErrors|ports_ifOutErrors|ports_ifInDiscards|ports_ifOutDiscards"%s}[%s])) > 0) or ((sum by (hostname, ifName) (avg_over_time({__name__=~"ports_ifInErrors_rate|ports_ifOutErrors_rate|ports_ifInDiscards_rate|ports_ifOutDiscards_rate"%s}[%s])) * %d) > 0)))',
+                'topk(%d, ((sum by (hostname, ifName) (max by (hostname, ifName, __name__) (increase({__name__=~"ports_INERRORS|ports_OUTERRORS|ports_INDISCARDS|ports_OUTDISCARDS"%s}[%s]))) > 0) or (sum by (hostname, ifName) (max by (hostname, ifName, __name__) (increase({__name__=~"ports_ifInErrors|ports_ifOutErrors|ports_ifInDiscards|ports_ifOutDiscards"%s}[%s]))) > 0) or (sum by (hostname, ifName) (max by (hostname, ifName, __name__) (integrate({__name__=~"ports_ifInErrors_rate|ports_ifOutErrors_rate|ports_ifInDiscards_rate|ports_ifOutDiscards_rate"%s}[%s]))) > 0)))',
                 $k,
                 $extra,
                 $w,
                 $extra,
                 $w,
                 $extra,
-                $w,
-                $wSec
+                $w
             );
             $rows = self::runInstantQuery($promql);
             if (self::$lastError !== null) {
@@ -218,7 +218,7 @@ final class VictoriaMetricsAnalytics
         foreach ($selectors as $sel) {
             $extra = $sel !== '' ? ',' . $sel : '';
             $promql = sprintf(
-                'topk(%d, (max by (hostname) ((sum_over_time(%s[%s]) / (sum_over_time(%s[%s]) > 0)) > 0)) or (max by (hostname) (avg_over_time({__name__=~"icmp[-_]perf_avg"%s}[%s]) > 0)))',
+                'topk(%d, (max by (hostname, target) ((sum_over_time(%s[%s]) / (sum_over_time(%s[%s]) > 0)) > 0)) or (max by (hostname, target) (avg_over_time({__name__=~"icmp[-_]perf_avg"%s}[%s]) > 0)))',
                 $k,
                 self::withSelector('icmp_sla_rtt_avg', $sel),
                 $w,
@@ -257,7 +257,7 @@ final class VictoriaMetricsAnalytics
         $all = [];
         foreach ($selectors as $sel) {
             $promql = sprintf(
-                'topk(%d, max by (hostname) (avg_over_time(%s[%s]) > 0))',
+                'topk(%d, max by (hostname, target) (avg_over_time(%s[%s]) > 0))',
                 $k,
                 self::withSelector('icmp_sla_loss_pct', $sel),
                 $w
@@ -285,7 +285,7 @@ final class VictoriaMetricsAnalytics
      *
      * @return list<array{metric:array<string, string>, value:float}>
      */
-    public static function runInstantQuery(string $promql): array
+    public static function runInstantQuery(string $promql, ?int $time = null): array
     {
         self::$lastError = null;
 
@@ -312,11 +312,17 @@ final class VictoriaMetricsAnalytics
             $headers['Authorization'] = 'Bearer ' . $token;
         }
         $timeout = max(2, (int) LibrenmsConfig::get('victoriametrics.timeout', 10));
+        $payload = ['query' => $promql];
+        if ($time !== null) {
+            $payload['time'] = $time;
+        }
 
         try {
-            $resp = Http::timeout($timeout)->withHeaders($headers)->asForm()->post($baseUrl . '/api/v1/query', [
-                'query' => $promql,
-            ]);
+            $resp = Http::timeout($timeout)
+                ->withoutRedirecting()
+                ->withHeaders($headers)
+                ->asForm()
+                ->post($baseUrl . '/api/v1/query', $payload);
             if (! $resp->successful()) {
                 Log::warning('VictoriaMetrics instant query HTTP failure', ['status' => $resp->status()]);
                 self::$lastError = 'VictoriaMetrics query failed with HTTP ' . $resp->status();
@@ -324,9 +330,22 @@ final class VictoriaMetricsAnalytics
                 return [];
             }
 
-            $json = $resp->json();
+            $contentLength = $resp->header('Content-Length');
+            if ($contentLength !== '' && is_numeric($contentLength) && (int) $contentLength > self::MAX_RESPONSE_BYTES) {
+                self::$lastError = 'VictoriaMetrics response exceeded maximum allowed size.';
+
+                return [];
+            }
+            $body = $resp->body();
+            if (strlen($body) > self::MAX_RESPONSE_BYTES) {
+                self::$lastError = 'VictoriaMetrics response exceeded maximum allowed size.';
+
+                return [];
+            }
+
+            $json = json_decode($body, true);
             if (! is_array($json) || ($json['status'] ?? '') !== 'success') {
-                Log::warning('VictoriaMetrics instant query API error', ['error' => $json['error'] ?? 'unknown']);
+                Log::warning('VictoriaMetrics instant query API error', ['error' => is_array($json) ? ($json['error'] ?? 'unknown') : 'invalid JSON']);
                 self::$lastError = 'VictoriaMetrics returned an error response.';
 
                 return [];
@@ -372,9 +391,9 @@ final class VictoriaMetricsAnalytics
 
     public static function escapePromRegex(string $value): string
     {
-        $regexEscaped = preg_replace('/([\\\\.^$*+?()\\[\\]{}|])/', '\\\\$1', str_replace(["\r", "\n"], '', $value)) ?? '';
+        $regexEscaped = preg_replace('/([\\\\.^$*+?()\\[\\]{}|])/', '\\\\$1', $value) ?? '';
 
-        return str_replace(['\\', '"'], ['\\\\', '\\"'], $regexEscaped);
+        return str_replace(['\\', '"', "\r", "\n"], ['\\\\', '\\"', '\\r', '\\n'], $regexEscaped);
     }
 
     /**
@@ -409,7 +428,7 @@ final class VictoriaMetricsAnalytics
             $m = $row['metric'];
             $out[] = [
                 'hostname' => $m['hostname'] ?? 'unknown',
-                'target' => $m['target'] ?? ($m['hostname'] ?? 'unknown'),
+                'target' => ($m['target'] ?? '') !== '' ? $m['target'] : ($m['hostname'] ?? 'unknown'),
                 'value' => round($row['value'], 3),
                 'unit' => $unit,
             ];
@@ -421,30 +440,64 @@ final class VictoriaMetricsAnalytics
 
     public static function resolveBaseUrl(): string
     {
-        $configuredUrl = trim((string) LibrenmsConfig::get('victoriametrics.url', ''));
+        $configuredUrl = rtrim(trim((string) LibrenmsConfig::get('victoriametrics.url', '')), '/');
         $host = trim((string) LibrenmsConfig::get('victoriametrics.host', ''));
 
-        if ($configuredUrl !== '' && ($configuredUrl !== 'http://127.0.0.1:8428' || $host === '')) {
-            if (! str_starts_with($configuredUrl, 'http://') && ! str_starts_with($configuredUrl, 'https://')) {
-                $configuredUrl = 'http://' . $configuredUrl;
-            }
-
-            return rtrim($configuredUrl, '/');
+        $normalizedUrl = $configuredUrl !== '' ? self::normalizeBaseUrl($configuredUrl) : '';
+        if ($configuredUrl !== '' && ($normalizedUrl !== 'http://127.0.0.1:8428' || $host === '')) {
+            return $normalizedUrl;
         }
 
         if ($host === '') {
             return 'http://127.0.0.1:8428';
         }
+
         $port = (int) LibrenmsConfig::get('victoriametrics.port', 8428);
-        $scheme = str_starts_with($host, 'http://') || str_starts_with($host, 'https://') ? '' : 'http://';
-        if ($scheme !== '' && filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false) {
-            return "http://[{$host}]:{$port}";
+        $hasScheme = preg_match('/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//', $host) === 1;
+
+        return self::normalizeBaseUrl($host, $hasScheme ? null : $port);
+    }
+
+    private static function normalizeBaseUrl(string $raw, ?int $defaultPort = null): string
+    {
+        $trimmed = trim($raw);
+        if ($trimmed === '') {
+            return '';
         }
-        $base = rtrim($scheme . $host, '/');
-        if ($scheme !== '' && ! str_contains($host, ':')) {
+
+        if (preg_match('/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//', $trimmed, $m) === 1) {
+            $scheme = strtolower($m[1]);
+            if ($scheme !== 'http' && $scheme !== 'https') {
+                return '';
+            }
+            $candidate = $trimmed;
+        } elseif (filter_var(trim($trimmed, '[]'), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false) {
+            $candidate = 'http://[' . trim($trimmed, '[]') . ']';
+        } else {
+            $candidate = 'http://' . $trimmed;
+        }
+
+        $parts = parse_url($candidate);
+        if (! is_array($parts) || ! isset($parts['scheme'], $parts['host'])) {
+            return '';
+        }
+        $scheme = strtolower($parts['scheme']);
+        if ($scheme !== 'http' && $scheme !== 'https') {
+            return '';
+        }
+
+        $host = $parts['host'];
+        if (str_contains($host, ':') && ! str_starts_with($host, '[')) {
+            $host = '[' . $host . ']';
+        }
+        $port = $parts['port'] ?? $defaultPort;
+        $path = rtrim((string) ($parts['path'] ?? ''), '/');
+
+        $base = $scheme . '://' . $host;
+        if ($port !== null && $port > 0 && $port <= 65535) {
             $base .= ':' . $port;
         }
 
-        return $base;
+        return $base . $path;
     }
 }

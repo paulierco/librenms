@@ -897,7 +897,7 @@ foreach ($ports as $port) {
         $port_activity_observed[] = [
             'port_id' => (int) $port_id,
             'device_id' => (int) $device['device_id'],
-            'oper_status' => (string) ($this_port['ifOperStatus'] ?? $port['ifOperStatus'] ?? 'down'),
+            'oper_status' => (string) ($this_port['ifOperStatus'] ?? 'unknown'),
             'has_traffic' => ((int) ($port['update']['ifInOctets_delta'] ?? 0) > 0) || ((int) ($port['update']['ifOutOctets_delta'] ?? 0) > 0),
         ];
     }

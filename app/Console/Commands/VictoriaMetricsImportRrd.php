@@ -22,6 +22,14 @@ use Symfony\Component\Process\Process;
 
 class VictoriaMetricsImportRrd extends LnmsCommand
 {
+    private const int MAX_BATCH_SIZE = 5000;
+
+    private const int MAX_BATCH_BYTES = 2_097_152;
+
+    private const int MAX_WRITE_ATTEMPTS = 3;
+
+    private const int HIGH_RES_SAFETY_MARGIN_SECONDS = 900; // 15m margin inside 48h 5m RRA
+
     protected $name = 'victoriametrics:import-rrd';
 
     protected $description = 'Backfill recent historical RRD data (read-only) into VictoriaMetrics for immediate graph coverage';
@@ -40,7 +48,7 @@ class VictoriaMetricsImportRrd extends LnmsCommand
     {
         $hours = max(1, (int) $this->option('hours'));
         $hostnameFilter = $this->option('hostname');
-        $batchSize = max(500, (int) $this->option('batch-size'));
+        $batchSize = max(1, min(self::MAX_BATCH_SIZE, (int) $this->option('batch-size')));
         $includeAll = (bool) $this->option('all');
         $dryRun = (bool) $this->option('dry-run');
 
@@ -48,13 +56,18 @@ class VictoriaMetricsImportRrd extends LnmsCommand
         $rrdtool = trim((string) LibrenmsConfig::get('rrdtool', 'rrdtool')) ?: 'rrdtool';
         $rrdcached = trim((string) LibrenmsConfig::get('rrdcached', ''));
         $remoteRrdcached = $rrdcached !== '' && ! str_starts_with($rrdcached, 'unix:');
-        $vmUrl = VictoriaMetricsAnalytics::resolveBaseUrl() . '/api/v2/write?precision=s';
+        $vmBaseUrl = VictoriaMetricsAnalytics::resolveBaseUrl();
+        if (! $dryRun && $vmBaseUrl === '') {
+            $this->error('VictoriaMetrics URL is not configured or invalid.');
+
+            return self::FAILURE;
+        }
+        $vmUrl = $vmBaseUrl . '/api/v2/write?precision=s';
         $vmToken = (string) LibrenmsConfig::get('victoriametrics.token', '');
         $timeout = max(5, (int) LibrenmsConfig::get('victoriametrics.timeout', 15));
 
-        $end = time();
-        $start = $end - ($hours * 3600);
-        $ranges = self::buildTieredRanges($start, $end);
+        $rangesBuiltAt = time();
+        $ranges = self::buildTieredRanges($rangesBuiltAt - ($hours * 3600), $rangesBuiltAt, self::HIGH_RES_SAFETY_MARGIN_SECONDS);
 
         $query = Device::query()->where('disabled', 0);
         if (is_string($hostnameFilter) && $hostnameFilter !== '') {
@@ -85,11 +98,13 @@ class VictoriaMetricsImportRrd extends LnmsCommand
         $errors = 0;
 
         $query->select(['device_id', 'hostname', 'os'])->chunkById(200, function ($devices) use (
+            $hours,
             $rrdDir,
             $rrdtool,
             $rrdcached,
             $remoteRrdcached,
-            $ranges,
+            &$ranges,
+            &$rangesBuiltAt,
             $includeAll,
             $batchSize,
             $dryRun,
@@ -102,9 +117,43 @@ class VictoriaMetricsImportRrd extends LnmsCommand
             &$batchesSent,
             &$errors,
         ): void {
+            $portFieldMap = [
+                'INOCTETS' => 'ifInOctets_rate',
+                'OUTOCTETS' => 'ifOutOctets_rate',
+                'INERRORS' => 'ifInErrors_rate',
+                'OUTERRORS' => 'ifOutErrors_rate',
+                'INDISCARDS' => 'ifInDiscards_rate',
+                'OUTDISCARDS' => 'ifOutDiscards_rate',
+                'INUCASTPKTS' => 'ifInUcastPkts_rate',
+                'OUTUCASTPKTS' => 'ifOutUcastPkts_rate',
+                'INNUCASTPKTS' => 'ifInNUcastPkts_rate',
+                'OUTNUCASTPKTS' => 'ifOutNUcastPkts_rate',
+                'INBROADCASTPKTS' => 'ifInBroadcastPkts_rate',
+                'OUTBROADCASTPKTS' => 'ifOutBroadcastPkts_rate',
+                'INMULTICASTPKTS' => 'ifInMulticastPkts_rate',
+                'OUTMULTICASTPKTS' => 'ifOutMulticastPkts_rate',
+                'INUNKNOWNPROTOS' => 'ifInUnknownProtos_rate',
+            ];
+
             foreach ($devices as $device) {
+                $now = time();
+                if ($now - $rangesBuiltAt >= 60) {
+                    $rangesBuiltAt = $now;
+                    $ranges = self::buildTieredRanges($now - ($hours * 3600), $now, self::HIGH_RES_SAFETY_MARGIN_SECONDS);
+                }
+
                 $host = (string) $device->hostname;
+                if (! self::isValidHostname($host)) {
+                    $errors++;
+                    $this->warn("Skipping invalid hostname for RRD import: {$host}");
+                    continue;
+                }
                 $hostPath = RrdPath::make($host);
+                if (! $this->isSafePath($rrdDir, $hostPath->relativePath(), $remoteRrdcached)) {
+                    $errors++;
+                    $this->warn("Skipping unsafe RRD path for hostname: {$host}");
+                    continue;
+                }
                 $hostDir = $rrdDir . '/' . $hostPath->relativePath();
                 if (! $remoteRrdcached && ! is_dir($hostDir)) {
                     continue;
@@ -160,15 +209,7 @@ class VictoriaMetricsImportRrd extends LnmsCommand
                     $ifNameTag = self::escapeTag(($port->ifName !== null && $port->ifName !== '') ? (string) $port->ifName : 'if' . $port->ifIndex);
                     foreach ($this->fetchRrdTiered($rrdtool, $rrdDir, $portRrd, $ranges, $rrdcached, $errors) as $row) {
                         $fields = [];
-                        $fieldMap = [
-                            'INOCTETS' => 'ifInOctets_rate',
-                            'OUTOCTETS' => 'ifOutOctets_rate',
-                            'INERRORS' => 'ifInErrors_rate',
-                            'OUTERRORS' => 'ifOutErrors_rate',
-                            'INDISCARDS' => 'ifInDiscards_rate',
-                            'OUTDISCARDS' => 'ifOutDiscards_rate',
-                        ];
-                        foreach ($fieldMap as $ds => $metricField) {
+                        foreach ($portFieldMap as $ds => $metricField) {
                             if (isset($row['values'][$ds]) && is_finite($row['values'][$ds])) {
                                 $fields[] = $metricField . '=' . self::formatNumber($row['values'][$ds]);
                             }
@@ -429,13 +470,14 @@ class VictoriaMetricsImportRrd extends LnmsCommand
      *
      * @return list<array{0: int, 1: int}>
      */
-    public static function buildTieredRanges(int $start, int $end): array
+    public static function buildTieredRanges(int $start, int $end, int $safetyMarginSeconds = 0): array
     {
         if ($end <= $start) {
             return [];
         }
 
-        $cutoffs = [$end - (14 * 86400), $end - (48 * 3600)];
+        $margin = max(0, $safetyMarginSeconds);
+        $cutoffs = [$end - (14 * 86400 - $margin), $end - (48 * 3600 - $margin)];
         $points = [$start];
         foreach ($cutoffs as $c) {
             if ($c > $start && $c < $end) {
@@ -457,13 +499,58 @@ class VictoriaMetricsImportRrd extends LnmsCommand
         return $ranges;
     }
 
+    public static function isValidHostname(string $host): bool
+    {
+        $trimmed = trim($host);
+
+        return $trimmed !== ''
+            && $trimmed !== '.'
+            && $trimmed !== '..'
+            && ! str_contains($trimmed, '/')
+            && ! str_contains($trimmed, '\\')
+            && ! str_contains($trimmed, "\0");
+    }
+
+    private function isSafePath(string $rrdDir, string $relativePath, bool $remoteRrdcached): bool
+    {
+        if ($relativePath === '' || str_contains($relativePath, "\0")) {
+            return false;
+        }
+        foreach (explode('/', str_replace('\\', '/', $relativePath)) as $segment) {
+            if ($segment === '.' || $segment === '..') {
+                return false;
+            }
+        }
+        if ($remoteRrdcached) {
+            return true;
+        }
+        $realBase = realpath($rrdDir);
+        if ($realBase === false) {
+            return false;
+        }
+        $candidate = $rrdDir . '/' . $relativePath;
+        if (! file_exists($candidate) && ! is_link($candidate)) {
+            return true;
+        }
+        $realCandidate = realpath($candidate);
+        if ($realCandidate === false) {
+            return false;
+        }
+
+        return $realCandidate === $realBase || str_starts_with($realCandidate, $realBase . DIRECTORY_SEPARATOR);
+    }
+
     private function rrdExists(string $rrdDir, RrdPath $path, bool $remoteRrdcached): bool
     {
+        $rel = $path->relativePath();
+        if (! $this->isSafePath($rrdDir, $rel, $remoteRrdcached)) {
+            return false;
+        }
         if ($remoteRrdcached) {
             return true;
         }
 
-        return is_file($rrdDir . '/' . $path->relativePath());
+        return is_file($rrdDir . '/' . $rel);
     }
 
     /**
@@ -483,42 +570,83 @@ class VictoriaMetricsImportRrd extends LnmsCommand
             return;
         }
 
-        $count = count($buffer);
-        $payload = implode("\n", $buffer);
+        $lines = $buffer;
         $buffer = [];
 
-        if ($dryRun) {
-            $pointsSent += $count;
-            $batchesSent++;
-
-            return;
+        // Split into byte-bounded chunks so payloads stay well under server limits
+        $chunks = [];
+        $chunk = [];
+        $bytes = 0;
+        foreach ($lines as $line) {
+            $lineBytes = strlen($line) + 1;
+            if ($chunk !== [] && ($bytes + $lineBytes) > self::MAX_BATCH_BYTES) {
+                $chunks[] = $chunk;
+                $chunk = [$line];
+                $bytes = $lineBytes;
+            } else {
+                $chunk[] = $line;
+                $bytes += $lineBytes;
+            }
         }
+        $chunks[] = $chunk;
 
-        $headers = ['Content-Type' => 'text/plain; charset=utf-8'];
-        if ($vmToken !== '') {
-            $headers['Authorization'] = 'Bearer ' . $vmToken;
-        }
+        foreach ($chunks as $chunkLines) {
+            $count = count($chunkLines);
+            $payload = implode("\n", $chunkLines);
 
-        $gz = function_exists('gzencode') ? gzencode($payload, 1) : false;
-        if ($gz !== false) {
-            $headers['Content-Encoding'] = 'gzip';
-            $body = $gz;
-        } else {
-            $body = $payload;
-        }
+            if ($dryRun) {
+                $pointsSent += $count;
+                $batchesSent++;
+                continue;
+            }
 
-        try {
-            $resp = Http::timeout($timeout)->withHeaders($headers)->withBody($body, 'text/plain')->post($vmUrl);
-            if ($resp->successful()) {
+            $headers = ['Content-Type' => 'text/plain; charset=utf-8'];
+            if ($vmToken !== '') {
+                $headers['Authorization'] = 'Bearer ' . $vmToken;
+            }
+
+            $gz = function_exists('gzencode') ? gzencode($payload, 1) : false;
+            if ($gz !== false) {
+                $headers['Content-Encoding'] = 'gzip';
+                $body = $gz;
+            } else {
+                $body = $payload;
+            }
+
+            $sent = false;
+            $lastError = '';
+            for ($attempt = 1; $attempt <= self::MAX_WRITE_ATTEMPTS; $attempt++) {
+                try {
+                    $resp = Http::timeout($timeout)
+                        ->withoutRedirecting()
+                        ->withHeaders($headers)
+                        ->withBody($body, 'text/plain')
+                        ->post($vmUrl);
+                    if ($resp->successful()) {
+                        $sent = true;
+                        break;
+                    }
+                    $status = $resp->status();
+                    $lastError = sprintf('HTTP %d: %s', $status, substr($resp->body(), 0, 200));
+                    if (($status !== 429 && $status < 500) || $attempt === self::MAX_WRITE_ATTEMPTS) {
+                        break;
+                    }
+                } catch (\Throwable $throwable) {
+                    $lastError = $throwable->getMessage();
+                    if ($attempt === self::MAX_WRITE_ATTEMPTS) {
+                        break;
+                    }
+                }
+                usleep(100_000 * $attempt);
+            }
+
+            if ($sent) {
                 $pointsSent += $count;
                 $batchesSent++;
             } else {
                 $errors++;
-                $this->warn(sprintf('VictoriaMetrics write failed (HTTP %d): %s', $resp->status(), substr($resp->body(), 0, 200)));
+                $this->warn(sprintf('VictoriaMetrics write failed (%d points dropped): %s', $count, $lastError));
             }
-        } catch (\Throwable $throwable) {
-            $errors++;
-            $this->warn('VictoriaMetrics write error: ' . $throwable->getMessage());
         }
     }
 
@@ -563,13 +691,23 @@ class VictoriaMetricsImportRrd extends LnmsCommand
         string $rrdcached,
         int &$errors,
     ): array {
+        $rel = $rrdPath->relativePath();
+        $remoteRrdcached = $rrdcached !== '' && ! str_starts_with($rrdcached, 'unix:');
+        if (! $this->isSafePath($rrdDir, $rel, $remoteRrdcached)) {
+            $errors++;
+            $this->warn("Skipping unsafe RRD path: {$rel}");
+
+            return [];
+        }
+
         $args = [$rrdtool, 'fetch'];
         if ($rrdcached !== '') {
             $args[] = '--daemon';
             $args[] = $rrdcached;
-            $args[] = $rrdPath->relativePath();
+            $args[] = str_starts_with($rel, '-') ? './' . $rel : $rel;
         } else {
-            $args[] = $rrdDir . '/' . $rrdPath->relativePath();
+            $full = $rrdDir . '/' . $rel;
+            $args[] = str_starts_with($full, '-') ? './' . $full : $full;
         }
         $args[] = 'AVERAGE';
         $args[] = '-s';
@@ -640,7 +778,9 @@ class VictoriaMetricsImportRrd extends LnmsCommand
 
     private static function escapeTag(string $val): string
     {
-        $clean = trim(str_replace(["\r", "\n"], ' ', $val));
+        $clean = str_replace(["\r", "\n"], ' ', $val);
+        $clean = preg_replace('/[\x00-\x1F\x7F]/', '', $clean) ?? '';
+        $clean = trim($clean);
         if ($clean === '') {
             return '_blank_';
         }

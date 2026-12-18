@@ -22,26 +22,42 @@ class FleetAnalyticsController extends Controller
         abort_if($user === null, 403);
         $this->authorize('viewAny', Port::class);
 
-        $tab = (string) $request->query('tab', 'mapper');
+        $queryString = static function (string $key, string $default) use ($request): string {
+            $value = $request->query($key, $default);
+
+            return is_string($value) ? $value : $default;
+        };
+
+        $tab = $queryString('tab', 'mapper');
         if (! in_array($tab, ['mapper', 'unused', 'reports', 'anomalies'], true)) {
             $tab = 'mapper';
         }
 
-        $query = trim((string) $request->query('q', ''));
-        $days = max(1, min(3650, (int) $request->query('days', '90')));
-        $window = VictoriaMetricsAnalytics::sanitizeWindow((string) $request->query('window', '24h'));
-        $reportType = (string) $request->query('report', 'top-traffic');
+        $query = trim($queryString('q', ''));
+        $rawDays = $request->query('days', '90');
+        $daysInt = (is_string($rawDays) || is_int($rawDays)) ? filter_var(trim((string) $rawDays), FILTER_VALIDATE_INT) : false;
+        $days = ($daysInt !== false && $daysInt >= 1) ? min(3650, $daysInt) : 90;
+
+        $window = VictoriaMetricsAnalytics::sanitizeWindow($queryString('window', '24h'));
+        $reportType = $queryString('report', 'top-traffic');
         if (! in_array($reportType, ['top-traffic', 'error-hotspots', 'worst-latency', 'packet-loss'], true)) {
             $reportType = 'top-traffic';
         }
 
-        $anomalyType = (string) $request->query('metric', 'traffic');
+        $anomalyType = $queryString('metric', 'traffic');
         if (! in_array($anomalyType, ['traffic', 'latency', 'cpu'], true)) {
             $anomalyType = 'traffic';
         }
-        $baseline = VictoriaMetricsAnalytics::sanitizeWindow((string) $request->query('baseline', '7d'));
-        $zThreshold = max(0.5, min(20.0, (float) $request->query('z', '3.0')));
-        $limit = max(1, min(200, (int) $request->query('limit', '50')));
+        $baseline = VictoriaMetricsAnalytics::sanitizeWindow($queryString('baseline', '7d'));
+
+        $rawZ = $request->query('z', '3.0');
+        $zTrimmed = (is_string($rawZ) || is_int($rawZ) || is_float($rawZ)) ? trim((string) $rawZ) : '';
+        $zVal = is_numeric($zTrimmed) ? (float) $zTrimmed : NAN;
+        $zThreshold = (is_finite($zVal) && $zVal > 0.0) ? max(0.5, min(20.0, $zVal)) : 3.0;
+
+        $rawLimit = $request->query('limit', '50');
+        $limitInt = (is_string($rawLimit) || is_int($rawLimit)) ? filter_var(trim((string) $rawLimit), FILTER_VALIDATE_INT) : false;
+        $limit = ($limitInt !== false && $limitInt >= 1) ? min(200, $limitInt) : 50;
 
         // Scope results to devices the authenticated user has permission to view
         $allowedDeviceIds = null;
@@ -104,6 +120,8 @@ class FleetAnalyticsController extends Controller
             : ($tab === 'anomalies' ? $anomalyMeta['status'] : 'ok');
 
         if ($request->query('format') === 'json') {
+            $httpStatus = ($status === 'error' && $backendError !== null) ? 503 : 200;
+
             return response()->json([
                 'tab' => $tab,
                 'status' => $status,
@@ -114,7 +132,7 @@ class FleetAnalyticsController extends Controller
                 'reports' => $reportRows,
                 'anomalies' => $anomalyRows,
                 'anomaly_meta' => $anomalyMeta,
-            ]);
+            ], $httpStatus);
         }
 
         return view('fleet-analytics.index', [

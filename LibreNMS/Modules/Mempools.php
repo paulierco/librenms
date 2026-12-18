@@ -40,6 +40,7 @@ use LibreNMS\Interfaces\Module;
 use LibreNMS\Interfaces\Polling\MempoolsPolling;
 use LibreNMS\Interfaces\RemovesMethodData;
 use LibreNMS\OS;
+use LibreNMS\Polling\NumericSnmp;
 use LibreNMS\RRD\RrdDefinition;
 use LibreNMS\Util\FastPoller;
 use LibreNMS\Util\Number;
@@ -120,8 +121,31 @@ class Mempools implements Module, RemovesMethodData
         $deviceMempools = $os->getDevice()->mempools;
         if (
             $deviceMempools->isNotEmpty()
-            && $deviceMempools->every(fn (Mempool $mempool): bool => $mempool->polling_method === PollingMethodType::Snmp
-                && ! in_array($mempool->mempool_class, ['buffers', 'cached', 'shared'], true))
+            && $deviceMempools->every(static function (Mempool $mempool): bool {
+                if ($mempool->polling_method !== PollingMethodType::Snmp) {
+                    return false;
+                }
+                if (in_array(strtolower((string) $mempool->mempool_class), ['buffers', 'cached', 'shared'], true)) {
+                    return false;
+                }
+
+                $uOid = trim((string) ($mempool->mempool_used_oid ?? ''));
+                $fOid = trim((string) ($mempool->mempool_free_oid ?? ''));
+                $tOid = trim((string) ($mempool->mempool_total_oid ?? ''));
+                $pOid = trim((string) ($mempool->mempool_perc_oid ?? ''));
+
+                foreach ([$uOid, $fOid, $tOid, $pOid] as $oid) {
+                    if ($oid !== '' && ! NumericSnmp::allNumeric([$oid])) {
+                        return false;
+                    }
+                }
+
+                if ($uOid === '' && $fOid === '' && $pOid === '') {
+                    return false;
+                }
+
+                return $tOid !== '' || (int) $mempool->mempool_total > 0 || ($uOid !== '' && $fOid !== '');
+            })
             && FastPoller::shouldSkipPhpMempools($os->getDeviceId())
         ) {
             Log::info('Skipping PHP mempools polling: freshly handled by librenms-fast-poller');

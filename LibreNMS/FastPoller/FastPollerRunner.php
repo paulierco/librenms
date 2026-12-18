@@ -11,11 +11,18 @@ use LibreNMS\Util\PortActivityTracker;
  */
 final class FastPollerRunner
 {
+    private const string UINT32_MOD = '4294967296';
+    private const string UINT32_MAX = '4294967295';
+    private const string UINT64_MOD = '18446744073709551616';
+
     private static bool $running = true;
 
-    public static function run(Config $cfg, bool $once = false): int
+    /**
+     * @param  array<int, mixed>  $pdoOptions
+     */
+    public static function run(Config $cfg, bool $once = false, array $pdoOptions = []): int
     {
-        $db = new Db((string) $cfg->get('database', 'url', ''), (string) $cfg->get('database', 'app_key', ''));
+        $db = new Db((string) $cfg->get('database', 'url', ''), (string) $cfg->get('database', 'app_key', ''), $pdoOptions);
         $pollerGroups = array_map(intval(...), (array) $cfg->get('general', 'poller_groups', []));
         $dryRun = (bool) $cfg->get('general', 'dry_run', false);
         $writeBack = (bool) $cfg->get('database', 'write_back_enabled', false);
@@ -62,20 +69,30 @@ final class FastPollerRunner
             }
             $tInv = microtime(true);
 
-            // Prune deleted/removed ports from $prevPortCounters so memory stays bounded
-            if ($prevPortCounters !== []) {
-                $activePortIds = [];
-                foreach ($devices as $dev) {
-                    foreach ($dev['ports'] as $p) {
-                        $activePortIds[$p['port_id']] = true;
-                    }
+            // Prune deleted/removed ports & hot-path state so memory stays bounded
+            $activePortIds = [];
+            $portSpeedById = [];
+            $activeDeviceIds = [];
+            $activeSensorIds = [];
+            foreach ($devices as $dev) {
+                $activeDeviceIds[(int) $dev['device_id']] = true;
+                foreach ($dev['ports'] as $p) {
+                    $pid = (int) $p['port_id'];
+                    $activePortIds[$pid] = true;
+                    $portSpeedById[$pid] = (int) ($p['speed_override'] ?? $p['ifSpeed'] ?? 0);
                 }
+                foreach ($dev['sensors'] ?? [] as $sn) {
+                    $activeSensorIds[(int) $sn['sensor_id']] = true;
+                }
+            }
+            if ($prevPortCounters !== []) {
                 foreach (array_keys($prevPortCounters) as $pid) {
                     if (! isset($activePortIds[$pid])) {
                         unset($prevPortCounters[$pid]);
                     }
                 }
             }
+            $hotPath->pruneState($activeDeviceIds, $activeSensorIds);
 
             $res = $poller->pollAll($devices, $cfg, static fn (): bool => ! self::$running);
 
@@ -167,64 +184,18 @@ final class FastPollerRunner
                         );
 
                         $nowTs = (int) ($res['ts'] ?? time());
-                        // Only check rate flush window once we actually have previous baselines
-                        $doRateFlush = $prevPortCounters !== [] && $hotPath->shouldFlushTelemetrySql($nowTs, $rateFlushInterval);
+                        // Only check rate flush window once we actually have previous baselines; defer advancing until flush succeeds
+                        $doRateFlush = $prevPortCounters !== [] && $hotPath->isTelemetrySqlFlushDue($nowTs, $rateFlushInterval);
                         $rateUpdates = [];
                         $trafficPids = [];
+                        $nextPortCounters = $prevPortCounters;
 
-                        $subtractUnsigned = static function (int|string $cur, int|string $prev): ?int {
-                            $cs = is_int($cur) ? (string) $cur : trim($cur);
-                            $ps = is_int($prev) ? (string) $prev : trim($prev);
-                            if (! ctype_digit($cs) || ! ctype_digit($ps)) {
-                                return null;
+                        foreach ($res['port_updates'] as $pu) {
+                            if (isset($pu['port_id'], $pu['speed']) && (int) $pu['speed'] > 0) {
+                                $portSpeedById[(int) $pu['port_id']] = (int) $pu['speed'];
                             }
-                            $cl = strlen($cs);
-                            $pl = strlen($ps);
-                            if ($cl < $pl || ($cl === $pl && strcmp($cs, $ps) < 0)) {
-                                return null; // counter wrapped or reset
-                            }
-                            if ($cs === $ps) {
-                                return 0;
-                            }
-                            // Exact arbitrary-precision decimal subtraction (no float rounding > 2^53)
-                            $diff = '';
-                            $borrow = 0;
-                            for ($i = 1; $i <= $cl; $i++) {
-                                $d1 = (int) $cs[$cl - $i];
-                                $d2 = $i <= $pl ? (int) $ps[$pl - $i] : 0;
-                                $sub = $d1 - $d2 - $borrow;
-                                if ($sub < 0) {
-                                    $sub += 10;
-                                    $borrow = 1;
-                                } else {
-                                    $borrow = 0;
-                                }
-                                $diff = $sub . $diff;
-                            }
-                            $diff = ltrim($diff, '0');
-                            if ($diff === '') {
-                                return 0;
-                            }
-                            // Reject deltas exceeding PHP_INT_MAX (impossible rate / counter glitch)
-                            $maxIntStr = (string) PHP_INT_MAX;
-                            if (strlen($diff) > strlen($maxIntStr) || (strlen($diff) === strlen($maxIntStr) && strcmp($diff, $maxIntStr) > 0)) {
-                                return null;
-                            }
+                        }
 
-                            return (int) $diff;
-                        };
-
-                        $calcDeltaRate = static function (int|string|null $c, int|string|null $p, int $dt) use ($subtractUnsigned): ?int {
-                            if ($c === null || $p === null || $dt <= 0) {
-                                return null;
-                            }
-                            $delta = $subtractUnsigned($c, $p);
-                            if ($delta === null) {
-                                return null;
-                            }
-
-                            return (int) round($delta / $dt);
-                        };
                         foreach ($res['port_counters'] ?? [] as $cur) {
                             $pid = $cur['port_id'];
                             if (isset($cur['device_id']) && isset($failedPortDevices[$cur['device_id']])) {
@@ -232,33 +203,41 @@ final class FastPollerRunner
                             }
                             $prev = $prevPortCounters[$pid] ?? null;
                             if ($prev !== null && $cur['ts'] > $prev['ts']) {
-                                $inDelta = $subtractUnsigned($cur['in_oct'], $prev['in_oct']);
-                                $outDelta = $subtractUnsigned($cur['out_oct'], $prev['out_oct']);
+                                $dt = $cur['ts'] - $prev['ts'];
+                                $ifSpeed = (int) ($cur['ifSpeed'] ?? $portSpeedById[$pid] ?? 0);
+                                $maxOctetRate = self::maxOctetRateForSpeed($ifSpeed);
+                                $maxPktRate = self::maxPktRateForSpeed($ifSpeed);
+                                $maxErrRate = min($maxPktRate, 10_000_000);
+
+                                $inRate = self::calculateCounterRate($cur['in_oct'], $prev['in_oct'], $dt, 64, $maxOctetRate);
+                                $outRate = self::calculateCounterRate($cur['out_oct'], $prev['out_oct'], $dt, 64, $maxOctetRate);
+                                $inDelta = self::subtractCounter($cur['in_oct'], $prev['in_oct'], 64, $dt, $maxOctetRate);
+                                $outDelta = self::subtractCounter($cur['out_oct'], $prev['out_oct'], 64, $dt, $maxOctetRate);
                                 // Track traffic every cycle independent of SQL rate_flush_interval_secs
                                 if (($inDelta !== null && $inDelta > 0) || ($outDelta !== null && $outDelta > 0)) {
                                     $trafficPids[$pid] = true;
                                 }
-                                if ($doRateFlush) {
-                                    $dt = $cur['ts'] - $prev['ts'];
-                                    $inRate = $calcDeltaRate($cur['in_oct'], $prev['in_oct'], $dt);
-                                    $outRate = $calcDeltaRate($cur['out_oct'], $prev['out_oct'], $dt);
-                                    if ($inRate !== null && $outRate !== null) {
-                                        $rateUpdates[] = [
-                                            'port_id' => $pid,
-                                            'in_oct_rate' => $inRate,
-                                            'out_oct_rate' => $outRate,
-                                            'in_pkt_rate' => $calcDeltaRate($cur['in_pkt'], $prev['in_pkt'], $dt),
-                                            'out_pkt_rate' => $calcDeltaRate($cur['out_pkt'], $prev['out_pkt'], $dt),
-                                            'in_err_rate' => $calcDeltaRate($cur['in_err'], $prev['in_err'], $dt),
-                                            'out_err_rate' => $calcDeltaRate($cur['out_err'], $prev['out_err'], $dt),
-                                        ];
-                                    }
+                                if ($doRateFlush && $inRate !== null && $outRate !== null) {
+                                    $rateUpdates[] = [
+                                        'port_id' => $pid,
+                                        'in_oct_rate' => $inRate,
+                                        'out_oct_rate' => $outRate,
+                                        'in_pkt_rate' => self::calculateCounterRate($cur['in_pkt'], $prev['in_pkt'], $dt, 64, $maxPktRate),
+                                        'out_pkt_rate' => self::calculateCounterRate($cur['out_pkt'], $prev['out_pkt'], $dt, 64, $maxPktRate),
+                                        'in_err_rate' => self::calculateCounterRate($cur['in_err'], $prev['in_err'], $dt, 32, $maxErrRate),
+                                        'out_err_rate' => self::calculateCounterRate($cur['out_err'], $prev['out_err'], $dt, 32, $maxErrRate),
+                                    ];
                                 }
                             }
-                            $prevPortCounters[$pid] = $cur;
+                            $nextPortCounters[$pid] = $cur;
                         }
                         if ($rateUpdates !== []) {
                             $dbWritten += $db->flushPortRateUpdates($rateUpdates, $batchSize);
+                        }
+                        // Commit baselines and flush timestamp ONLY after flushPortRateUpdates() succeeds
+                        $prevPortCounters = $nextPortCounters;
+                        if ($doRateFlush) {
+                            $hotPath->markTelemetrySqlFlushed($nowTs);
                         }
 
                         // Change-only port_activity tracking (zero steady-state SQL writes)
@@ -269,13 +248,20 @@ final class FastPollerRunner
                                 $activityObs[] = [
                                     'port_id' => $pid,
                                     'device_id' => (int) $pc['device_id'],
-                                    'oper_status' => (string) ($pc['oper_status'] ?? 'down'),
+                                    'oper_status' => (string) ($pc['oper_status'] ?? 'unknown'),
                                     'has_traffic' => isset($trafficPids[$pid]),
                                 ];
                             }
                         }
                         if ($activityObs !== []) {
-                            PortActivityTracker::flushBatchActivity($activityObs, $nowTs);
+                            try {
+                                $actWritten = PortActivityTracker::flushBatchActivity($activityObs, $nowTs);
+                                if ($actWritten < 0) {
+                                    fwrite(STDERR, "WARN port_activity flush returned unexpected count: {$actWritten}\n");
+                                }
+                            } catch (\Throwable $actErr) {
+                                fwrite(STDERR, 'WARN port_activity flush failed: ' . $actErr->getMessage() . "\n");
+                            }
                         }
                     } catch (\Throwable $e) {
                         $dbOk = false;
@@ -391,5 +377,189 @@ final class FastPollerRunner
         }
 
         return ! ($writeBack && ! $hasTimeSeriesSink);
+    }
+
+    /**
+     * Exact unsigned counter delta with 32-bit / 64-bit wraparound handling and optional rate-ceiling suppression.
+     */
+    public static function subtractCounter(
+        int|string $cur,
+        int|string $prev,
+        int $bitWidth = 64,
+        int $dt = 0,
+        ?int $maxRatePerSec = null,
+    ): ?int {
+        $cs = self::normalizeUintString($cur);
+        $ps = self::normalizeUintString($prev);
+        if ($cs === null || $ps === null) {
+            return null;
+        }
+        $cmp = self::cmpUint($cs, $ps);
+        if ($cmp === 0) {
+            return 0;
+        }
+        if ($cmp > 0) {
+            $diff = self::subUint($cs, $ps);
+        } else {
+            // Wraparound: use 2^32 for 32-bit counters (unless values exceeded UINT32_MAX), else 2^64
+            $use32 = $bitWidth === 32
+                && self::cmpUint($cs, self::UINT32_MAX) <= 0
+                && self::cmpUint($ps, self::UINT32_MAX) <= 0;
+            $mod = $use32 ? self::UINT32_MOD : self::UINT64_MOD;
+            $diff = self::subUint(self::addUint($cs, $mod), $ps);
+        }
+
+        if (self::cmpUint($diff, (string) PHP_INT_MAX) > 0) {
+            return null;
+        }
+        $delta = (int) $diff;
+        if ($maxRatePerSec !== null && $dt > 0) {
+            $rate = self::roundedIntDiv($delta, $dt);
+            if ($rate > $maxRatePerSec) {
+                return null;
+            }
+        } elseif ($cmp < 0) {
+            // Without an explicit ceiling or dt, reject wraps exceeding half the counter range (likely reset)
+            $use32 = $bitWidth === 32
+                && self::cmpUint($cs, self::UINT32_MAX) <= 0
+                && self::cmpUint($ps, self::UINT32_MAX) <= 0;
+            if ($use32 && $delta > 2_147_483_648) {
+                return null;
+            }
+            if (! $use32) {
+                return null;
+            }
+        }
+
+        return $delta;
+    }
+
+    /**
+     * Calculate rounded unsigned per-second rate with 32-bit/64-bit wraparound and overflow-safe bounds checks.
+     */
+    public static function calculateCounterRate(
+        int|string|null $cur,
+        int|string|null $prev,
+        int $dt,
+        int $bitWidth = 64,
+        ?int $maxRatePerSec = null,
+    ): ?int {
+        if ($cur === null || $prev === null || $dt <= 0) {
+            return null;
+        }
+        $delta = self::subtractCounter($cur, $prev, $bitWidth, $dt, $maxRatePerSec);
+        if ($delta === null) {
+            return null;
+        }
+
+        $rate = self::roundedIntDiv($delta, $dt);
+        if ($maxRatePerSec !== null && $rate > $maxRatePerSec) {
+            return null;
+        }
+
+        return $rate;
+    }
+
+    private static function roundedIntDiv(int $num, int $den): int
+    {
+        $q = intdiv($num, $den);
+        $r = $num % $den;
+
+        return ($r >= $den - $r && $q < PHP_INT_MAX) ? $q + 1 : $q;
+    }
+
+    private static function maxOctetRateForSpeed(int $ifSpeedBps): int
+    {
+        if ($ifSpeedBps <= 0) {
+            return 1_000_000_000_000; // 1 TB/s (8 Tbps) fallback ceiling
+        }
+        $ceiling = ceil(($ifSpeedBps / 8.0) * 2.0);
+        if (! is_finite($ceiling) || $ceiling >= 9_223_372_036_854_775_808.0) {
+            return PHP_INT_MAX;
+        }
+
+        return max(125_000, (int) $ceiling);
+    }
+
+    private static function maxPktRateForSpeed(int $ifSpeedBps): int
+    {
+        if ($ifSpeedBps <= 0) {
+            return 10_000_000_000; // 10 Bpps fallback ceiling
+        }
+        $ceiling = ceil(($ifSpeedBps / 512.0) * 2.0);
+        if (! is_finite($ceiling) || $ceiling >= 9_223_372_036_854_775_808.0) {
+            return PHP_INT_MAX;
+        }
+
+        return max(2_000, (int) $ceiling);
+    }
+
+    private static function normalizeUintString(int|string $v): ?string
+    {
+        if (is_int($v)) {
+            return $v >= 0 ? (string) $v : null;
+        }
+        $s = trim($v);
+        if (! ctype_digit($s)) {
+            return null;
+        }
+
+        return ltrim($s, '0') ?: '0';
+    }
+
+    private static function cmpUint(string $a, string $b): int
+    {
+        $a = ltrim($a, '0') ?: '0';
+        $b = ltrim($b, '0') ?: '0';
+        $la = strlen($a);
+        $lb = strlen($b);
+        if ($la !== $lb) {
+            return $la <=> $lb;
+        }
+
+        return strcmp($a, $b);
+    }
+
+    private static function addUint(string $a, string $b): string
+    {
+        $la = strlen($a);
+        $lb = strlen($b);
+        $max = max($la, $lb);
+        $carry = 0;
+        $out = '';
+        for ($i = 1; $i <= $max; $i++) {
+            $da = $i <= $la ? (int) $a[$la - $i] : 0;
+            $db = $i <= $lb ? (int) $b[$lb - $i] : 0;
+            $sum = $da + $db + $carry;
+            $out = ($sum % 10) . $out;
+            $carry = intdiv($sum, 10);
+        }
+        if ($carry > 0) {
+            $out = $carry . $out;
+        }
+
+        return ltrim($out, '0') ?: '0';
+    }
+
+    private static function subUint(string $a, string $b): string
+    {
+        $la = strlen($a);
+        $lb = strlen($b);
+        $diff = '';
+        $borrow = 0;
+        for ($i = 1; $i <= $la; $i++) {
+            $d1 = (int) $a[$la - $i];
+            $d2 = $i <= $lb ? (int) $b[$lb - $i] : 0;
+            $sub = $d1 - $d2 - $borrow;
+            if ($sub < 0) {
+                $sub += 10;
+                $borrow = 1;
+            } else {
+                $borrow = 0;
+            }
+            $diff = $sub . $diff;
+        }
+
+        return ltrim($diff, '0') ?: '0';
     }
 }

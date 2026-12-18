@@ -139,4 +139,31 @@ final class ModuleThrottleTest extends TestCase
         $this->assertTrue(ModuleThrottle::producesGraphs('applications'));
         $this->assertTrue(ModuleThrottle::producesGraphs('sensors'));
     }
+
+    public function test_record_polled_accepts_float_timestamp_for_subsecond_refresh_ordering(): void
+    {
+        LibrenmsConfig::set('poller_module_throttle.enable', true);
+        LibrenmsConfig::set('poller_module_throttle.intervals', ['fdb-table' => 900]);
+
+        /** @var array<string, array<string, string>> $store */
+        $store = [];
+        ModuleThrottle::setTestHooks(
+            static function (string $k, string $f) use (&$store): mixed {
+                return $store[$k][$f] ?? null;
+            },
+            static function (string $k, string $f, string $v, int $ttl) use (&$store): void {
+                $store[$k][$f] = $v;
+            },
+        );
+
+        // Module started at t=1000.250000 and completed after a force refresh triggered at t=1001
+        ModuleThrottle::triggerDeviceRefresh(99, 1001);
+        ModuleThrottle::recordPolled(99, 'fdb-table', 1000.25);
+        $this->assertSame('1000.250000', $store['librenms:module_throttle:device:99:fdb-table']['ts']);
+        $this->assertFalse(ModuleThrottle::shouldSkip(99, 'fdb-table', false, 1100));
+
+        // Next poll started at t=1001.500000 (> force_ts 1001) resumes throttling
+        ModuleThrottle::recordPolled(99, 'fdb-table', 1001.5);
+        $this->assertTrue(ModuleThrottle::shouldSkip(99, 'fdb-table', false, 1100));
+    }
 }

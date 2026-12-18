@@ -13,6 +13,10 @@ namespace LibreNMS\Util;
  */
 final class VictoriaMetricsAnomalyDetector
 {
+    public const int MIN_BASELINE_SAMPLES = 12;
+
+    public const int MIN_WINDOW_SECONDS = 3600;
+
     private static ?string $lastError = null;
 
     /** @var array{status: string, current_series: int, evaluated_series: int, missing_baseline_series: int} */
@@ -42,15 +46,20 @@ final class VictoriaMetricsAnomalyDetector
 
     public static function computeZScore(float $current, float $mean, float $stddev): float
     {
-        if ($stddev <= 0.000001) {
+        if (! is_finite($current) || ! is_finite($mean) || ! is_finite($stddev) || $stddev <= 0.000001) {
             return 0.0;
         }
 
-        return ($current - $mean) / $stddev;
+        $z = ($current - $mean) / $stddev;
+
+        return is_finite($z) ? $z : 0.0;
     }
 
     public static function classifyDirection(float $zScore, float $threshold = 3.0): string
     {
+        if (! is_finite($zScore) || ! is_finite($threshold)) {
+            return 'normal';
+        }
         $t = max(0.5, $threshold);
         if ($zScore >= $t) {
             return 'spike';
@@ -240,9 +249,14 @@ final class VictoriaMetricsAnomalyDetector
         bool $compositeCpuKey = false,
     ): array {
         self::$lastError = null;
-        $z = max(0.5, $zThreshold);
+        $z = is_finite($zThreshold) ? max(0.5, $zThreshold) : 3.0;
         $k = max(1, min(500, $limit));
+        $winSecs = VictoriaMetricsAnalytics::windowToSeconds($window) ?? 604800;
+        if ($winSecs < self::MIN_WINDOW_SECONDS) {
+            $window = '1h';
+        }
         $step = self::baselineSubqueryStep($window);
+        $evalTs = time();
         $empty = [
             'anomalies' => [],
             'current_series' => 0,
@@ -250,7 +264,7 @@ final class VictoriaMetricsAnomalyDetector
             'missing_baseline_series' => 0,
         ];
 
-        $currentRows = VictoriaMetricsAnalytics::runInstantQuery($currentExpr);
+        $currentRows = VictoriaMetricsAnalytics::runInstantQuery($currentExpr, $evalTs);
         $err1 = VictoriaMetricsAnalytics::lastError();
         if ($err1 !== null) {
             self::$lastError = $err1;
@@ -261,8 +275,23 @@ final class VictoriaMetricsAnomalyDetector
             return $empty;
         }
 
+        // Deduplicate current rows by canonical series key (avoids double rows when legacy + canonical metrics coexist)
+        $dedupedCurrent = [];
+        foreach ($currentRows as $row) {
+            if (! is_finite($row['value'])) {
+                continue;
+            }
+            [$host, $entity, $key] = self::extractKey($row['metric'], $entityKeys, $compositeCpuKey);
+            if (! isset($dedupedCurrent[$key]) || $row['value'] > $dedupedCurrent[$key]['value']) {
+                $dedupedCurrent[$key] = ['host' => $host, 'entity' => $entity, 'value' => $row['value']];
+            }
+        }
+        if ($dedupedCurrent === []) {
+            return $empty;
+        }
+
         // Shift baseline window by 10m so a live anomaly never contaminates its own baseline mean/stddev
-        $meanRows = VictoriaMetricsAnalytics::runInstantQuery(sprintf('avg_over_time((%s)[%s:%s] offset 10m)', $currentExpr, $window, $step));
+        $meanRows = VictoriaMetricsAnalytics::runInstantQuery(sprintf('avg_over_time((%s)[%s:%s] offset 10m)', $currentExpr, $window, $step), $evalTs);
         $err2 = VictoriaMetricsAnalytics::lastError();
         if ($err2 !== null) {
             self::$lastError = $err2;
@@ -270,7 +299,7 @@ final class VictoriaMetricsAnomalyDetector
             return $empty;
         }
 
-        $stdRows = VictoriaMetricsAnalytics::runInstantQuery(sprintf('stddev_over_time((%s)[%s:%s] offset 10m)', $currentExpr, $window, $step));
+        $stdRows = VictoriaMetricsAnalytics::runInstantQuery(sprintf('stddev_over_time((%s)[%s:%s] offset 10m)', $currentExpr, $window, $step), $evalTs);
         $err3 = VictoriaMetricsAnalytics::lastError();
         if ($err3 !== null) {
             self::$lastError = $err3;
@@ -278,15 +307,29 @@ final class VictoriaMetricsAnomalyDetector
             return $empty;
         }
 
+        $countRows = VictoriaMetricsAnalytics::runInstantQuery(sprintf('count_over_time((%s)[%s:%s] offset 10m)', $currentExpr, $window, $step), $evalTs);
+        $err4 = VictoriaMetricsAnalytics::lastError();
+        if ($err4 !== null) {
+            self::$lastError = $err4;
+
+            return $empty;
+        }
+
         $meanMap = self::indexBySeriesKey($meanRows, $entityKeys, $compositeCpuKey);
         $stdMap = self::indexBySeriesKey($stdRows, $entityKeys, $compositeCpuKey);
+        $countMap = self::indexBySeriesKey($countRows, $entityKeys, $compositeCpuKey);
 
         $anomalies = [];
         $evaluatedSeries = 0;
         $missingBaseline = 0;
-        foreach ($currentRows as $row) {
-            [$host, $entity, $key] = self::extractKey($row['metric'], $entityKeys, $compositeCpuKey);
-            if (! isset($meanMap[$key], $stdMap[$key])) {
+        foreach ($dedupedCurrent as $key => $cur) {
+            if (
+                ! isset($meanMap[$key], $stdMap[$key], $countMap[$key])
+                || ! is_finite($meanMap[$key])
+                || ! is_finite($stdMap[$key])
+                || ! is_finite($countMap[$key])
+                || $countMap[$key] < self::MIN_BASELINE_SAMPLES
+            ) {
                 $missingBaseline++;
                 continue;
             }
@@ -294,7 +337,7 @@ final class VictoriaMetricsAnomalyDetector
 
             $mean = $meanMap[$key];
             $stddev = max($minStddevFloor, $stdMap[$key]);
-            $zScore = self::computeZScore($row['value'], $mean, $stddev);
+            $zScore = self::computeZScore($cur['value'], $mean, $stddev);
             $dir = self::classifyDirection($zScore, $z);
 
             if ($dir === 'normal') {
@@ -302,9 +345,9 @@ final class VictoriaMetricsAnomalyDetector
             }
 
             $anomalies[] = [
-                'hostname' => $host,
-                'entity' => $entity,
-                'current' => round($row['value'], 2),
+                'hostname' => $cur['host'],
+                'entity' => $cur['entity'],
+                'current' => round($cur['value'], 2),
                 'baseline_avg' => round($mean, 2),
                 'z_score' => round($zScore, 2),
                 'direction' => $dir,
@@ -316,26 +359,36 @@ final class VictoriaMetricsAnomalyDetector
 
         return [
             'anomalies' => array_slice($anomalies, 0, $k),
-            'current_series' => count($currentRows),
+            'current_series' => count($dedupedCurrent),
             'evaluated_series' => $evaluatedSeries,
             'missing_baseline_series' => $missingBaseline,
         ];
     }
 
     /**
-     * Choose a bounded subquery resolution step so long baselines (7d/30d/90d) never OOM VictoriaMetrics.
+     * Choose a bounded subquery resolution step so long baselines (7d/30d/90d) never OOM VictoriaMetrics,
+     * while guaranteeing step <= window / MIN_BASELINE_SAMPLES.
      */
     public static function baselineSubqueryStep(string $window): string
     {
         $secs = VictoriaMetricsAnalytics::windowToSeconds($window) ?? 604800;
+        $maxStepSecs = max(60, intdiv($secs, self::MIN_BASELINE_SAMPLES));
         if ($secs <= 86400) {
-            return '10m';
-        }
-        if ($secs <= 7 * 86400) {
-            return '30m';
+            $stepSecs = min(600, $maxStepSecs);
+        } elseif ($secs <= 7 * 86400) {
+            $stepSecs = min(1800, $maxStepSecs);
+        } else {
+            $stepSecs = min(3600, $maxStepSecs);
         }
 
-        return '1h';
+        if ($stepSecs >= 3600 && $stepSecs % 3600 === 0) {
+            return intdiv($stepSecs, 3600) . 'h';
+        }
+        if ($stepSecs >= 60) {
+            return max(1, intdiv($stepSecs, 60)) . 'm';
+        }
+
+        return $stepSecs . 's';
     }
 
     /**
@@ -364,11 +417,6 @@ final class VictoriaMetricsAnomalyDetector
         $host = $metric['hostname'] ?? 'unknown';
 
         if ($compositeCpuKey) {
-            if (isset($metric['processor_id']) && $metric['processor_id'] !== '') {
-                $entity = $metric['processor_descr'] ?? ('cpu#' . $metric['processor_id']);
-
-                return [$host, $entity, $host . '|id:' . $metric['processor_id']];
-            }
             $pType = $metric['processor_type'] ?? ($metric['type'] ?? '');
             $pIdx = $metric['processor_index'] ?? ($metric['index'] ?? '');
             if ($pType !== '' || $pIdx !== '') {
@@ -376,6 +424,11 @@ final class VictoriaMetricsAnomalyDetector
                 $entity = $metric['processor_descr'] ?? $comp;
 
                 return [$host, $entity, $host . '|' . $comp];
+            }
+            if (isset($metric['processor_id']) && $metric['processor_id'] !== '') {
+                $entity = $metric['processor_descr'] ?? ('cpu#' . $metric['processor_id']);
+
+                return [$host, $entity, $host . '|id:' . $metric['processor_id']];
             }
         }
 

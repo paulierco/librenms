@@ -40,6 +40,8 @@ LUA;
 
     private float $lastReconnectAttempt = 0.0;
 
+    private bool $preferDistributed;
+
     public function __construct(
         private readonly string $prefix = 'librenms:dispatcher:',
         private readonly string $ownerId = '',
@@ -47,6 +49,7 @@ LUA;
         private readonly ?string $connectionName = null,
         private readonly bool $requireDistributed = false,
     ) {
+        $this->preferDistributed = $this->redis instanceof Connection || $this->requireDistributed;
     }
 
     /**
@@ -70,9 +73,14 @@ LUA;
         }
     }
 
+    public function shouldReconnect(): bool
+    {
+        return $this->preferDistributed && ! $this->redis instanceof Connection;
+    }
+
     public function reconnect(float $minIntervalSeconds = 10.0): bool
     {
-        if (! $this->requireDistributed && ! $this->redis instanceof Connection) {
+        if (! $this->preferDistributed) {
             return false;
         }
 
@@ -127,7 +135,7 @@ LUA;
             return 'enabled';
         }
 
-        return $this->requireDistributed ? 'unavailable' : 'local';
+        return $this->preferDistributed ? 'unavailable' : 'local';
     }
 
     public function ownerId(): string
@@ -161,7 +169,7 @@ LUA;
 
                 return $ok ? self::STATUS_ACQUIRED : self::STATUS_BUSY;
             } catch (\Throwable) {
-                if ($this->requireDistributed) {
+                if ($this->preferDistributed) {
                     $this->redis = null;
                 }
 
@@ -169,7 +177,7 @@ LUA;
             }
         }
 
-        if ($this->requireDistributed) {
+        if ($this->preferDistributed) {
             return self::STATUS_UNAVAILABLE;
         }
 
@@ -218,8 +226,16 @@ LUA;
 
                 return (int) $res === 1;
             } catch (\Throwable) {
+                if ($this->preferDistributed) {
+                    $this->redis = null;
+                }
+
                 return false;
             }
+        }
+
+        if ($this->preferDistributed) {
+            return false;
         }
 
         $now = microtime(true);
@@ -244,8 +260,16 @@ LUA;
 
                 return (int) $res === 1;
             } catch (\Throwable) {
+                if ($this->preferDistributed) {
+                    $this->redis = null;
+                }
+
                 return false;
             }
+        }
+
+        if ($this->preferDistributed) {
+            return false;
         }
 
         $existing = $this->localLocks[$key] ?? null;
@@ -268,8 +292,16 @@ LUA;
 
                 return is_string($val) && $val === $this->ownerId();
             } catch (\Throwable) {
+                if ($this->preferDistributed) {
+                    $this->redis = null;
+                }
+
                 return false;
             }
+        }
+
+        if ($this->preferDistributed) {
+            return false;
         }
 
         $existing = $this->localLocks[$key] ?? null;

@@ -262,10 +262,14 @@ class NetSnmpOptions
                 }
             } elseif ($prefix === '-m') {
                 $rawMibs = $this->consumeMibOptionValue($suffix, $arguments, $i);
-                $options->mibs = $rawMibs === '' ? [] : Mib::parseCliInput($rawMibs, $options->mibs);
+                if ($rawMibs !== null) {
+                    $options->mibs = $rawMibs === '' ? [] : Mib::parseCliInput($rawMibs, $options->mibs);
+                }
             } elseif ($prefix === '-M') {
                 $rawDirs = $this->consumeMibOptionValue($suffix, $arguments, $i);
-                $options->mibDirs = $rawDirs === '' ? [] : Mib::parseCliInput($rawDirs, $options->mibDirs);
+                if ($rawDirs !== null) {
+                    $options->mibDirs = $rawDirs === '' ? [] : Mib::parseCliInput($rawDirs, $options->mibDirs);
+                }
             }
         }
 
@@ -275,10 +279,16 @@ class NetSnmpOptions
     /**
      * @param  string[]  $args
      */
-    private function consumeMibOptionValue(string $suffix, array $args, int &$i): string
+    private function consumeMibOptionValue(string $suffix, array $args, int &$i): ?string
     {
-        $useNext = $suffix === '' && isset($args[$i + 1]) && is_string($args[$i + 1]);
+        if ($suffix !== '') {
+            return $suffix;
+        }
 
-        return $useNext ? $args[++$i] : $suffix;
+        if (isset($args[$i + 1]) && is_string($args[$i + 1])) {
+            return $args[++$i];
+        }
+
+        return null;
     }
 }

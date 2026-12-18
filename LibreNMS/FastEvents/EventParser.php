@@ -105,7 +105,7 @@ final class EventParser
 
         // RFC 5424: VERSION SP TIMESTAMP SP HOSTNAME SP APP-NAME SP PROCID SP MSGID SP SD SP MSG
         // Supports one or more [SD-ID k="v"] elements or "-"
-        if (preg_match('/^1\s+\S+\s+\S+\s+(\S+)\s+\S+\s+\S+\s+(?:(?:\[(?:\\\\.|[^\]])*\])+|-)\s*(.*)$/s', $text, $m5424) === 1) {
+        if (preg_match('/^1\s+\S+\s+\S+\s+(\S+)\s+\S+\s+\S+\s+(?:(?:\[(?:\\\\.|[^\]\\\\])*+\])++|-)\s*(.*)$/s', $text, $m5424) === 1) {
             $program = $m5424[1] !== '-' ? $m5424[1] : 'syslog';
             $message = trim($m5424[2]);
         } elseif (preg_match('/^(?:[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+)?(?:\S+\s+)?([A-Za-z0-9_.\/%-]+)(?:\[\d+\])?:\s*(.*)$/s', $text, $m3164) === 1) {
@@ -146,7 +146,7 @@ final class EventParser
 
         $seqEnd = $top[1] + $top[2];
         $vTlv = Ber::decTlv($raw, $top[1], $seqEnd);
-        if ($vTlv === null || $vTlv[0] !== Ber::TAG_INT || Ber::decInt($raw, $vTlv[1], $vTlv[2]) !== 1) {
+        if ($vTlv === null || $vTlv[0] !== Ber::TAG_INT || $vTlv[2] !== 1 || Ber::decInt($raw, $vTlv[1], $vTlv[2]) !== 1) {
             return null; // Only SNMPv2c (version=1)
         }
 

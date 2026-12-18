@@ -20,6 +20,7 @@ return new class extends Migration
                 $table->unsignedInteger('last_traffic_at')->nullable()->index();
                 $table->unsignedInteger('state_changes')->default(0);
                 $table->unsignedInteger('updated_at');
+                $table->index('updated_at', 'port_activity_updated_at_index');
             });
         }
 
@@ -29,7 +30,7 @@ return new class extends Migration
                 $table->unsignedInteger('device_id');
                 $table->unsignedInteger('port_id');
                 $table->string('mac_address', 17);
-                $table->unsignedSmallInteger('vlan_id')->default(0);
+                $table->unsignedInteger('vlan_id')->default(0);
                 $table->unsignedInteger('first_seen_at');
                 $table->unsignedInteger('last_seen_at')->index();
                 $table->boolean('active')->default(true);

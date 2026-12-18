@@ -108,4 +108,37 @@ final class FastEventsParserTest extends TestCase
         $this->assertTrue(AsyncEventReceiver::isUsableSecondaryIp('10.10.1.5'));
         $this->assertTrue(AsyncEventReceiver::isUsableSecondaryIp('2001:db8::5'));
     }
+
+    public function test_rfc5424_redos_resistance_and_escaped_sd_elements(): void
+    {
+        $t0 = microtime(true);
+        $evil = '1 - - - - - [' . str_repeat('\\', 40);
+        $parsedEvil = EventParser::parseSyslog($evil, '192.0.2.50');
+        $elapsed = microtime(true) - $t0;
+
+        $this->assertSame(PREG_NO_ERROR, preg_last_error());
+        $this->assertLessThan(0.25, $elapsed);
+        $this->assertSame('syslog', $parsedEvil['program']);
+
+        $escaped = '<190>1 2026-12-17T21:00:00Z sw01 netconf 42 - [meta a="x\\"y\\\\z" b="ok"][extra c="v\\]w"] %LINK-3-UPDOWN: Port Gi0/1 up';
+        $parsedEsc = EventParser::parseSyslog($escaped, '192.0.2.50');
+        $this->assertSame(PREG_NO_ERROR, preg_last_error());
+        $this->assertSame('netconf', $parsedEsc['program']);
+        $this->assertSame('%LINK-3-UPDOWN: Port Gi0/1 up', $parsedEsc['message']);
+        $this->assertSame(['ports'], $parsedEsc['trigger_modules']);
+    }
+
+    public function test_parse_snmpv2c_rejects_overlong_version_integer(): void
+    {
+        $vb = Ber::encTlv(Ber::TAG_SEQ, Ber::encOid(EventParser::OID_SNMP_TRAP_OID) . Ber::encOid('.1.3.6.1.6.3.1.1.5.3'));
+        $pdu = Ber::encTlv(EventParser::PDU_TRAP_V2, Ber::encInt(1) . Ber::encInt(0) . Ber::encInt(0) . Ber::encTlv(Ber::TAG_SEQ, $vb));
+
+        // Non-minimal 2-byte version=1
+        $pkt2 = Ber::encTlv(Ber::TAG_SEQ, "\x02\x02\x00\x01" . Ber::encTlv(Ber::TAG_OCTET, 'public') . $pdu);
+        $this->assertNull(EventParser::parseSnmpTrap($pkt2, '192.0.2.30'));
+
+        // Overlong 10-byte version=1
+        $pkt10 = Ber::encTlv(Ber::TAG_SEQ, "\x02\x0A" . str_repeat("\x00", 9) . "\x01" . Ber::encTlv(Ber::TAG_OCTET, 'public') . $pdu);
+        $this->assertNull(EventParser::parseSnmpTrap($pkt10, '192.0.2.30'));
+    }
 }

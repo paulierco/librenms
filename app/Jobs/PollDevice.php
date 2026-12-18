@@ -223,8 +223,11 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
                     }
 
                     $prevUptime = $module === 'core' ? (int) ($this->device->uptime ?? 0) : null;
+                    $moduleStartedAt = microtime(true);
                     $instance->poll($this->os, $datastore);
-                    ModuleThrottle::recordPolled($this->device->device_id, $module);
+                    if ($this->device->status) {
+                        ModuleThrottle::recordPolled($this->device->device_id, $module, $moduleStartedAt);
+                    }
 
                     if ($prevUptime !== null && $prevUptime > 0 && (int) ($this->device->uptime ?? 0) > 0 && (int) $this->device->uptime < $prevUptime) {
                         ModuleThrottle::triggerDeviceRefresh($this->device->device_id);

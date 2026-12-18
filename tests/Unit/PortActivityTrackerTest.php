@@ -203,6 +203,7 @@ final class PortActivityTrackerTest extends TestCase
                 $table->integer('device_id');
                 $table->string('ifName');
                 $table->string('ifAlias')->default('');
+                $table->string('ifAdminStatus')->nullable();
                 $table->string('ifOperStatus')->nullable();
                 $table->tinyInteger('deleted')->default(0);
                 $table->tinyInteger('disabled')->default(0);
@@ -228,12 +229,12 @@ final class PortActivityTrackerTest extends TestCase
                 ['device_id' => 2, 'hostname' => 'sw-offline.example.test', 'disabled' => 0, 'status' => 0],
             ]);
             DB::table('ports')->insert([
-                ['port_id' => 101, 'device_id' => 1, 'ifName' => 'Gi1/0/1', 'ifAlias' => 'Confirmed Down', 'ifOperStatus' => 'down', 'deleted' => 0, 'disabled' => 0],
-                ['port_id' => 102, 'device_id' => 1, 'ifName' => 'Gi1/0/2', 'ifAlias' => 'Stale Obs', 'ifOperStatus' => 'down', 'deleted' => 0, 'disabled' => 0],
-                ['port_id' => 103, 'device_id' => 2, 'ifName' => 'Gi1/0/3', 'ifAlias' => 'Offline Switch', 'ifOperStatus' => 'down', 'deleted' => 0, 'disabled' => 0],
-                ['port_id' => 104, 'device_id' => 1, 'ifName' => 'Gi1/0/4', 'ifAlias' => 'Unknown Status', 'ifOperStatus' => 'unknown', 'deleted' => 0, 'disabled' => 0],
-                ['port_id' => 105, 'device_id' => 1, 'ifName' => 'Gi1/0/5', 'ifAlias' => 'Null Status', 'ifOperStatus' => null, 'deleted' => 0, 'disabled' => 0],
-                ['port_id' => 106, 'device_id' => 1, 'ifName' => 'Gi1/0/6', 'ifAlias' => 'Now Up', 'ifOperStatus' => 'up', 'deleted' => 0, 'disabled' => 0],
+                ['port_id' => 101, 'device_id' => 1, 'ifName' => 'Gi1/0/1', 'ifAlias' => 'Confirmed Down', 'ifAdminStatus' => 'up', 'ifOperStatus' => 'down', 'deleted' => 0, 'disabled' => 0],
+                ['port_id' => 102, 'device_id' => 1, 'ifName' => 'Gi1/0/2', 'ifAlias' => 'Stale Obs', 'ifAdminStatus' => 'down', 'ifOperStatus' => 'down', 'deleted' => 0, 'disabled' => 0],
+                ['port_id' => 103, 'device_id' => 2, 'ifName' => 'Gi1/0/3', 'ifAlias' => 'Offline Switch', 'ifAdminStatus' => 'up', 'ifOperStatus' => 'down', 'deleted' => 0, 'disabled' => 0],
+                ['port_id' => 104, 'device_id' => 1, 'ifName' => 'Gi1/0/4', 'ifAlias' => 'Unknown Status', 'ifAdminStatus' => 'up', 'ifOperStatus' => 'unknown', 'deleted' => 0, 'disabled' => 0],
+                ['port_id' => 105, 'device_id' => 1, 'ifName' => 'Gi1/0/5', 'ifAlias' => 'Null Status', 'ifAdminStatus' => 'up', 'ifOperStatus' => null, 'deleted' => 0, 'disabled' => 0],
+                ['port_id' => 106, 'device_id' => 1, 'ifName' => 'Gi1/0/6', 'ifAlias' => 'Now Up', 'ifAdminStatus' => 'up', 'ifOperStatus' => 'up', 'deleted' => 0, 'disabled' => 0],
             ]);
             DB::table('port_activity')->insert([
                 ['port_id' => 101, 'device_id' => 1, 'last_oper_status' => 'down', 'first_seen_at' => $aged, 'last_up_at' => null, 'last_traffic_at' => null, 'state_changes' => 0, 'updated_at' => $fresh],
@@ -247,6 +248,7 @@ final class PortActivityTrackerTest extends TestCase
             $unused = PortActivityTracker::unusedPorts(90, null, 200, null, $now);
             $this->assertCount(1, $unused);
             $this->assertSame(101, $unused[0]['port_id']);
+            $this->assertSame('up', $unused[0]['ifAdminStatus']);
             $this->assertSame($fresh, $unused[0]['last_observed_at']);
             $this->assertSame(120, $unused[0]['unused_days']);
 
@@ -265,6 +267,202 @@ final class PortActivityTrackerTest extends TestCase
             $this->assertArrayNotHasKey(106, $reasonsByPort);
         } finally {
             DB::purge('sqlite_port_activity_test');
+            config(['database.default' => $prevDefault]);
+            PortActivityTracker::resetSchemaCache();
+        }
+    }
+
+    public function test_compute_activity_delta_deduplicates_ports_and_resets_zero_first_seen_at(): void
+    {
+        // Duplicate brand-new port_id in the same batch must emit 1 merged row with incremented state_changes
+        $dupNew = PortActivityTracker::computeActivityDelta([
+            ['port_id' => 99, 'device_id' => 1, 'oper_status' => 'down', 'has_traffic' => false],
+            ['port_id' => 99, 'device_id' => 1, 'oper_status' => 'up', 'has_traffic' => true],
+        ], [], 5000, 3600);
+
+        $this->assertCount(1, $dupNew);
+        $this->assertSame(99, $dupNew[0]['port_id']);
+        $this->assertSame('up', $dupNew[0]['last_oper_status']);
+        $this->assertSame(5000, $dupNew[0]['first_seen_at']);
+        $this->assertSame(5000, $dupNew[0]['last_up_at']);
+        $this->assertSame(5000, $dupNew[0]['last_traffic_at']);
+        $this->assertSame(1, $dupNew[0]['state_changes']);
+
+        // Duplicate existing port_id flipping down -> up -> down emits 1 row with state_changes += 2
+        // and first_seen_at = 0 must be reset to nowTs instead of staying 0 forever
+        $existing = [
+            42 => [
+                'last_oper_status' => 'down',
+                'first_seen_at' => 0,
+                'last_up_at' => 9000,
+                'last_traffic_at' => 8000,
+                'state_changes' => 3,
+                'updated_at' => 4000,
+            ],
+        ];
+        $dupExisting = PortActivityTracker::computeActivityDelta([
+            ['port_id' => 42, 'device_id' => 1, 'oper_status' => 'up', 'has_traffic' => true],
+            ['port_id' => 42, 'device_id' => 1, 'oper_status' => 'down', 'has_traffic' => false],
+        ], $existing, 6000, 3600);
+
+        $this->assertCount(1, $dupExisting);
+        $this->assertSame(6000, $dupExisting[0]['first_seen_at']);
+        $this->assertSame('down', $dupExisting[0]['last_oper_status']);
+        $this->assertSame(9000, $dupExisting[0]['last_up_at']);
+        $this->assertSame(8000, $dupExisting[0]['last_traffic_at']);
+        $this->assertSame(5, $dupExisting[0]['state_changes']);
+    }
+
+    public function test_flush_batch_activity_guards_monotonic_timestamps_and_deduplicates(): void
+    {
+        $prevDefault = config('database.default');
+        config([
+            'database.connections.sqlite_port_activity_tx_test' => [
+                'driver' => 'sqlite',
+                'database' => ':memory:',
+                'prefix' => '',
+            ],
+            'database.default' => 'sqlite_port_activity_tx_test',
+        ]);
+        DB::purge('sqlite_port_activity_tx_test');
+        PortActivityTracker::resetSchemaCache();
+
+        try {
+            Schema::create('port_activity', function (Blueprint $table): void {
+                $table->integer('port_id')->primary();
+                $table->integer('device_id');
+                $table->string('last_oper_status');
+                $table->integer('first_seen_at');
+                $table->integer('last_up_at')->nullable();
+                $table->integer('last_traffic_at')->nullable();
+                $table->integer('state_changes')->default(0);
+                $table->integer('updated_at');
+            });
+            Schema::create('mac_port_history', function (Blueprint $table): void {
+                $table->increments('id');
+                $table->integer('device_id');
+                $table->integer('port_id');
+                $table->string('mac_address', 17);
+                $table->integer('vlan_id')->default(0);
+                $table->integer('first_seen_at');
+                $table->integer('last_seen_at');
+                $table->boolean('active')->default(true);
+            });
+
+            DB::table('port_activity')->insert([
+                'port_id' => 201,
+                'device_id' => 1,
+                'last_oper_status' => 'up',
+                'first_seen_at' => 1000,
+                'last_up_at' => 5000,
+                'last_traffic_at' => 5000,
+                'state_changes' => 1,
+                'updated_at' => 5000,
+            ]);
+
+            // Stale observation (ts < updated_at) must not regress updated_at or flip newer status
+            $staleWritten = PortActivityTracker::flushBatchActivity([
+                ['port_id' => 201, 'device_id' => 1, 'oper_status' => 'down', 'has_traffic' => false],
+            ], 4000, 3600);
+            $this->assertSame(0, $staleWritten);
+            $row = DB::table('port_activity')->where('port_id', 201)->first();
+            $this->assertSame('up', $row->last_oper_status);
+            $this->assertSame(5000, (int) $row->updated_at);
+
+            // Duplicate new port_id in flushBatchActivity persists cleanly as 1 merged row
+            $written = PortActivityTracker::flushBatchActivity([
+                ['port_id' => 202, 'device_id' => 1, 'oper_status' => 'down', 'has_traffic' => false],
+                ['port_id' => 202, 'device_id' => 1, 'oper_status' => 'up', 'has_traffic' => true],
+            ], 6000, 3600);
+            $this->assertSame(1, $written);
+            $newRow = DB::table('port_activity')->where('port_id', 202)->first();
+            $this->assertSame('up', $newRow->last_oper_status);
+            $this->assertSame(1, (int) $newRow->state_changes);
+
+            // recordMacObservations must not regress last_seen_at on touch
+            DB::table('mac_port_history')->insert([
+                'device_id' => 1,
+                'port_id' => 201,
+                'mac_address' => 'aa:bb:cc:dd:ee:01',
+                'vlan_id' => 10,
+                'first_seen_at' => 1000,
+                'last_seen_at' => 8000,
+                'active' => true,
+            ]);
+            PortActivityTracker::recordMacObservations(1, [
+                ['device_id' => 1, 'port_id' => 201, 'mac_address' => 'aa:bb:cc:dd:ee:01', 'vlan_id' => 10],
+            ], 2000, 3600);
+            $macRow = DB::table('mac_port_history')->where('device_id', 1)->first();
+            $this->assertSame(8000, (int) $macRow->last_seen_at);
+            $this->assertTrue((bool) $macRow->active);
+        } finally {
+            DB::purge('sqlite_port_activity_tx_test');
+            config(['database.default' => $prevDefault]);
+            PortActivityTracker::resetSchemaCache();
+        }
+    }
+
+    public function test_missing_table_cache_expires_after_ttl(): void
+    {
+        $prevDefault = config('database.default');
+        config([
+            'database.connections.sqlite_port_activity_ttl_test' => [
+                'driver' => 'sqlite',
+                'database' => ':memory:',
+                'prefix' => '',
+            ],
+            'database.default' => 'sqlite_port_activity_ttl_test',
+        ]);
+        DB::purge('sqlite_port_activity_ttl_test');
+        PortActivityTracker::resetSchemaCache();
+
+        try {
+            $this->assertSame([], PortActivityTracker::unusedPorts());
+
+            Schema::create('devices', function (Blueprint $table): void {
+                $table->integer('device_id')->primary();
+                $table->string('hostname');
+                $table->tinyInteger('disabled')->default(0);
+                $table->tinyInteger('status')->default(1);
+            });
+            Schema::create('ports', function (Blueprint $table): void {
+                $table->integer('port_id')->primary();
+                $table->integer('device_id');
+                $table->string('ifName');
+                $table->string('ifAlias')->default('');
+                $table->string('ifAdminStatus')->nullable();
+                $table->string('ifOperStatus')->nullable();
+                $table->tinyInteger('deleted')->default(0);
+                $table->tinyInteger('disabled')->default(0);
+            });
+            Schema::create('port_activity', function (Blueprint $table): void {
+                $table->integer('port_id')->primary();
+                $table->integer('device_id');
+                $table->string('last_oper_status');
+                $table->integer('first_seen_at');
+                $table->integer('last_up_at')->nullable();
+                $table->integer('last_traffic_at')->nullable();
+                $table->integer('state_changes')->default(0);
+                $table->integer('updated_at');
+            });
+
+            $now = 1_750_000_000;
+            DB::table('devices')->insert(['device_id' => 1, 'hostname' => 'sw1.example.test', 'disabled' => 0, 'status' => 1]);
+            DB::table('ports')->insert(['port_id' => 1, 'device_id' => 1, 'ifName' => 'Gi1/0/1', 'ifAlias' => '', 'ifAdminStatus' => 'down', 'ifOperStatus' => 'down', 'deleted' => 0, 'disabled' => 0]);
+            DB::table('port_activity')->insert(['port_id' => 1, 'device_id' => 1, 'last_oper_status' => 'down', 'first_seen_at' => $now - (120 * 86400), 'last_up_at' => null, 'last_traffic_at' => null, 'state_changes' => 0, 'updated_at' => $now - 60]);
+
+            // Still within negative-cache TTL
+            $this->assertSame([], PortActivityTracker::unusedPorts(90, null, 200, null, $now));
+
+            // Simulate TTL expiry (> 60s elapsed) -> re-checks Schema::hasTable and discovers table
+            $ref = new \ReflectionProperty(PortActivityTracker::class, 'missingTableCheckedAt');
+            $ref->setValue(null, ['port_activity' => time() - 61]);
+
+            $found = PortActivityTracker::unusedPorts(90, null, 200, null, $now);
+            $this->assertCount(1, $found);
+            $this->assertSame(1, $found[0]['port_id']);
+        } finally {
+            DB::purge('sqlite_port_activity_ttl_test');
             config(['database.default' => $prevDefault]);
             PortActivityTracker::resetSchemaCache();
         }

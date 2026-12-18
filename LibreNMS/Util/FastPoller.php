@@ -62,7 +62,7 @@ final class FastPoller
             return false;
         }
 
-        if ($device !== null && self::requiresPhpPorts($device)) {
+        if ($device === null || self::requiresPhpPorts($device)) {
             return false;
         }
 
@@ -70,11 +70,9 @@ final class FastPoller
         $staleSeconds = max(30, (int) LibrenmsConfig::get('fast_poller.stale_seconds', 180));
 
         // Periodically allow a full PHP ports poll for discovery, RRD limit tuning, and extended stats
-        if ($device !== null) {
-            $fullSyncInterval = max(0, (int) LibrenmsConfig::get('fast_poller.full_php_ports_interval', 3600));
-            if ($fullSyncInterval > 0 && ! self::hasFreshRedisModuleHeartbeat($deviceId, 'ports_php_sync', $fullSyncInterval, $nowTs)) {
-                return false;
-            }
+        $fullSyncInterval = max(0, (int) LibrenmsConfig::get('fast_poller.full_php_ports_interval', 3600));
+        if ($fullSyncInterval > 0 && ! self::hasFreshRedisModuleHeartbeat($deviceId, 'ports_php_sync', $fullSyncInterval, $nowTs)) {
+            return false;
         }
 
         return self::hasFreshRedisModuleHeartbeat($deviceId, 'ports', $staleSeconds, $nowTs);

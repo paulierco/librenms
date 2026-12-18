@@ -114,12 +114,22 @@
             document.getElementById('page-graph')?.timeSeriesGraph?.refresh();
         }
         (function () {
-            function updateActiveBackend(backend) {
+            function updateActiveBackend(backend, isError) {
                 const el = document.getElementById('graph-active-backend');
-                if (!el || !backend) return;
+                if (!el) return;
+                if (!backend) {
+                    el.textContent = isError ? 'Unavailable' : '—';
+                    el.style.color = isError ? '#dc2626' : '';
+                    return;
+                }
                 const normalized = String(backend).toLowerCase();
                 el.textContent = normalized === 'victoriametrics' ? 'VictoriaMetrics' : 'RRD';
-                el.style.color = normalized === 'victoriametrics' ? '#16a34a' : '';
+                if (isError) {
+                    el.textContent += ' (error)';
+                    el.style.color = '#dc2626';
+                } else {
+                    el.style.color = normalized === 'victoriametrics' ? '#16a34a' : '';
+                }
             }
 
             function readHeader(headers, name) {
@@ -128,6 +138,35 @@
                     return headers.get(name) || headers.get(name.toLowerCase());
                 }
                 return headers[name.toLowerCase()] || headers[name] || null;
+            }
+
+            function isCancelledError(err) {
+                return Boolean(
+                    err && (
+                        err.code === 'ERR_CANCELED'
+                        || err.name === 'CanceledError'
+                        || err.name === 'AbortError'
+                        || (window.axios && typeof window.axios.isCancel === 'function' && window.axios.isCancel(err))
+                    )
+                );
+            }
+
+            function fetchConfigFrom(input, init) {
+                const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+                const signal = (init && init.signal) || (input && input.signal) || null;
+                let toParam = null;
+                if (url) {
+                    try {
+                        toParam = new URL(url, window.location.origin).searchParams.get('to');
+                    } catch (_) {
+                        toParam = null;
+                    }
+                }
+                return {
+                    url: url,
+                    signal: signal,
+                    params: toParam !== null ? { to: toParam } : null,
+                };
             }
 
             const seenToBySignal = typeof WeakMap === 'function' ? new WeakMap() : null;
@@ -155,9 +194,17 @@
                 window.axios.interceptors.response.use(function (resp) {
                     const url = (resp && resp.config && resp.config.url) ? String(resp.config.url) : '';
                     if (url.indexOf('graph-data') !== -1 && shouldApplyBackend(resp && resp.config)) {
-                        updateActiveBackend(readHeader(resp.headers, 'X-Graph-Backend'));
+                        updateActiveBackend(readHeader(resp.headers, 'X-Graph-Backend'), false);
                     }
                     return resp;
+                }, function (err) {
+                    const config = err && err.config ? err.config : null;
+                    const url = config && config.url ? String(config.url) : '';
+                    if (!isCancelledError(err) && url.indexOf('graph-data') !== -1 && shouldApplyBackend(config)) {
+                        const headerBackend = err && err.response ? readHeader(err.response.headers, 'X-Graph-Backend') : null;
+                        updateActiveBackend(headerBackend, true);
+                    }
+                    return Promise.reject(err);
                 });
             }
 
@@ -169,12 +216,17 @@
                 window.__lnmsVmFetchHooked = true;
                 const origFetch = window.fetch.bind(window);
                 window.fetch = function (input, init) {
-                    const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+                    const cfg = fetchConfigFrom(input, init);
                     return origFetch(input, init).then(function (resp) {
-                        if (url.indexOf('graph-data') !== -1) {
-                            updateActiveBackend(readHeader(resp.headers, 'X-Graph-Backend'));
+                        if (cfg.url.indexOf('graph-data') !== -1 && shouldApplyBackend(cfg)) {
+                            updateActiveBackend(readHeader(resp.headers, 'X-Graph-Backend'), !resp.ok);
                         }
                         return resp;
+                    }, function (err) {
+                        if (!isCancelledError(err) && cfg.url.indexOf('graph-data') !== -1 && shouldApplyBackend(cfg)) {
+                            updateActiveBackend(null, true);
+                        }
+                        return Promise.reject(err);
                     });
                 };
             }

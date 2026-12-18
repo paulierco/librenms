@@ -31,6 +31,7 @@ use App\Models\Device;
 use App\Models\Eventlog;
 use App\Models\Sensor;
 use App\Models\StateTranslation;
+use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -46,6 +47,7 @@ use LibreNMS\Interfaces\Polling\SensorsPolling;
 use LibreNMS\Interfaces\RemovesMethodData;
 use LibreNMS\Interfaces\SupportsSubmodules;
 use LibreNMS\OS;
+use LibreNMS\Polling\NumericSnmp;
 use LibreNMS\RRD\RrdDefinition;
 use LibreNMS\Traits\RequiresPollingMethod;
 use LibreNMS\Util\FastPoller;
@@ -142,14 +144,24 @@ class Sensors implements Module, RemovesMethodData, SupportsSubmodules
      */
     public function poll(OS $os, WriteInterface $datastore): void
     {
+        $sensors = $this->methodSensors($os->getDevice())->with('translations')->get();
         $hasCustomSensorPoller = new \ReflectionMethod($os, 'pollSensors')->getDeclaringClass()->getName() !== OS::class;
-        if (! $hasCustomSensorPoller && $this->types === null && FastPoller::shouldSkipPhpSensors($os->getDeviceId())) {
+        if (
+            ! $hasCustomSensorPoller
+            && $this->types === null
+            && $sensors->isNotEmpty()
+            && FastPoller::shouldSkipPhpSensors($os->getDeviceId())
+            && ! $this->hasLegacySensorInclude($os, $sensors)
+            && $sensors->every(static fn (Sensor $sensor): bool => strtolower((string) $sensor->poller_type) === 'snmp'
+                && trim((string) $sensor->user_func) === ''
+                && strtolower((string) $sensor->sensor_class) !== 'state'
+                && NumericSnmp::allNumeric([trim((string) $sensor->sensor_oid)]))
+        ) {
             Log::info('Skipping PHP sensors polling: freshly handled by fast-poller');
 
             return;
         }
 
-        $sensors = $this->methodSensors($os->getDevice())->with('translations')->get();
         $values = [];
         $unread = [];
 
@@ -230,6 +242,35 @@ class Sensors implements Module, RemovesMethodData, SupportsSubmodules
             'sensors' => $sensors->values()->all(),
             'state_indexes' => $states->map(fn ($state): array => (array) $state)->values()->all(),
         ]);
+    }
+
+    /**
+     * Match LegacySensorPolling::legacySensorPollingFile() so devices with legacy per-OS includes stay on PHP.
+     *
+     * @param  EloquentCollection<int, Sensor>  $sensors
+     */
+    private function hasLegacySensorInclude(OS $os, EloquentCollection $sensors): bool
+    {
+        $device = $os->getDeviceArray();
+        $names = array_filter([$device['os'] ?? null, $device['os_group'] ?? null]);
+        if ($names === []) {
+            return false;
+        }
+
+        foreach ($sensors->pluck('sensor_class')->unique() as $class) {
+            $className = (string) $class;
+            if ($className === '') {
+                continue;
+            }
+            $dir = base_path("includes/polling/sensors/$className");
+            foreach ($names as $name) {
+                if (is_file("$dir/$name.inc.php")) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /**

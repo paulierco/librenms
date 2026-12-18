@@ -15,6 +15,7 @@ final class Ber
     public const int TAG_COUNTER32 = 0x41;
     public const int TAG_GAUGE32 = 0x42;
     public const int TAG_TIMETICKS = 0x43;
+    public const int TAG_OPAQUE = 0x44;
     public const int TAG_COUNTER64 = 0x46;
     public const int TAG_NO_SUCH_OBJ = 0x80;
     public const int TAG_NO_SUCH_INST = 0x81;
@@ -86,9 +87,22 @@ final class Ber
                 throw new \InvalidArgumentException("Invalid numeric OID arc in: {$oidStr}");
             }
         }
-        $arc0 = (int) $parts[0];
-        $arc1 = (int) $parts[1];
-        if ($arc0 > 2 || ($arc0 < 2 && $arc1 >= 40)) {
+        $parseArc = static function (string $p) use ($oidStr): int {
+            $norm = ltrim($p, '0');
+            if ($norm === '') {
+                return 0;
+            }
+            $maxStr = (string) PHP_INT_MAX;
+            if (strlen($norm) > strlen($maxStr) || (strlen($norm) === strlen($maxStr) && strcmp($norm, $maxStr) > 0)) {
+                throw new \InvalidArgumentException("OID arc exceeds 64-bit signed integer in: {$oidStr}");
+            }
+
+            return (int) $norm;
+        };
+
+        $arc0 = $parseArc($parts[0]);
+        $arc1 = $parseArc($parts[1]);
+        if ($arc0 > 2 || ($arc0 < 2 && $arc1 >= 40) || $arc1 > PHP_INT_MAX - ($arc0 * 40)) {
             throw new \InvalidArgumentException("Invalid OID root arcs in: {$oidStr}");
         }
 
@@ -108,7 +122,7 @@ final class Ber
 
         $out = $encodeArc($arc0 * 40 + $arc1);
         for ($i = 2; $i < $count; $i++) {
-            $out .= $encodeArc((int) $parts[$i]);
+            $out .= $encodeArc($parseArc($parts[$i]));
         }
         $res = self::encTlv(self::TAG_OID, $out);
         if (count(self::$oidCache) < 8192) {
@@ -160,6 +174,25 @@ final class Ber
         }
 
         return $v;
+    }
+
+    /**
+     * Decode a BER INTEGER strictly, rejecting empty, oversized, out-of-bounds, and non-minimal encodings (X.690 §8.3.2).
+     */
+    public static function decIntStrict(string $buf, int $off, int $len, int $maxBytes = 8): ?int
+    {
+        if ($maxBytes < 1 || $maxBytes > 8 || $len < 1 || $len > $maxBytes || $off < 0 || $off + $len > strlen($buf)) {
+            return null;
+        }
+        if ($len > 1) {
+            $b0 = ord($buf[$off]);
+            $b1 = ord($buf[$off + 1]);
+            if (($b0 === 0x00 && ($b1 & 0x80) === 0) || ($b0 === 0xFF && ($b1 & 0x80) !== 0)) {
+                return null;
+            }
+        }
+
+        return self::decInt($buf, $off, $len);
     }
 
     public static function decUint(string $buf, int $start, int $len): int
@@ -242,11 +275,11 @@ final class Ber
         }
         $pEnd = $pduTlv[1] + $pduTlv[2];
         $r = self::decTlv($buf, $pduTlv[1], $pEnd);
-        if ($r === null || $r[0] !== self::TAG_INT || $r[2] <= 0 || $r[2] > 9) {
+        if ($r === null || $r[0] !== self::TAG_INT) {
             return null;
         }
 
-        return self::decInt($buf, $r[1], $r[2]);
+        return self::decIntStrict($buf, $r[1], $r[2], 5);
     }
 
     /**
@@ -278,8 +311,14 @@ final class Ber
         $first = 0;
         $i = $start;
         $terminated = false;
+        $firstByte = true;
         while ($i < $end) {
             $byte = ord($buf[$i]);
+            // Reject non-canonical overlong VLQ leading 0x80 byte (X.690 §8.19.2)
+            if ($firstByte && $byte === 0x80) {
+                return '';
+            }
+            $firstByte = false;
             $i++;
             if ($first > (PHP_INT_MAX >> 7)) {
                 return '';
@@ -306,6 +345,9 @@ final class Ber
         $inArc = false;
         for (; $i < $end; $i++) {
             $byte = ord($buf[$i]);
+            if (! $inArc && $byte === 0x80) {
+                return '';
+            }
             if ($val > (PHP_INT_MAX >> 7)) {
                 return '';
             }
@@ -371,17 +413,26 @@ final class Ber
         if ($r === null || $r[0] !== self::TAG_INT) {
             return null;
         }
-        $reqId = self::decInt($buf, $r[1], $r[2]);
+        $reqId = self::decIntStrict($buf, $r[1], $r[2], 5);
+        if ($reqId === null) {
+            return null;
+        }
         $es = self::decTlv($buf, $r[3], $pEnd);
         if ($es === null || $es[0] !== self::TAG_INT) {
             return null;
         }
-        $errStatus = self::decInt($buf, $es[1], $es[2]);
+        $errStatus = self::decIntStrict($buf, $es[1], $es[2], 5);
+        if ($errStatus === null) {
+            return null;
+        }
         $ei = self::decTlv($buf, $es[3], $pEnd);
         if ($ei === null || $ei[0] !== self::TAG_INT) {
             return null;
         }
-        $errIndex = self::decInt($buf, $ei[1], $ei[2]);
+        $errIndex = self::decIntStrict($buf, $ei[1], $ei[2], 5);
+        if ($errIndex === null) {
+            return null;
+        }
         $vbl = self::decTlv($buf, $ei[3], $pEnd);
         if ($vbl === null || $vbl[0] !== self::TAG_SEQ) {
             return null;
@@ -393,27 +444,28 @@ final class Ber
         while ($vp < $vEnd) {
             $vb = self::decTlv($buf, $vp, $vEnd);
             if ($vb === null || $vb[0] !== self::TAG_SEQ) {
-                break;
+                return null;
             }
             $vp = $vb[3];
             $vbEnd = $vb[1] + $vb[2];
             $oTlv = self::decTlv($buf, $vb[1], $vbEnd);
             if ($oTlv === null || $oTlv[0] !== self::TAG_OID) {
-                continue;
+                return null;
             }
             $vTlv = self::decTlv($buf, $oTlv[3], $vbEnd);
             if ($vTlv === null) {
-                continue;
+                return null;
             }
             $oid = self::decOid($buf, $oTlv[1], $oTlv[2]);
             if ($oid === '') {
-                continue;
+                return null;
             }
             $vTag = $vTlv[0];
             $val = match ($vTag) {
-                self::TAG_INT => self::decInt($buf, $vTlv[1], $vTlv[2]),
+                self::TAG_INT => self::decIntStrict($buf, $vTlv[1], $vTlv[2], 8),
                 self::TAG_COUNTER32, self::TAG_GAUGE32, self::TAG_TIMETICKS => self::decUintExact($buf, $vTlv[1], $vTlv[2], 4),
                 self::TAG_COUNTER64 => self::decUintExact($buf, $vTlv[1], $vTlv[2], 8),
+                self::TAG_OPAQUE => self::decOpaque(substr($buf, $vTlv[1], $vTlv[2])),
                 self::TAG_IPADDR => $vTlv[2] === 4 ? (@inet_ntop(substr($buf, $vTlv[1], 4)) ?: substr($buf, $vTlv[1], 4)) : substr($buf, $vTlv[1], $vTlv[2]),
                 self::TAG_OCTET => substr($buf, $vTlv[1], $vTlv[2]),
                 self::TAG_OID => self::decOid($buf, $vTlv[1], $vTlv[2]),
@@ -430,5 +482,24 @@ final class Ber
             'err_index' => $errIndex,
             'varbinds' => $varbinds,
         ];
+    }
+
+    /**
+     * Decode Net-SNMP Opaque-wrapped IEEE-754 Float/Double; return null for unknown opaque blobs.
+     */
+    private static function decOpaque(string $raw): ?float
+    {
+        if (strlen($raw) === 7 && str_starts_with($raw, "\x9f\x78\x04")) {
+            $unpacked = unpack('G', substr($raw, 3, 4));
+
+            return $unpacked !== false ? (float) $unpacked[1] : null;
+        }
+        if (strlen($raw) === 11 && str_starts_with($raw, "\x9f\x79\x08")) {
+            $unpacked = unpack('E', substr($raw, 3, 8));
+
+            return $unpacked !== false ? (float) $unpacked[1] : null;
+        }
+
+        return null;
     }
 }

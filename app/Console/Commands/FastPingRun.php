@@ -24,6 +24,8 @@ class FastPingRun extends LnmsCommand
     private const int DNS_CACHE_JITTER_SEC = 120;
     private const int MAX_STALE_DNS_AGE_SEC = 1800;
     private const int MAX_DNS_LOOKUPS_PER_SWEEP = 50;
+    private const float MAX_DNS_WALL_TIME_SEC = 2.5;
+    private const int DNS_CACHE_MAX_ENTRIES = 50_000;
     private const int VM_WRITE_CHUNK = 5000;
     private const int REDIS_PIPELINE_CHUNK = 500;
 
@@ -221,6 +223,7 @@ class FastPingRun extends LnmsCommand
         float $now,
         ?callable $dnsResolver = null,
         int $budget = self::MAX_DNS_LOOKUPS_PER_SWEEP,
+        float $maxDnsWallTimeSec = self::MAX_DNS_WALL_TIME_SEC,
     ): array {
         $resolvedByIdx = [];
         /** @var list<array{idx:int, row:array{device_id:int, hostname:string, primary_target:string, fallback_ip:string, family:?AddressFamily}, cache_key:string}> $coldQueue */
@@ -280,6 +283,7 @@ class FastPingRun extends LnmsCommand
         }
 
         $remainingBudget = max(0, $budget);
+        $dnsDeadline = $maxDnsWallTimeSec > 0.0 ? (microtime(true) + $maxDnsWallTimeSec) : null;
         $deferred = 0;
 
         // Pass 1: prioritize cold/uncached hostnames so large fleets converge to 100% resolution
@@ -294,9 +298,13 @@ class FastPingRun extends LnmsCommand
                 $attempted = true;
                 $ip = self::$dnsCache[$cacheKey]['ip'];
             } elseif ($remainingBudget > 0) {
-                $remainingBudget--;
-                $attempted = true;
-                $ip = self::lookupAndCacheDns($row['primary_target'], $row['family'], $cacheKey, $now, $dnsResolver);
+                if ($dnsDeadline !== null && microtime(true) >= $dnsDeadline) {
+                    $remainingBudget = 0;
+                } else {
+                    $remainingBudget--;
+                    $attempted = true;
+                    $ip = self::lookupAndCacheDns($row['primary_target'], $row['family'], $cacheKey, $now, $dnsResolver);
+                }
             }
 
             if ($ip === '' && $row['fallback_ip'] !== '') {
@@ -322,11 +330,14 @@ class FastPingRun extends LnmsCommand
                 if (isset(self::$dnsCache[$cacheKey]) && self::$dnsCache[$cacheKey]['expires'] > $now) {
                     $attempted = true;
                     $ip = self::$dnsCache[$cacheKey]['ip'];
-                } elseif ($remainingBudget > 0) {
+                } elseif ($remainingBudget > 0 && ($dnsDeadline === null || microtime(true) < $dnsDeadline)) {
                     $remainingBudget--;
                     $attempted = true;
                     $ip = self::lookupAndCacheDns($row['primary_target'], $row['family'], $cacheKey, $now, $dnsResolver);
                 } else {
+                    if ($remainingBudget > 0 && $dnsDeadline !== null) {
+                        $remainingBudget = 0;
+                    }
                     // Reuse stale cached IP only up to MAX_STALE_DNS_AGE_SEC so obsolete addresses cannot persist indefinitely
                     $entry = self::$dnsCache[$cacheKey] ?? null;
                     $staleAge = $entry !== null ? ($now - $entry['expires']) : (self::MAX_STALE_DNS_AGE_SEC + 1);
@@ -353,19 +364,33 @@ class FastPingRun extends LnmsCommand
         return array_values($resolvedByIdx);
     }
 
+    private static function normalizeIp(string $ip): string
+    {
+        $bin = @inet_pton($ip);
+        if ($bin !== false && strlen($bin) === 16 && str_starts_with($bin, "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff")) {
+            $v4 = @inet_ntop(substr($bin, 12, 4));
+            if (is_string($v4)) {
+                return $v4;
+            }
+        }
+
+        return $ip;
+    }
+
     private static function validateLiteralIp(string $ip, ?AddressFamily $family): string
     {
         if (filter_var($ip, FILTER_VALIDATE_IP) === false) {
             return '';
         }
-        if ($family === AddressFamily::IPv4 && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
+        $normalized = self::normalizeIp($ip);
+        if ($family === AddressFamily::IPv4 && filter_var($normalized, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
             return '';
         }
-        if ($family === AddressFamily::IPv6 && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false) {
+        if ($family === AddressFamily::IPv6 && filter_var($normalized, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false) {
             return '';
         }
 
-        return $ip;
+        return $normalized;
     }
 
     /**
@@ -381,26 +406,26 @@ class FastPingRun extends LnmsCommand
         if ($dnsResolver !== null) {
             $ip = self::validateLiteralIp($dnsResolver($rawTarget, $family), $family);
         } else {
-            $ip = '';
             if ($family === AddressFamily::IPv6) {
                 $aaaa = @dns_get_record($rawTarget, DNS_AAAA);
-                $ip = is_array($aaaa) && isset($aaaa[0]['ipv6']) ? (string) $aaaa[0]['ipv6'] : '';
+                $candidate = is_array($aaaa) && isset($aaaa[0]['ipv6']) ? (string) $aaaa[0]['ipv6'] : '';
+                $ip = self::validateLiteralIp($candidate, AddressFamily::IPv6);
             } elseif ($family === AddressFamily::IPv4) {
                 $a = gethostbyname($rawTarget);
-                $ip = filter_var($a, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false ? $a : '';
+                $ip = self::validateLiteralIp($a, AddressFamily::IPv4);
             } else {
                 $a = gethostbyname($rawTarget);
-                if (filter_var($a, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
-                    $ip = $a;
-                } else {
+                $ip = self::validateLiteralIp($a, AddressFamily::IPv4);
+                if ($ip === '') {
                     $aaaa = @dns_get_record($rawTarget, DNS_AAAA);
-                    $ip = is_array($aaaa) && isset($aaaa[0]['ipv6']) ? (string) $aaaa[0]['ipv6'] : '';
+                    $candidate = is_array($aaaa) && isset($aaaa[0]['ipv6']) ? (string) $aaaa[0]['ipv6'] : '';
+                    $ip = self::validateLiteralIp($candidate, AddressFamily::IPv6);
                 }
             }
         }
 
-        if (count(self::$dnsCache) > 50_000) {
-            self::$dnsCache = [];
+        if (! isset(self::$dnsCache[$cacheKey]) && count(self::$dnsCache) >= self::DNS_CACHE_MAX_ENTRIES) {
+            self::evictDnsCache($now);
         }
         $baseTtl = $ip !== '' ? self::DNS_CACHE_TTL_SEC : self::DNS_NEGATIVE_CACHE_TTL_SEC;
         self::$dnsCache[$cacheKey] = [
@@ -409,6 +434,35 @@ class FastPingRun extends LnmsCommand
         ];
 
         return $ip;
+    }
+
+    private static function evictDnsCache(float $now): void
+    {
+        foreach (self::$dnsCache as $key => $entry) {
+            if ($entry['expires'] <= $now) {
+                unset(self::$dnsCache[$key]);
+            }
+        }
+
+        $count = count(self::$dnsCache);
+        if ($count < self::DNS_CACHE_MAX_ENTRIES) {
+            return;
+        }
+
+        $toEvict = max(1, intdiv($count, 10));
+        $expiries = [];
+        foreach (self::$dnsCache as $key => $entry) {
+            $expiries[$key] = $entry['expires'];
+        }
+        asort($expiries, SORT_NUMERIC);
+        $removed = 0;
+        foreach (array_keys($expiries) as $key) {
+            unset(self::$dnsCache[$key]);
+            $removed++;
+            if ($removed >= $toEvict) {
+                break;
+            }
+        }
     }
 
     public static function resolveVictoriaMetricsWriteUrl(): string

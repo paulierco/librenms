@@ -14,6 +14,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Facade;
 use LibreNMS\Data\Store\Datastore;
 use LibreNMS\Data\Store\InfluxDBv2;
+use LibreNMS\Data\Store\Kafka;
 use LibreNMS\Util\ModuleList;
 use Symfony\Component\Console\Input\InputOption;
 
@@ -155,16 +156,28 @@ class PollerWorker extends LnmsCommand
                         /** @var Datastore $ds */
                         $ds = app('Datastore');
                         $resetInfluxV2 = false;
+                        $resetKafka = false;
                         foreach ($ds->getStores() as $store) {
                             if ($store instanceof InfluxDBv2) {
                                 // InfluxDBv2::terminate() permanently closes its WriteApi; drop & recreate it cleanly
                                 $resetInfluxV2 = true;
                                 continue;
                             }
+                            if ($store instanceof Kafka) {
+                                // Kafka::terminate() sets $this->client = null; drop & recreate store + producer cleanly
+                                $resetKafka = true;
+                                continue;
+                            }
                             $store->terminate();
                         }
-                        if ($resetInfluxV2) {
-                            app()->forgetInstance(InfluxDBv2::class);
+                        if ($resetInfluxV2 || $resetKafka) {
+                            if ($resetInfluxV2) {
+                                app()->forgetInstance(InfluxDBv2::class);
+                            }
+                            if ($resetKafka) {
+                                app()->forgetInstance(Kafka::class);
+                                app()->forgetInstance(\RdKafka\Producer::class);
+                            }
                             app()->forgetInstance('Datastore');
                             Facade::clearResolvedInstance('Datastore');
                             unset($ds, $store);
@@ -182,6 +195,12 @@ class PollerWorker extends LnmsCommand
 
             $memMb = round(memory_get_usage(true) / 1048576, 1);
             $duration = round(microtime(true) - $started, 3);
+            if (! is_finite($memMb)) {
+                $memMb = 0.0;
+            }
+            if (! is_finite($duration)) {
+                $duration = 0.0;
+            }
             $willRecycle = $jobs >= $maxJobs || $memMb >= $maxMemoryMb || (time() - $workerStartedAt) >= $maxUptime;
 
             $payload = [
@@ -196,7 +215,8 @@ class PollerWorker extends LnmsCommand
                 $payload['error'] = mb_substr($error, 0, 200);
             }
 
-            $encoded = json_encode($payload, JSON_INVALID_UTF8_SUBSTITUTE) ?: '{"ok":false}';
+            $encoded = json_encode($payload, JSON_INVALID_UTF8_SUBSTITUTE)
+                ?: sprintf('{"ok":false,"device_id":%d,"recycling":%s}', $deviceId, $willRecycle ? 'true' : 'false');
             fwrite(STDOUT, "\n" . self::DONE_PREFIX . $encoded . "\n");
             fflush(STDOUT);
 

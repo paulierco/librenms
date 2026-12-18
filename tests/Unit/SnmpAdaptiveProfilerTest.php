@@ -140,14 +140,14 @@ final class SnmpAdaptiveProfilerTest extends TestCase
         $this->profiler->recordQuery($this->makeEvent($device, 'snmpwalk', 3.000, $timeoutResp));
         $this->assertSame(25, $this->profiler->configOverrides($device, [], $defaults)['max_repeaters']);
 
-        // Subsequent tooBig error -> immediate mid-poll halve: 25 -> 12
+        // Subsequent tooBig error in the same cycle records tooBig without double-halving max_repeaters
         $tooBigResp = new SnmpResponse([], 'Error in packet. Reason: (tooBig) Response message would have been too large.', 2);
         $this->profiler->recordQuery($this->makeEvent($device, 'snmpbulkwalk', 0.050, $tooBigResp));
-        $this->assertSame(12, $this->profiler->configOverrides($device, [], $defaults)['max_repeaters']);
+        $this->assertSame(25, $this->profiler->configOverrides($device, [], $defaults)['max_repeaters']);
 
         $profile = $this->profiler->finalizePoll($device, 1_750_000_000);
         $this->assertInstanceOf(SnmpAdaptiveProfile::class, $profile);
-        $this->assertSame(12, $profile->optimalMaxRep);
+        $this->assertSame(25, $profile->optimalMaxRep);
         $this->assertSame(1000, $profile->timeoutMs); // 3 * 20ms clamped to min_timeout_ms=1000ms
         $this->assertSame(1, $profile->timeouts);
         $this->assertSame(1, $profile->tooBig);
@@ -381,6 +381,92 @@ final class SnmpAdaptiveProfilerTest extends TestCase
         $ceilingPrev = new SnmpAdaptiveProfile(avgRttMs: 15.0, optimalMaxRep: 50, timeoutMs: 1000, cleanCycles: 0, updatedAt: 1_750_000_000);
         $ceilingNext = new SnmpAdaptiveProfile(avgRttMs: 15.0, optimalMaxRep: 50, timeoutMs: 1000, cleanCycles: 1, updatedAt: 1_750_000_300);
         $this->assertFalse($ceilingNext->isSignificantlyDifferentFrom($ceilingPrev, 50));
+    }
+
+    public function testNonBulkTooBigDoesNotBlockRampUpAndStandaloneBulkTooBigHalvesOnce(): void
+    {
+        LibrenmsConfig::set('snmp.adaptive.enable', true);
+
+        $device = $this->makeDevice(110);
+        Cache::forget('snmp:adaptive:device:110');
+        Cache::put('snmp:adaptive:device:110', new SnmpAdaptiveProfile(
+            avgRttMs: 20.0,
+            optimalMaxRep: 25,
+            timeoutMs: 1000,
+            cleanCycles: 4,
+            updatedAt: 1_750_000_000,
+        )->toArray(), 3600);
+
+        $tooBigResp = new SnmpResponse([], 'Error in packet. Reason: (tooBig)', 2);
+        $this->profiler->recordQuery($this->makeEvent($device, 'snmpget', 0.020, new SnmpResponse(['sysUpTime.0' => '100'])));
+        $this->profiler->recordQuery($this->makeEvent($device, 'snmpget', 0.050, $tooBigResp));
+        $this->profiler->recordQuery($this->makeEvent($device, 'snmpbulkwalk', 0.100, new SnmpResponse(['ifDescr.1' => 'eth0'])));
+
+        $profile = $this->profiler->finalizePoll($device, 1_750_000_060);
+        $this->assertInstanceOf(SnmpAdaptiveProfile::class, $profile);
+        $this->assertSame(30, $profile->optimalMaxRep);
+        $this->assertSame(0, $profile->tooBig);
+
+        // Standalone bulk-walk tooBig on a reachable device halves once (30 -> 15)
+        $this->profiler->recordQuery($this->makeEvent($device, 'snmpget', 0.020, new SnmpResponse(['sysUpTime.0' => '101'])));
+        $this->profiler->recordQuery($this->makeEvent($device, 'snmpbulkwalk', 0.050, $tooBigResp));
+        $backedOff = $this->profiler->finalizePoll($device, 1_750_000_120);
+        $this->assertInstanceOf(SnmpAdaptiveProfile::class, $backedOff);
+        $this->assertSame(15, $backedOff->optimalMaxRep);
+        $this->assertSame(1, $backedOff->tooBig);
+    }
+
+    public function testOutlierRttSamplesSlowWalkMultiplierGlobalTimeoutFloorAndAttribsReadFailOpen(): void
+    {
+        LibrenmsConfig::set('snmp.adaptive.enable', true);
+
+        // Retry-inflated outliers (1025ms, 2025ms) are dropped when computing cycle median RTT
+        $device = $this->makeDevice(111);
+        Cache::forget('snmp:adaptive:device:111');
+        foreach ([0.020, 0.022, 0.025, 1.025, 2.025] as $dur) {
+            $this->profiler->recordQuery($this->makeEvent($device, 'snmpget', $dur, new SnmpResponse(['sysUpTime.0' => '1'])));
+        }
+        $outlierProfile = $this->profiler->finalizePoll($device, 1_750_000_000);
+        $this->assertInstanceOf(SnmpAdaptiveProfile::class, $outlierProfile);
+        $this->assertEqualsWithDelta(22.0, $outlierProfile->avgRttMs, 0.01);
+
+        // 240ms RTT agent returning No Such Object in 2.6s (< 240 * 15 = 3600ms) must NOT halve max_repeaters
+        $wanDevice = $this->makeDevice(112);
+        Cache::forget('snmp:adaptive:device:112');
+        $this->profiler->recordQuery($this->makeEvent($wanDevice, 'snmpget', 0.240, new SnmpResponse(['sysUpTime.0' => '1'])));
+        $this->profiler->recordQuery($this->makeEvent($wanDevice, 'snmpbulkwalk', 2.600, new SnmpResponse([], '', 0)));
+        $wanOk = $this->profiler->finalizePoll($wanDevice, 1_750_000_000);
+        $this->assertInstanceOf(SnmpAdaptiveProfile::class, $wanOk);
+        $this->assertSame(50, $wanOk->optimalMaxRep);
+
+        // 4.0s stall (>= 3600ms) DOES halve max_repeaters
+        $this->profiler->recordQuery($this->makeEvent($wanDevice, 'snmpget', 0.240, new SnmpResponse(['sysUpTime.0' => '2'])));
+        $this->profiler->recordQuery($this->makeEvent($wanDevice, 'snmpbulkwalk', 4.000, new SnmpResponse([], '', 0)));
+        $wanSlow = $this->profiler->finalizePoll($wanDevice, 1_750_000_060);
+        $this->assertInstanceOf(SnmpAdaptiveProfile::class, $wanSlow);
+        $this->assertSame(25, $wanSlow->optimalMaxRep);
+
+        // Global snmp.timeout raised above 1s acts as timeout floor
+        LibrenmsConfig::set('snmp.timeout', 2.5);
+        $floorDevice = $this->makeDevice(113);
+        Cache::forget('snmp:adaptive:device:113');
+        $this->profiler->recordQuery($this->makeEvent($floorDevice, 'snmpget', 0.020, new SnmpResponse(['sysUpTime.0' => '1'])));
+        $floorProfile = $this->profiler->finalizePoll($floorDevice, 1_750_000_000);
+        $this->assertInstanceOf(SnmpAdaptiveProfile::class, $floorProfile);
+        $this->assertSame(2500, $floorProfile->timeoutMs);
+        LibrenmsConfig::set('snmp.timeout', 1);
+
+        // loadProfile() in attribs mode fails open when getAttrib() throws
+        LibrenmsConfig::set('snmp.adaptive.storage', 'attribs');
+        $brokenDevice = new class extends Device
+        {
+            public function getAttrib(mixed $name, mixed $default = null): mixed
+            {
+                throw new \RuntimeException('DB read failed');
+            }
+        };
+        $brokenDevice->device_id = 202;
+        $this->assertNull($this->profiler->loadProfile($brokenDevice));
     }
 
     private function makeDevice(int $id): Device

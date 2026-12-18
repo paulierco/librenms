@@ -33,7 +33,7 @@ lnms config:set graph.backend auto
 - **Processors (`device_processor`, `processor_usage`)** — queries `processors_usage` / `processor_usage`.
 - **Mempools (`device_mempool`, `mempool_usage`)** — queries `mempool_perc` / `mempools_perc` (or `mempool_used / (mempool_used + mempool_free) * 100`).
 - **Storage (`device_storage`, `storage_usage`)** — queries `storage_perc` (or `storage_used / (storage_used + storage_free) * 100`).
-- **ICMP Latency (`device_icmp_perf`, `device_ping_perf`)** — queries `icmp-perf_avg` / `icmp_perf_avg` / `icmp_sla_rtt_avg` and `icmp-perf_max` / `icmp_perf_max` / `icmp_sla_rtt_max`.
+- **ICMP Latency (`device_icmp_perf`, `device_ping_perf`)** — queries `icmp-perf_avg` / `icmp_perf_avg` / `icmp_sla_rtt_avg`, and for `device_icmp_perf` also queries `icmp-perf_loss` / `icmp_perf_loss` / `icmp_sla_loss_pct` (falling back to `vector(0)`; standard LibreNMS ICMP polling emits `xmt`/`rcv` counts, so loss requires deriving from `xmt`/`rcv` or ingesting `icmp_sla_loss_pct`).
 - **Sensors (`sensor_*`)** — queries `sensor_sensor` and `ipmi_sensor` (by `sensor_class`/`sensor_type`/`sensor_index`, `sensor_descr`, canonical `{class,type,index|descr}`, or `sensor_id`).
 - **Uptime & Poller Performance (`device_uptime`, `device_poller_perf`, `device_poller_modules_perf`)** — queries `uptime_uptime` and `poller-perf_poller` / `poller_perf_poller`.
 

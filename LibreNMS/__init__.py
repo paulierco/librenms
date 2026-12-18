@@ -246,6 +246,30 @@ def normalize_wait(seconds):
     return wait if seconds < 1 else ceil(wait)
 
 
+_ALLOWED_REDIS_SCHEMES = {"tcp", "tls", "rediss"}
+
+
+def normalize_redis_scheme(scheme, setting_name="REDIS_SCHEME"):
+    """Normalize and validate a Redis or Sentinel scheme.
+
+    Strips and lowercases string values, treats empty/whitespace strings as None,
+    and raises ValueError for unsupported schemes instead of downgrading to tcp.
+    """
+    if scheme is None:
+        return None
+    if isinstance(scheme, str):
+        norm = scheme.strip().lower()
+        if not norm:
+            return None
+        if norm in _ALLOWED_REDIS_SCHEMES:
+            return norm
+    raise ValueError(
+        "Invalid {} value {!r}; expected one of: tcp, tls, rediss".format(
+            setting_name, scheme
+        )
+    )
+
+
 def reset_signals():
     # https://bugs.python.org/issue38435
     # https://bugs.python.org/issue32985
@@ -439,33 +463,72 @@ class RecurringTimer:
         self._timer_thread = None
         self._thread_name = thread_name
         self._event = threading.Event()
+        self._lock = threading.Lock()
+
+    def _timer_label(self):
+        return self._thread_name or getattr(self.target, "__name__", self.target)
 
     def _loop(self, stop_event):
+        warned_invalid_duration = False
         while not stop_event.is_set():
-            stop_event.wait(normalize_wait(self.duration))
+            try:
+                if self.duration <= 0:
+                    if not warned_invalid_duration:
+                        logger.warning(
+                            "Recurring timer %s received non-positive duration %r; defaulting wait to 1.0s",
+                            self._timer_label(),
+                            self.duration,
+                        )
+                        warned_invalid_duration = True
+                    wait_time = 1.0
+                else:
+                    warned_invalid_duration = False
+                    wait_time = normalize_wait(self.duration)
+            except Exception:
+                logger.exception(
+                    "Recurring timer %s failed to compute wait interval for duration=%r",
+                    self._timer_label(),
+                    self.duration,
+                )
+                wait_time = 1.0
+            stop_event.wait(wait_time)
             if not stop_event.is_set():
                 try:
                     self.target()
                 except Exception:
                     logger.exception(
                         "Recurring timer %s callback failed",
-                        self._thread_name
-                        or getattr(self.target, "__name__", self.target),
+                        self._timer_label(),
                     )
 
     def start(self):
-        stop_event = threading.Event()
-        self._event = stop_event
-        self._timer_thread = threading.Thread(
-            target=self._loop, args=(stop_event,), daemon=True
-        )
-        if self._thread_name:
-            self._timer_thread.name = self._thread_name
-        self._timer_thread.start()
+        with self._lock:
+            old_event = self._event
+            old_thread = self._timer_thread
+            if old_thread is not None and old_thread.is_alive():
+                old_event.set()
+                if old_thread is not threading.current_thread():
+                    old_thread.join(timeout=1.0)
+                if old_thread.is_alive():
+                    logger.warning(
+                        "Recurring timer %s previous thread is still alive; refusing to start duplicate thread",
+                        self._timer_label(),
+                    )
+                    return
+            stop_event = threading.Event()
+            self._event = stop_event
+            self._timer_thread = threading.Thread(
+                target=self._loop, args=(stop_event,), daemon=True
+            )
+            if self._thread_name:
+                self._timer_thread.name = self._thread_name
+            self._timer_thread.start()
 
     def stop(self):
-        self._event.set()
-        thread = self._timer_thread
+        with self._lock:
+            event = self._event
+            thread = self._timer_thread
+            event.set()
         if (
             thread is not None
             and thread.is_alive()
@@ -480,6 +543,9 @@ class LockResult(Enum):
     Evaluates truthy only for ACQUIRED so callers treating lock() as a boolean
     remain backwards-compatible while workers can distinguish backend errors
     from genuine lock contention.
+
+    Callers MUST use truthiness (``if res:``) or enum identity
+    (``res is LockResult.ACQUIRED``), never ``== True`` or ``is False``.
     """
 
     ACQUIRED = "acquired"
@@ -496,6 +562,9 @@ class RenewalResult(Enum):
     Evaluates truthy only for RENEWED so callers treating renew_lock() as a
     boolean remain backwards-compatible while LockRenewer can distinguish
     transient backend errors (retryable) from genuine ownership loss (stop).
+
+    Callers MUST use truthiness (``if res:``) or enum identity
+    (``res is RenewalResult.RENEWED``), never ``== True`` or ``is False``.
     """
 
     RENEWED = "renewed"
@@ -507,7 +576,12 @@ class RenewalResult(Enum):
 
 
 class Lock:
-    """Base lock class this is not thread safe"""
+    """Base lock class this is not thread safe.
+
+    ``lock()`` returns :class:`LockResult` and ``renew_lock()`` returns
+    :class:`RenewalResult`. Callers MUST test truthiness or enum identity,
+    not ``== True`` or ``is False``.
+    """
 
     def __init__(self):
         self._locks = {}  # store a tuple (owner, expiration)
@@ -518,7 +592,7 @@ class Lock:
         :param allow_owner_relock:
         :param name: str the name of the lock
         :param owner: str a unique name for the locking node
-        :param expiration: int in seconds
+        :param expiration: int in seconds (values <= 0 expire immediately in Lock/ThreadingLock)
         """
         if (
             (name not in self._locks)
@@ -646,6 +720,17 @@ return 0
 
 
 class RedisLock(Lock):
+    """Redis-backed distributed lock using atomic Lua scripts.
+
+    ``lock()`` returns :class:`LockResult` and ``renew_lock()`` returns
+    :class:`RenewalResult`. Callers MUST test truthiness or enum identity,
+    not ``== True`` or ``is False``.
+
+    TTL values below 1 second are clamped to 1 second (unlike
+    :class:`Lock`/:class:`ThreadingLock`, where ``expiration <= 0`` expires
+    immediately).
+    """
+
     def __init__(self, namespace="lock", sentinel_kwargs=None, **redis_kwargs):
         import redis  # pylint: disable=import-error
         from redis.sentinel import Sentinel  # pylint: disable=import-error
@@ -691,7 +776,7 @@ class RedisLock(Lock):
             self._redis.eval("return 1", 0)
         except redis.exceptions.ResponseError as e:
             logger.critical(
-                "Redis EVAL permission is required for atomic distributed locks: %s",
+                "Redis EVAL permission (@scripting) is required for atomic distributed locks: %s",
                 repr(e),
             )
             raise
@@ -712,7 +797,7 @@ class RedisLock(Lock):
         :param allow_owner_relock: bool
         :param name: str the name of the lock
         :param owner: str a unique name for the locking node
-        :param expiration: int in seconds, 0 expiration means forever
+        :param expiration: int in seconds (values < 1 are clamped to 1s; unlike Lock/ThreadingLock where <= 0 expires immediately)
         """
         import redis  # pylint: disable=import-error
 
@@ -771,6 +856,7 @@ class RedisLock(Lock):
         """
         Atomically extend the TTL of an existing lock held by owner.
         Refuses to recreate expired or missing locks.
+        Values < 1 are clamped to 1 second.
         """
         import redis  # pylint: disable=import-error
 
@@ -835,13 +921,16 @@ class RedisLock(Lock):
                 redis.exceptions.ConnectionError,
                 redis.exceptions.ResponseError,
             ) as e:
+                remaining = names[i:]
                 logger.critical(
-                    "Unable to check status of %d locks because of a redis error: %s",
+                    "Unable to check status of %d locks because of a redis error (aborting remaining %d): %s",
                     len(chunk),
+                    len(remaining),
                     repr(e),
                 )
-                for name in chunk:
+                for name in remaining:
                     results[name] = True
+                break
         return results
 
     def print_locks(self):
@@ -908,7 +997,7 @@ class RedisUniqueQueue(object):
             self._redis.eval(_REDIS_QUEUE_CLEANUP_SCRIPT, 1, self.key)
         except redis.exceptions.ResponseError as e:
             logger.critical(
-                "Redis EVAL permission is required for distributed queue initialization (%s): %s",
+                "Redis EVAL permission (@scripting) is required for distributed queue initialization (%s): %s",
                 self.key,
                 repr(e),
             )
@@ -960,7 +1049,6 @@ class RedisUniqueQueue(object):
 
         if base_time is None:
             base_time = time()
-        ok = True
         for i in range(0, len(items), batch_size):
             chunk = items[i : i + batch_size]
             # Preserve global input priority order across all chunks under BZPOPMIN
@@ -974,14 +1062,15 @@ class RedisUniqueQueue(object):
                 redis.exceptions.ConnectionError,
                 redis.exceptions.ResponseError,
             ) as e:
-                ok = False
                 logger.critical(
-                    "Failed to put %d items in queue %s because of a redis error: %s",
+                    "Failed to put %d items in queue %s because of a redis error (aborting remaining %d): %s",
                     len(mapping),
                     self.key,
+                    len(items) - i,
                     repr(e),
                 )
-        return ok
+                return False
+        return True
 
     def get(self, block=True, timeout=None):
         import redis  # pylint: disable=import-error

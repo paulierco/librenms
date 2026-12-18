@@ -75,8 +75,136 @@ final class DispatcherPhpTest extends TestCase
 
     public function testParsePollerGroups(): void
     {
-        $this->assertSame([0, 2, 5], DispatcherRun::parsePollerGroups(' 0, 2 , foo, 5 '));
+        $this->assertSame([0, 2, 5], DispatcherRun::parsePollerGroups(' 5, 2 , foo, 0, 2, 5 '));
         $this->assertSame([], DispatcherRun::parsePollerGroups(''));
+    }
+
+    public function testRedisLockDropsConnectionWithoutLocalFallbackAndRequestsReconnect(): void
+    {
+        $conn = $this->createStub(\Illuminate\Redis\Connections\Connection::class);
+        $conn->method('__call')->willReturnCallback(static function (string $method): never {
+            throw new \RuntimeException("Redis down on {$method}");
+        });
+
+        // renew() failure on non-required distributed lock clears connection & flags reconnect
+        $lock = new RedisLock('test:', 'node-a', $conn, requireDistributed: false);
+        $this->assertTrue($lock->isDistributed());
+        $this->assertFalse($lock->shouldReconnect());
+        $this->assertFalse($lock->renew('cluster:master', 120));
+        $this->assertFalse($lock->isDistributed());
+        $this->assertTrue($lock->shouldReconnect());
+        $this->assertSame('unavailable', $lock->coordinationMode());
+        $this->assertFalse($lock->isHeldByUs('cluster:master'));
+        $this->assertFalse($lock->release('cluster:master'));
+        $this->assertSame(RedisLock::STATUS_UNAVAILABLE, $lock->acquireStatus('dev:1', 60));
+
+        // release() and isHeldByUs() failures also clear connection & flag reconnect
+        $releaseLock = new RedisLock('test:', 'node-a', $conn, requireDistributed: false);
+        $this->assertFalse($releaseLock->release('dev:1'));
+        $this->assertTrue($releaseLock->shouldReconnect());
+
+        $heldLock = new RedisLock('test:', 'node-a', $conn, requireDistributed: false);
+        $this->assertFalse($heldLock->isHeldByUs('cluster:master'));
+        $this->assertTrue($heldLock->shouldReconnect());
+
+        // Pure local lock never requests reconnect
+        $localLock = new RedisLock('test:', 'node-local');
+        $this->assertFalse($localLock->shouldReconnect());
+        $this->assertFalse($localLock->reconnect(0.0));
+    }
+
+    public function testMemoryPressureGateCgroupV2AncestorWalkReturnsMax(): void
+    {
+        $root = sys_get_temp_dir() . '/lnms-cgv2-' . uniqid('', true);
+        $slice = $root . '/system.slice';
+        $leaf = $slice . '/librenms-dispatcher.service';
+        $procCgroup = $root . '/proc_cgroup';
+        mkdir($leaf, 0777, true);
+        try {
+            file_put_contents($procCgroup, "0::/system.slice/librenms-dispatcher.service\n");
+            // Root at 50%, parent slice at 88%, leaf at 40% -> max is 88%
+            file_put_contents($root . '/memory.max', '1000000000');
+            file_put_contents($root . '/memory.current', '500000000');
+            file_put_contents($slice . '/memory.max', '1000000000');
+            file_put_contents($slice . '/memory.current', '880000000');
+            file_put_contents($leaf . '/memory.max', '2000000000');
+            file_put_contents($leaf . '/memory.current', '800000000');
+
+            $gate = new MemoryPressureGate(
+                maxUsedPercent: 85.0,
+                cgroupCurrentPath: $root . '/memory.current',
+                cgroupMaxPath: $root . '/memory.max',
+                procMeminfoPath: '/nonexistent/meminfo',
+                procCgroupPath: $procCgroup,
+                cgroupRoot: $root,
+            );
+            $this->assertEqualsWithDelta(88.0, (float) $gate->usedPercent(), 0.01);
+            $this->assertTrue($gate->isUnderPressure());
+
+            // Parent drops to 30%, root is max -> leaf 40% wins
+            file_put_contents($root . '/memory.max', 'max');
+            file_put_contents($slice . '/memory.current', '300000000');
+            $this->assertEqualsWithDelta(40.0, (float) $gate->usedPercent(), 0.01);
+            $this->assertFalse($gate->isUnderPressure());
+        } finally {
+            foreach ([$leaf, $slice, $root] as $dir) {
+                @unlink($dir . '/memory.max');
+                @unlink($dir . '/memory.current');
+                @unlink($dir . '/memory.stat');
+            }
+            @unlink($procCgroup);
+            @rmdir($leaf);
+            @rmdir($slice);
+            @rmdir($root);
+        }
+    }
+
+    public function testMemoryPressureGateCgroupV1PathResolutionAndZeroInactiveFile(): void
+    {
+        $root = sys_get_temp_dir() . '/lnms-cgv1-' . uniqid('', true);
+        $memDefault = $root . '/memory';
+        $memSub = $memDefault . '/docker/abc123';
+        $procCgroup = $root . '/proc_cgroup';
+        mkdir($memSub, 0777, true);
+        try {
+            file_put_contents($procCgroup, "5:cpu,memory:/docker/abc123\n");
+            file_put_contents($memSub . '/memory.usage_in_bytes', '900000000');
+            file_put_contents($memSub . '/memory.limit_in_bytes', '1000000000');
+            // Explicit total_inactive_file 0 must NOT fall back to cache
+            file_put_contents($memSub . '/memory.stat', "total_inactive_file 0\ncache 500000000\n");
+
+            $gate = new MemoryPressureGate(
+                maxUsedPercent: 85.0,
+                cgroupCurrentPath: $root . '/memory.current',
+                cgroupMaxPath: $root . '/memory.max',
+                procMeminfoPath: '/nonexistent/meminfo',
+                procCgroupPath: $procCgroup,
+                cgroupRoot: $root,
+            );
+            $this->assertEqualsWithDelta(90.0, (float) $gate->usedPercent(), 0.01);
+
+            // Missing total_inactive_file falls back to cache
+            file_put_contents($memSub . '/memory.stat', "cache 500000000\n");
+            $this->assertEqualsWithDelta(40.0, (float) $gate->usedPercent(), 0.01);
+
+            // Unreadable subsystem path falls back to <root>/memory
+            file_put_contents($procCgroup, "5:memory:/missing/pod\n");
+            file_put_contents($memDefault . '/memory.usage_in_bytes', '700000000');
+            file_put_contents($memDefault . '/memory.limit_in_bytes', '1000000000');
+            file_put_contents($memDefault . '/memory.stat', "total_inactive_file 100000000\n");
+            $this->assertEqualsWithDelta(60.0, (float) $gate->usedPercent(), 0.01);
+        } finally {
+            foreach ([$memSub, $memDefault] as $dir) {
+                @unlink($dir . '/memory.usage_in_bytes');
+                @unlink($dir . '/memory.limit_in_bytes');
+                @unlink($dir . '/memory.stat');
+            }
+            @unlink($procCgroup);
+            @rmdir($memSub);
+            @rmdir($memDefault . '/docker');
+            @rmdir($memDefault);
+            @rmdir($root);
+        }
     }
 
     public function testRedisLockDistributedUnavailableAndLocalPrune(): void

@@ -27,7 +27,13 @@ class UnusedPortsReport extends LnmsCommand
 
     public function handle(): int
     {
-        $limit = max(1, (int) $this->option('limit'));
+        $rawLimit = trim((string) ($this->option('limit') ?? '200'));
+        if (! ctype_digit($rawLimit) || (int) $rawLimit <= 0) {
+            $this->error("Invalid --limit value '{$rawLimit}'. Expected a positive integer.");
+
+            return self::INVALID;
+        }
+        $limit = (int) $rawLimit;
         $deviceOpt = $this->option('device');
         $deviceId = null;
         if ($deviceOpt !== null && trim((string) $deviceOpt) !== '') {
@@ -43,7 +49,13 @@ class UnusedPortsReport extends LnmsCommand
         $mac = trim((string) ($this->option('mac') ?? ''));
 
         if ($mac !== '') {
-            $rows = PortActivityTracker::findMacHistory($mac, $limit, $deviceId !== null ? [$deviceId] : null);
+            $normalizedMac = PortActivityTracker::normalizeMac($mac);
+            if ($normalizedMac === '') {
+                $this->error("Invalid --mac value '{$mac}'. Expected a valid IEEE 802 MAC address.");
+
+                return self::INVALID;
+            }
+            $rows = PortActivityTracker::findMacHistory($normalizedMac, $limit, $deviceId !== null ? [$deviceId] : null);
             if ((bool) $this->option('json')) {
                 $this->line((string) json_encode($rows, JSON_PRETTY_PRINT));
 

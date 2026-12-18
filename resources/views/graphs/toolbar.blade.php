@@ -192,38 +192,40 @@
                             <x-toggle size="compact" label-first :label="__('graph.options.mirror')" x-bind:checked="options.mirror"
                                       x-on:change="setOption('mirror', $event.target.checked)"></x-toggle>
                         </div>
-
-                        @if (\App\Facades\LibrenmsConfig::get('victoriametrics.enable', false))
-                            @php
-                                $defaultBackend = (string) \App\Facades\LibrenmsConfig::get('graph.backend', 'rrd');
-                                if (! in_array($defaultBackend, ['auto', 'victoriametrics', 'rrd'], true)) {
-                                    $defaultBackend = 'rrd';
-                                }
-                                $queryBackend = request()->input('backend');
-                                $selectedBackend = (is_string($queryBackend) && in_array($queryBackend, ['auto', 'victoriametrics', 'rrd'], true))
-                                    ? $queryBackend
-                                    : $defaultBackend;
-                            @endphp
-                            <div class="{{ $row }}">
-                                <span id="graph-data-backend" class="{{ $rowLabel }}">Data source</span>
-                                <div class="{{ $segments }}" role="group" aria-labelledby="graph-data-backend">
-                                    @foreach (['auto' => 'Auto', 'victoriametrics' => 'VM', 'rrd' => 'RRD'] as $backendVal => $backendLbl)
-                                        <button type="button" class="{{ $segment }}"
-                                                aria-pressed="{{ $selectedBackend === $backendVal ? 'true' : 'false' }}"
-                                                x-on:click="(() => { const u = new URL(withShownRange(window.location.href), window.location.origin); u.searchParams.set('backend', '{{ $backendVal }}'); window.location = u.toString(); })()">{{ $backendLbl }}</button>
-                                    @endforeach
-                                </div>
-                            </div>
-                            <div class="tw:flex tw:items-center tw:justify-between tw:text-xs tw:text-gray-500 tw:dark:text-gray-400">
-                                <span>Active source</span>
-                                <span id="graph-active-backend" class="tw:font-semibold">—</span>
-                            </div>
-                        @endif
                     @else
                         @foreach ($imageOptions as $option)
                             <x-toggle size="compact" label-first :label="$option['label']" :checked="$option['checked']"
                                       x-on:change="window.location = withShownRange({{ Js::from($option['link']) }})"></x-toggle>
                         @endforeach
+                    @endif
+
+                    @if (\App\Facades\LibrenmsConfig::get('victoriametrics.enable', false))
+                        @php
+                            $defaultBackend = (string) \App\Facades\LibrenmsConfig::get('graph.backend', 'rrd');
+                            if (! in_array($defaultBackend, ['auto', 'victoriametrics', 'rrd'], true)) {
+                                $defaultBackend = 'rrd';
+                            }
+                            $queryBackend = request()->input('backend');
+                            $selectedBackend = (is_string($queryBackend) && in_array($queryBackend, ['auto', 'victoriametrics', 'rrd'], true))
+                                ? $queryBackend
+                                : $defaultBackend;
+                        @endphp
+                        <div class="{{ $row }}">
+                            <span id="graph-data-backend" class="{{ $rowLabel }}">Data source</span>
+                            <div class="{{ $segments }}" role="group" aria-labelledby="graph-data-backend">
+                                @foreach (['auto' => 'Auto', 'victoriametrics' => 'VM', 'rrd' => 'RRD'] as $backendVal => $backendLbl)
+                                    <button type="button" class="{{ $segment }}"
+                                            aria-pressed="{{ $selectedBackend === $backendVal ? 'true' : 'false' }}"
+                                            x-on:click="(() => { const u = new URL(withShownRange(window.location.href), window.location.origin); u.searchParams.set('backend', '{{ $backendVal }}'); window.location = u.toString(); })()">{{ $backendLbl }}</button>
+                                @endforeach
+                            </div>
+                        </div>
+                        @if ($drawInBrowser)
+                            <div class="tw:flex tw:items-center tw:justify-between tw:text-xs tw:text-gray-500 tw:dark:text-gray-400">
+                                <span>Active source</span>
+                                <span id="graph-active-backend" class="tw:font-semibold">—</span>
+                            </div>
+                        @endif
                     @endif
                 </section>
 

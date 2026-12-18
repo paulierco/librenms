@@ -17,8 +17,8 @@ use Illuminate\Support\Facades\Redis;
  * `mempools`, `sensors`, `os`, `hr-mib`, `ports-poe`) continues on every poll cycle.
  *
  * Manual polls (`lnms device:poll -m <module>`) and event-driven refresh triggers
- * (`triggerDeviceRefresh()`, e.g. on `sysUpTime` reset or interface-count change) always
- * bypass throttling immediately.
+ * (`triggerDeviceRefresh()`, e.g. on `sysUpTime` reset in `PollDevice` or real-time
+ * syslog/trap events in `AsyncEventReceiver`) always bypass throttling immediately.
  */
 final class ModuleThrottle
 {
@@ -111,7 +111,7 @@ final class ModuleThrottle
             return false;
         }
 
-        // Event-driven refresh trigger (e.g. device reboot, ifNumber change, syslog/trap)
+        // Event-driven refresh trigger (e.g. device reboot, syslog/trap)
         $forceTs = self::readTimestamp("{$prefix}:device:{$deviceId}:force", 'ts');
         if ($forceTs !== null && $forceTs > $lastTs) {
             return false;
@@ -125,7 +125,7 @@ final class ModuleThrottle
     /**
      * Record a successful poll timestamp for `$module` on `$deviceId`.
      */
-    public static function recordPolled(int $deviceId, string $module, ?int $now = null): void
+    public static function recordPolled(int $deviceId, string $module, ?float $timestamp = null): void
     {
         if ($deviceId <= 0 || ! self::isEnabled()) {
             return;
@@ -136,7 +136,7 @@ final class ModuleThrottle
             return;
         }
 
-        $nowStr = $now !== null ? (string) $now : sprintf('%.6f', microtime(true));
+        $nowStr = $timestamp !== null ? sprintf('%.6f', $timestamp) : sprintf('%.6f', microtime(true));
         $prefix = self::redisPrefix();
         $ttl = max($interval * 2, 3600);
 

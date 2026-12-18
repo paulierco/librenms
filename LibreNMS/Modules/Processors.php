@@ -71,7 +71,10 @@ class Processors implements Module
             return;
         }
 
-        if (! $os instanceof ProcessorPolling && FastPoller::shouldSkipPhpProcessors($os->getDeviceId())) {
+        $allNumericProcessors = $processors->every(
+            static fn (Processor $processor): bool => NumericSnmp::allNumeric([trim((string) $processor->processor_oid)])
+        );
+        if (! $os instanceof ProcessorPolling && $allNumericProcessors && FastPoller::shouldSkipPhpProcessors($os->getDeviceId())) {
             Log::info('Skipping PHP processors polling: freshly handled by librenms-fast-poller');
 
             return;

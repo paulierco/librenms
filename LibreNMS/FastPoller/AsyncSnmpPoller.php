@@ -48,7 +48,7 @@ final class AsyncSnmpPoller
         7 => 'lowerLayerDown',
     ];
 
-    /** @var array<string, array{engine_id:string, boots:int, time:int, synced_at:float}> */
+    /** @var array<string, array{engine_id:string, boots:int, time:int, synced_at:float, synced_mono?:float}> */
     private array $v3EngineCache = [];
 
     /**
@@ -64,7 +64,9 @@ final class AsyncSnmpPoller
         $activeEngKeys = [];
         foreach ($devices as $dev) {
             if (($dev['version'] ?? 2) === 3 && isset($dev['ip'], $dev['port'])) {
-                $activeEngKeys["{$dev['ip']}:{$dev['port']}"] = true;
+                $target = self::normalizeTargetIp((string) $dev['ip']);
+                $keyIp = $target !== null ? $target['ip'] : (string) $dev['ip'];
+                $activeEngKeys["{$keyIp}:{$dev['port']}"] = true;
             }
         }
         foreach (array_keys($this->v3EngineCache) as $cachedKey) {
@@ -84,7 +86,7 @@ final class AsyncSnmpPoller
         $pollSensors = (bool) $cfg->get('polling', 'poll_sensors', false);
         $pollStorage = (bool) $cfg->get('polling', 'poll_storage', false);
         $pollBgp = (bool) $cfg->get('polling', 'poll_bgp', false);
-        $bufBytes = (int) $cfg->get('general', 'socket_buffer_bytes', 16777216);
+        $bufBytes = max(65536, (int) $cfg->get('general', 'socket_buffer_bytes', 16777216));
 
         $sock4 = socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
         if ($sock4 === false) {
@@ -249,6 +251,9 @@ final class AsyncSnmpPoller
                     if ($rawNum !== null) {
                         $devProcsOk++;
                         $prec = (int) $pr['precision'];
+                        if ($prec === 0) {
+                            $prec = 1;
+                        }
                         $base = $prec < 0 ? 100.0 : 0.0;
                         $usage = (int) round(max(0.0, min(100.0, $base + ($rawNum / $prec))));
                         $devProcUpdates[] = ['device_id' => $did, 'id' => $pr['processor_id'], 'usage' => $usage];
@@ -390,18 +395,26 @@ final class AsyncSnmpPoller
                 $devSensorTsdb = [];
                 foreach ($devSensors as $sn) {
                     $rawNum = self::extractNumber($st['scalar_data'][$sn['oid']] ?? null);
-                    // Reject LibreNMS invalid sentinel (-32768) and non-finite numbers
-                    if ($rawNum !== null && is_finite($rawNum) && $rawNum !== -32768.0) {
-                        $devSensorsOk++;
+                    $divisor = (float) ($sn['divisor'] ?? 1.0);
+                    $multiplier = (float) ($sn['multiplier'] ?? 1.0);
+                    // Reject LibreNMS invalid sentinel (-32768), zero divisor, and non-finite raw/scaled numbers
+                    if ($rawNum !== null && is_finite($rawNum) && $rawNum !== -32768.0 && $divisor !== 0.0 && is_finite($divisor) && is_finite($multiplier)) {
                         // Preserve full precision for high-divisor sensors (e.g. micro/pico optical power)
-                        $val = ($rawNum * $sn['multiplier']) / $sn['divisor'];
+                        $val = ($rawNum * $multiplier) / $divisor;
+                        if (! is_finite($val)) {
+                            continue;
+                        }
+                        $devSensorsOk++;
                         $valFmt = sprintf('%.17g', $val);
                         $devSensorUpdates[] = ['device_id' => $did, 'id' => $sn['sensor_id'], 'val' => $val];
+                        $sensorDescr = (string) ($sn['sensor_descr'] ?? '');
                         if ($rrdEnabled) {
                             $safeClass = self::safeRrdName((string) $sn['class']);
                             $safeType = self::safeRrdName((string) $sn['type']);
-                            $safeIdx = self::safeRrdName((string) $sn['index']);
-                            $rel = "{$safeHost}/sensor-{$safeClass}-{$safeType}-{$safeIdx}.rrd";
+                            $rrdId = (($sn['use_sensor_descr'] ?? false) && $sensorDescr !== '')
+                                ? self::safeRrdName($sensorDescr)
+                                : self::safeRrdName((string) $sn['index']);
+                            $rel = "{$safeHost}/sensor-{$safeClass}-{$safeType}-{$rrdId}.rrd";
                             if ($rrdOnlyExisting && ! is_file("{$rrdDir}/{$rel}")) {
                                 $missingSensorRrds++;
                             } else {
@@ -412,7 +425,8 @@ final class AsyncSnmpPoller
                             $cTag = Sinks::escapeTag((string) $sn['class']);
                             $tTag = Sinks::escapeTag((string) $sn['type']);
                             $iTag = Sinks::escapeTag((string) $sn['index']);
-                            $devSensorTsdb[] = "sensor,hostname={$hostTag},sensor_id={$sn['sensor_id']},sensor_class={$cTag},sensor_type={$tTag},sensor_index={$iTag} sensor={$valFmt} {$devTs}";
+                            $descrPart = $sensorDescr !== '' ? ',sensor_descr=' . Sinks::escapeTag($sensorDescr) : '';
+                            $devSensorTsdb[] = "sensor,hostname={$hostTag},sensor_id={$sn['sensor_id']},sensor_class={$cTag},sensor_type={$tTag},sensor_index={$iTag}{$descrPart} sensor={$valFmt} {$devTs}";
                         }
                     }
                 }
@@ -573,22 +587,29 @@ final class AsyncSnmpPoller
             } while (isset($inflightByReq[$reqId]));
             $st['req_id'] = $reqId;
             $dev = $st['dev'];
-            $isV6 = filter_var($dev['ip'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
-            $sock = $isV6 ? $sock6 : $sock4;
+            $target = self::normalizeTargetIp((string) $dev['ip']);
+            if ($target === null) {
+                $activeCount--;
+                $finishDevice($st, false);
+
+                return;
+            }
+            $sock = $target['is_v6'] ? $sock6 : $sock4;
             if (! $sock instanceof \Socket) {
                 $activeCount--;
                 $finishDevice($st, false);
 
                 return;
             }
+            $engKey = (string) ($st['eng_key'] ?? "{$target['ip']}:{$dev['port']}");
 
             try {
                 if ($st['phase'] === 'v3_disc') {
                     $pkt = SnmpV3::buildDiscovery($reqId, $reqId);
                 } else {
                     if ($dev['version'] === 3) {
-                        $engKey = "{$dev['ip']}:{$dev['port']}";
                         if (! isset($this->v3EngineCache[$engKey])) {
+                            $st['resume_phase'] = $st['phase'];
                             $st['phase'] = 'v3_disc';
                             $pkt = SnmpV3::buildDiscovery($reqId, $reqId);
                         } else {
@@ -619,11 +640,29 @@ final class AsyncSnmpPoller
                 return;
             }
 
-            $sent = @socket_sendto($sock, $pkt, strlen($pkt), 0, $dev['ip'], $dev['port']);
+            $sent = @socket_sendto($sock, $pkt, strlen($pkt), 0, $target['ip'], $dev['port']);
             if ($sent === false) {
-                // Retry once briefly on EAGAIN/ENOBUFS; otherwise let timeout/retry loop handle it
-                usleep(200);
-                $sent = @socket_sendto($sock, $pkt, strlen($pkt), 0, $dev['ip'], $dev['port']);
+                $errno = socket_last_error($sock);
+                socket_clear_error($sock);
+                $hard = (defined('SOCKET_EMSGSIZE') && $errno === SOCKET_EMSGSIZE)
+                    || (defined('SOCKET_ENETUNREACH') && $errno === SOCKET_ENETUNREACH)
+                    || (defined('SOCKET_EHOSTUNREACH') && $errno === SOCKET_EHOSTUNREACH)
+                    || (defined('SOCKET_EINVAL') && $errno === SOCKET_EINVAL);
+                if ($hard) {
+                    $activeCount--;
+                    $finishDevice($st, false);
+
+                    return;
+                }
+                $transient = (defined('SOCKET_EAGAIN') && $errno === SOCKET_EAGAIN)
+                    || (defined('SOCKET_EWOULDBLOCK') && $errno === SOCKET_EWOULDBLOCK)
+                    || (defined('SOCKET_ENOBUFS') && $errno === SOCKET_ENOBUFS);
+                if ($transient) {
+                    $sent = @socket_sendto($sock, $pkt, strlen($pkt), 0, $target['ip'], $dev['port']);
+                    if ($sent === false) {
+                        socket_clear_error($sock);
+                    }
+                }
             }
             if ($sent !== false) {
                 $packetsSent++;
@@ -680,12 +719,17 @@ final class AsyncSnmpPoller
 
         $startDevice = function (array $dev) use (&$activeCount, $maxRepInit, $pollPorts, $sendStep, $advanceScalarOrFinish, $finishDevice): void {
             $activeCount++;
+            $target = self::normalizeTargetIp((string) ($dev['ip'] ?? ''));
+            $engKey = $target !== null ? "{$target['ip']}:{$dev['port']}" : "{$dev['ip']}:{$dev['port']}";
             $st = [
                 'dev' => $dev,
+                'eng_key' => $engKey,
                 'phase' => 'ports',
+                'resume_phase' => 'ports',
                 'group_idx' => 0,
                 'bases' => self::PORT_GROUPS[0],
                 'cursors' => self::PORT_GROUPS[0],
+                'pending_col_batches' => [],
                 'walk_steps' => 0,
                 'max_rep' => $maxRepInit,
                 'retries' => 0,
@@ -699,6 +743,12 @@ final class AsyncSnmpPoller
                 'req_id' => 0,
                 'deadline' => 0.0,
             ];
+            if ($target === null) {
+                $activeCount--;
+                $finishDevice($st, false);
+
+                return;
+            }
             if ($dev['version'] === 3) {
                 if (! is_array($dev['v3'])) {
                     $activeCount--;
@@ -706,8 +756,8 @@ final class AsyncSnmpPoller
 
                     return;
                 }
-                $engKey = "{$dev['ip']}:{$dev['port']}";
                 if (! isset($this->v3EngineCache[$engKey])) {
+                    $st['resume_phase'] = 'ports';
                     $st['phase'] = 'v3_disc';
                     $sendStep($st);
 
@@ -764,19 +814,22 @@ final class AsyncSnmpPoller
                             if ($verTlv === null || $verTlv[0] !== Ber::TAG_INT) {
                                 continue;
                             }
-                            $ver = Ber::decInt($buf, $verTlv[1], $verTlv[2]);
+                            $ver = Ber::decIntStrict($buf, $verTlv[1], $verTlv[2], 5);
+                            if ($ver === null) {
+                                continue;
+                            }
 
                             if ($ver === 3) {
                                 $hdrPeek = Ber::decTlv($buf, $verTlv[3], $mEnd);
-                                if ($hdrPeek === null) {
+                                if ($hdrPeek === null || $hdrPeek[0] !== Ber::TAG_SEQ) {
                                     continue;
                                 }
                                 $midPeek = Ber::decTlv($buf, $hdrPeek[1], $hdrPeek[1] + $hdrPeek[2]);
-                                if ($midPeek === null) {
+                                if ($midPeek === null || $midPeek[0] !== Ber::TAG_INT) {
                                     continue;
                                 }
-                                $msgId = Ber::decInt($buf, $midPeek[1], $midPeek[2]);
-                                if (! isset($inflightByReq[$msgId])) {
+                                $msgId = Ber::decIntStrict($buf, $midPeek[1], $midPeek[2], 5);
+                                if ($msgId === null || ! isset($inflightByReq[$msgId])) {
                                     continue;
                                 }
                                 $st = $inflightByReq[$msgId];
@@ -789,8 +842,9 @@ final class AsyncSnmpPoller
                                     continue;
                                 }
                                 $isDisc = $st['phase'] === 'v3_disc';
-                                $engKey = "{$st['dev']['ip']}:{$st['dev']['port']}";
-                                $parsed = SnmpV3::parseResponse($buf, $verTlv[3], $mEnd, $st['dev']['v3'], allowUnauthReport: $isDisc);
+                                $engKey = (string) $st['eng_key'];
+                                $expectedEng = $isDisc ? null : ($this->v3EngineCache[$engKey] ?? null);
+                                $parsed = SnmpV3::parseResponse($buf, $verTlv[3], $mEnd, $st['dev']['v3'], allowUnauthReport: $isDisc, expectedEngine: $expectedEng);
                                 if ($parsed === null && ! $isDisc && $st['v3_resyncs'] < 2) {
                                     // RFC 3414: agents send unauthenticated usmStatsUnknownEngineIDs Reports after reboot
                                     $unauthReport = SnmpV3::parseResponse($buf, $verTlv[3], $mEnd, $st['dev']['v3'], allowUnauthReport: true);
@@ -805,7 +859,10 @@ final class AsyncSnmpPoller
                                         if ($hasUnknownEngineOid) {
                                             unset($inflightByReq[$msgId], $this->v3EngineCache[$engKey]);
                                             $st['v3_resyncs']++;
-                                            $st['phase'] = 'v3_disc';
+                                            if ($st['phase'] !== 'v3_disc') {
+                                                $st['resume_phase'] = $st['phase'];
+                                                $st['phase'] = 'v3_disc';
+                                            }
                                             $sendStep($st);
                                             continue;
                                         }
@@ -823,45 +880,90 @@ final class AsyncSnmpPoller
                                         $finishDevice($st, false);
                                         continue;
                                     }
+                                    $latched = $parsed['boots'] >= 2147483647;
                                     $this->v3EngineCache[$engKey] = [
                                         'engine_id' => $parsed['engine_id'],
-                                        'boots' => $parsed['boots'],
-                                        'time' => $parsed['time'],
+                                        'boots' => $latched ? 2147483647 : $parsed['boots'],
+                                        'time' => $latched ? 0 : $parsed['time'],
                                         'synced_at' => microtime(true),
+                                        'synced_mono' => hrtime(true) / 1e9,
                                     ];
-                                    $st['phase'] = 'ports';
+                                    $resume = (string) ($st['resume_phase'] ?? 'ports');
                                     $st['retries'] = 0;
-                                    if ($pollPorts && ($st['dev']['ports_eligible'] ?? true) && $st['dev']['ports'] !== []) {
-                                        $sendStep($st);
+                                    if ($resume === 'scalar_get') {
+                                        $st['phase'] = 'scalar_get';
+                                        if ($st['get_oids'] !== []) {
+                                            $sendStep($st);
+                                        } else {
+                                            $activeCount--;
+                                            $finishDevice($st, true);
+                                        }
                                     } else {
-                                        $advanceScalarOrFinish($st);
+                                        $st['phase'] = 'ports';
+                                        if ($pollPorts && ($st['dev']['ports_eligible'] ?? true) && $st['dev']['ports'] !== []) {
+                                            $sendStep($st);
+                                        } else {
+                                            $advanceScalarOrFinish($st);
+                                        }
                                     }
                                     continue;
                                 }
 
-                                // Refresh cached engine time/boots on every verified response so clocks never drift
+                                // Update cached engine boots/time monotonically per RFC 3414 §3.2.7a; latch boots === 2147483647
                                 if ($parsed['engine_id'] !== '') {
-                                    $this->v3EngineCache[$engKey] = [
-                                        'engine_id' => $parsed['engine_id'],
-                                        'boots' => $parsed['boots'],
-                                        'time' => $parsed['time'],
-                                        'synced_at' => microtime(true),
-                                    ];
+                                    $cached = $this->v3EngineCache[$engKey] ?? null;
+                                    $newBoots = $parsed['boots'];
+                                    $newTime = $parsed['time'];
+                                    if ($cached !== null && $cached['engine_id'] === $parsed['engine_id']) {
+                                        if ($cached['boots'] >= 2147483647 || $newBoots >= 2147483647) {
+                                            $this->v3EngineCache[$engKey] = [
+                                                'engine_id' => $parsed['engine_id'],
+                                                'boots' => 2147483647,
+                                                'time' => 0,
+                                                'synced_at' => microtime(true),
+                                                'synced_mono' => hrtime(true) / 1e9,
+                                            ];
+                                        } elseif ($newBoots > $cached['boots'] || ($newBoots === $cached['boots'] && $newTime > $cached['time'])) {
+                                            $this->v3EngineCache[$engKey] = [
+                                                'engine_id' => $parsed['engine_id'],
+                                                'boots' => $newBoots,
+                                                'time' => $newTime,
+                                                'synced_at' => microtime(true),
+                                                'synced_mono' => hrtime(true) / 1e9,
+                                            ];
+                                        }
+                                    } else {
+                                        $latched = $newBoots >= 2147483647;
+                                        $this->v3EngineCache[$engKey] = [
+                                            'engine_id' => $parsed['engine_id'],
+                                            'boots' => $latched ? 2147483647 : $newBoots,
+                                            'time' => $latched ? 0 : $newTime,
+                                            'synced_at' => microtime(true),
+                                            'synced_mono' => hrtime(true) / 1e9,
+                                        ];
+                                    }
                                 }
 
-                                // Handle post-reboot / clock-drift authenticated Report PDUs (usmStatsNotInTimeWindows)
+                                // Only retry authenticated usmStatsNotInTimeWindows Reports; fail fast on permanent USM errors
                                 if ($parsed['is_report']) {
-                                    if ($st['v3_resyncs'] < 2 && $parsed['engine_id'] !== '') {
+                                    $reportOid = $parsed['report_oid'] ?? ($parsed['pdu']['varbinds'][0][0] ?? null);
+                                    $isTimeWindow = $reportOid === '.1.3.6.1.6.3.15.1.1.2.0';
+                                    if ($isTimeWindow && $st['v3_resyncs'] < 2 && $parsed['engine_id'] !== '' && $parsed['boots'] < 2147483647) {
                                         $st['v3_resyncs']++;
                                         $sendStep($st);
                                     } else {
-                                        unset($this->v3EngineCache[$engKey]);
+                                        if (! $isTimeWindow || $parsed['boots'] < 2147483647) {
+                                            unset($this->v3EngineCache[$engKey]);
+                                        }
                                         $activeCount--;
                                         $finishDevice($st, false);
                                     }
                                     continue;
                                 }
                                 $pdu = $parsed['pdu'];
+                                if ($pdu['tag'] !== Ber::PDU_RESPONSE) {
+                                    continue;
+                                }
                             } else {
                                 $commTlv = Ber::decTlv($buf, $verTlv[3], $mEnd);
                                 if ($commTlv === null || $commTlv[0] !== Ber::TAG_OCTET) {
@@ -884,7 +986,7 @@ final class AsyncSnmpPoller
                                     continue;
                                 }
                                 $pdu = Ber::parsePdu($buf, $commTlv[3], $mEnd);
-                                if ($pdu === null || $pdu['req_id'] !== $reqId) {
+                                if ($pdu === null || $pdu['tag'] !== Ber::PDU_RESPONSE || $pdu['req_id'] !== $reqId) {
                                     continue;
                                 }
                                 unset($inflightByReq[$reqId]);
@@ -893,10 +995,29 @@ final class AsyncSnmpPoller
                             $errStatus = array_key_exists('err_status', $pdu) ? (int) $pdu['err_status'] : -1;
                             if ($st['phase'] === 'ports') {
                                 if ($errStatus !== 0) {
-                                    if ($errStatus === 1 && $st['max_rep'] > 5) {
-                                        $st['max_rep'] = max(5, intdiv($st['max_rep'], 2));
-                                        $sendStep($st);
-                                        continue;
+                                    if ($errStatus === 1) {
+                                        $nCols = max(1, count($st['bases']));
+                                        $curPerCol = max(1, intdiv($st['max_rep'], $nCols));
+                                        $newMaxRep = max($nCols, intdiv($st['max_rep'], 2));
+                                        $newPerCol = max(1, intdiv($newMaxRep, $nCols));
+                                        if ($newPerCol < $curPerCol) {
+                                            $st['max_rep'] = $newMaxRep;
+                                            $sendStep($st);
+                                            continue;
+                                        }
+                                        if ($nCols > 1) {
+                                            $half = max(1, intdiv($nCols, 2));
+                                            $st['pending_col_batches'][] = [
+                                                'bases' => array_slice($st['bases'], $half),
+                                                'cursors' => array_slice($st['cursors'], $half),
+                                            ];
+                                            $st['bases'] = array_slice($st['bases'], 0, $half);
+                                            $st['cursors'] = array_slice($st['cursors'], 0, $half);
+                                            $st['max_rep'] = $half;
+                                            $st['retries'] = 0;
+                                            $sendStep($st);
+                                            continue;
+                                        }
                                     }
                                     $st['ports_error'] = true;
                                     $advanceScalarOrFinish($st);
@@ -904,6 +1025,11 @@ final class AsyncSnmpPoller
                                 }
                                 $bases = $st['bases'];
                                 $nCols = count($bases);
+                                if ($pdu['varbinds'] !== [] && count($pdu['varbinds']) < $nCols) {
+                                    $st['ports_error'] = true;
+                                    $advanceScalarOrFinish($st);
+                                    continue;
+                                }
                                 $newCursors = [];
                                 $newBases = [];
                                 $lastOidPerCol = array_fill(0, $nCols, null);
@@ -916,15 +1042,23 @@ final class AsyncSnmpPoller
                                         continue;
                                     }
                                     $base = $bases[$colIdx];
-                                    if ($vTag === Ber::TAG_END_OF_MIB || $val === null) {
+                                    if ($vTag === Ber::TAG_END_OF_MIB || $vTag === Ber::TAG_NO_SUCH_OBJ) {
                                         $leftSubtree[$colIdx] = true;
                                         $stillInSubtree[$colIdx] = false;
                                         continue;
                                     }
                                     $prefix = $base . '.';
                                     if (str_starts_with($oid, $prefix)) {
-                                        $ifIdx = (int) substr($oid, strlen($prefix));
-                                        $st['port_data'][$ifIdx][$base] = $val;
+                                        $suffix = substr($oid, strlen($prefix));
+                                        if ($suffix === '' || ! ctype_digit($suffix)) {
+                                            $leftSubtree[$colIdx] = true;
+                                            $stillInSubtree[$colIdx] = false;
+                                            continue;
+                                        }
+                                        $ifIdx = (int) $suffix;
+                                        if ($vTag !== Ber::TAG_NO_SUCH_INST && $val !== null) {
+                                            $st['port_data'][$ifIdx][$base] = $val;
+                                        }
                                         $lastOidPerCol[$colIdx] = $oid;
                                         $stillInSubtree[$colIdx] = true;
                                     } else {
@@ -950,16 +1084,28 @@ final class AsyncSnmpPoller
                                     $st['cursors'] = $newCursors;
                                     $st['retries'] = 0;
                                     $sendStep($st);
-                                } else {
-                                    if ($newCursors !== [] && $st['walk_steps'] >= self::MAX_WALK_STEPS) {
+                                } elseif ($newCursors !== [] && $st['walk_steps'] >= self::MAX_WALK_STEPS) {
+                                    $st['ports_error'] = true;
+                                    $advanceScalarOrFinish($st);
+                                } elseif (! empty($st['pending_col_batches'])) {
+                                    if ($st['walk_steps'] >= self::MAX_WALK_STEPS) {
                                         $st['ports_error'] = true;
                                         $advanceScalarOrFinish($st);
                                         continue;
                                     }
+                                    $nextBatch = array_pop($st['pending_col_batches']);
+                                    $st['bases'] = $nextBatch['bases'];
+                                    $st['cursors'] = $nextBatch['cursors'];
+                                    $st['max_rep'] = max(count($nextBatch['bases']), $st['max_rep']);
+                                    $st['retries'] = 0;
+                                    $sendStep($st);
+                                } else {
                                     $st['group_idx']++;
                                     if ($st['group_idx'] < count(self::PORT_GROUPS)) {
                                         $st['bases'] = self::PORT_GROUPS[$st['group_idx']];
                                         $st['cursors'] = self::PORT_GROUPS[$st['group_idx']];
+                                        $st['pending_col_batches'] = [];
+                                        $st['max_rep'] = max(count($st['bases']), $st['max_rep']);
                                         $st['walk_steps'] = 0;
                                         $st['retries'] = 0;
                                         $sendStep($st);
@@ -969,6 +1115,36 @@ final class AsyncSnmpPoller
                                 }
                             } else {
                                 if ($errStatus !== 0) {
+                                    $oidCount = count($st['get_oids']);
+                                    $errIndex = (int) ($pdu['err_index'] ?? 0);
+                                    if ($errStatus === 1 && $oidCount > 1) {
+                                        $half = max(1, intdiv($oidCount, 2));
+                                        $head = array_slice($st['get_oids'], 0, $half);
+                                        $tail = array_slice($st['get_oids'], $half);
+                                        $st['get_oids'] = $head;
+                                        array_unshift($st['get_rem'], ...$tail);
+                                        $st['retries'] = 0;
+                                        $sendStep($st);
+                                        continue;
+                                    }
+                                    if ($errStatus === 2 && $st['dev']['version'] === 1 && $errIndex >= 1 && $errIndex <= $oidCount) {
+                                        array_splice($st['get_oids'], $errIndex - 1, 1);
+                                        if ($st['get_oids'] !== []) {
+                                            $st['retries'] = 0;
+                                            $sendStep($st);
+                                            continue;
+                                        }
+                                        if ($st['get_rem'] !== []) {
+                                            $st['get_oids'] = array_slice($st['get_rem'], 0, $maxOidsPerGet);
+                                            $st['get_rem'] = array_slice($st['get_rem'], $maxOidsPerGet);
+                                            $st['retries'] = 0;
+                                            $sendStep($st);
+                                            continue;
+                                        }
+                                        $activeCount--;
+                                        $finishDevice($st, true);
+                                        continue;
+                                    }
                                     $st['scalar_error'] = true;
                                     $activeCount--;
                                     $finishDevice($st, true);
@@ -1010,7 +1186,7 @@ final class AsyncSnmpPoller
                         $sendStep($st);
                     } else {
                         if ($st['dev']['version'] === 3) {
-                            unset($this->v3EngineCache["{$st['dev']['ip']}:{$st['dev']['port']}"]);
+                            unset($this->v3EngineCache[(string) ($st['eng_key'] ?? "{$st['dev']['ip']}:{$st['dev']['port']}")]);
                         }
                         $activeCount--;
                         $finishDevice($st, false);
@@ -1053,16 +1229,44 @@ final class AsyncSnmpPoller
         ];
     }
 
+    /** @return array{ip:string, is_v6:bool}|null */
+    private static function normalizeTargetIp(string $ip): ?array
+    {
+        $trimmed = trim($ip);
+        if ($trimmed === '') {
+            return null;
+        }
+        if (str_starts_with($trimmed, '[') && str_ends_with($trimmed, ']')) {
+            $trimmed = substr($trimmed, 1, -1);
+        }
+        if (str_contains($trimmed, '%')) {
+            return null;
+        }
+        if (filter_var($trimmed, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
+            return ['ip' => $trimmed, 'is_v6' => false];
+        }
+        if (filter_var($trimmed, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false) {
+            return ['ip' => $trimmed, 'is_v6' => true];
+        }
+
+        return null;
+    }
+
     private static function matchesPeer(string $fromIp, int $fromPort, string $expectedIp, int $expectedPort): bool
     {
         if ($fromPort !== $expectedPort) {
             return false;
         }
-        if ($fromIp === $expectedIp) {
+        $fromNorm = self::normalizeTargetIp($fromIp);
+        $expNorm = self::normalizeTargetIp($expectedIp);
+        if ($fromNorm === null || $expNorm === null) {
+            return false;
+        }
+        if ($fromNorm['ip'] === $expNorm['ip']) {
             return true;
         }
-        $a = @inet_pton($fromIp);
-        $b = @inet_pton($expectedIp);
+        $a = @inet_pton($fromNorm['ip']);
+        $b = @inet_pton($expNorm['ip']);
 
         return $a !== false && $b !== false && $a === $b;
     }
@@ -1070,8 +1274,11 @@ final class AsyncSnmpPoller
     private static function safeRrdName(string $name): string
     {
         $sanitized = preg_replace('/[^a-zA-Z0-9,._\-]/', '_', $name);
+        if ($sanitized === null || $sanitized === '' || $sanitized === '.' || $sanitized === '..') {
+            return '_';
+        }
 
-        return ($sanitized !== null && $sanitized !== '') ? $sanitized : '_';
+        return $sanitized;
     }
 
     private static function sanitizeUtf8(string $value, int $maxBytes): string
@@ -1175,10 +1382,11 @@ final class AsyncSnmpPoller
             $inNucast = self::computeNonUnicastCounter($inMcast, $inBcast);
             $outNucast = self::computeNonUnicastCounter($outMcast, $outBcast);
 
-            // Honor speed overrides; per RFC 2863 ifHighSpeed=0 means <500kbps/unknown so preserve existing ifSpeed
+            // Honor speed overrides; per RFC 2863 ifHighSpeed=0 means <500kbps/unknown so preserve existing ifSpeed.
+            // Guard ifHighSpeed > 2147483647 (matches includes/polling/ports.inc.php workaround for broken devices).
             if (isset($inv['speed_override'])) {
                 $hs = (int) $inv['speed_override'];
-            } elseif (isset($cols['.1.3.6.1.2.1.31.1.1.1.15']) && (int) $cols['.1.3.6.1.2.1.31.1.1.1.15'] > 0) {
+            } elseif (isset($cols['.1.3.6.1.2.1.31.1.1.1.15']) && (int) $cols['.1.3.6.1.2.1.31.1.1.1.15'] > 0 && (int) $cols['.1.3.6.1.2.1.31.1.1.1.15'] <= 2147483647) {
                 $hs = ((int) $cols['.1.3.6.1.2.1.31.1.1.1.15']) * 1000000;
             } else {
                 $hs = (int) $inv['ifSpeed'];
@@ -1357,14 +1565,26 @@ final class AsyncSnmpPoller
             return null;
         }
         if (is_int($raw) || is_float($raw)) {
-            return (float) $raw;
+            $f = (float) $raw;
+
+            return is_finite($f) ? $f : null;
         }
-        $s = trim((string) $raw);
+        if (! is_string($raw)) {
+            return null;
+        }
+        if (preg_match('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\xFF]/', $raw) === 1) {
+            return null;
+        }
+        $s = trim($raw);
         if (is_numeric($s)) {
-            return (float) $s;
+            $f = (float) $s;
+
+            return is_finite($f) ? $f : null;
         }
         if (preg_match('/-?\d+(?:\.\d+)?/', $s, $m) === 1) {
-            return (float) $m[0];
+            $f = (float) $m[0];
+
+            return is_finite($f) ? $f : null;
         }
 
         return null;

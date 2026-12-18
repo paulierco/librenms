@@ -28,6 +28,7 @@ class SnmpAdaptiveProfiler
     private const float RAMP_UP_MAX_RTT_MS = 250.0;
     private const float SLOW_WALK_THRESHOLD_MS = 2500.0;
     private const float SLOW_WALK_MAX_RTT_MS = 250.0;
+    private const float SLOW_WALK_RTT_MULTIPLIER = 15.0;
     private const int MAX_RTT_SAMPLES_PER_CYCLE = 64;
     private const int MAX_TRACKED_DEVICES = 256;
 
@@ -40,7 +41,7 @@ class SnmpAdaptiveProfiler
     /**
      * Per-poll-cycle accumulator keyed by device_id.
      *
-     * @var array<int, array{rtt_ms: float[], saw_success: bool, saw_walk_success: bool, walk_timeouts: int, slow_walks: int, mid_poll_timeout_backoffs: int, too_big: int, backed_off_mid_poll: bool}>
+     * @var array<int, array{rtt_ms: float[], saw_success: bool, saw_walk_success: bool, walk_timeouts: int, slow_walks: int, mid_poll_timeout_backoffs: int, too_big: int, mid_poll_too_big_backoffs: int, backed_off_mid_poll: bool}>
      */
     private array $cycleStats = [];
 
@@ -96,6 +97,7 @@ class SnmpAdaptiveProfiler
 
     /**
      * Record RTT from `SnmpPollingMethod::probe()` (`sysObjectID.0`), which calls the backend directly.
+     * Note: for the NetSnmp CLI backend, `$duration` includes process-spawn and MIB-parse overhead.
      */
     public function recordProbe(Device $device, SnmpConfig $config, SnmpResponse $response, float $duration): void
     {
@@ -139,10 +141,13 @@ class SnmpAdaptiveProfiler
         $exitCode = $event->response->exitCode;
 
         if ($this->isTooBigError($stderr)) {
-            $this->cycleStats[$deviceId]['too_big']++;
             if ($isBulkWalk) {
-                $this->backoffInMemory($device, isTooBig: true);
-                $this->cycleStats[$deviceId]['backed_off_mid_poll'] = true;
+                $this->cycleStats[$deviceId]['too_big']++;
+                if (! $this->cycleStats[$deviceId]['backed_off_mid_poll']) {
+                    $this->backoffInMemory($device, isTooBig: true);
+                    $this->cycleStats[$deviceId]['backed_off_mid_poll'] = true;
+                    $this->cycleStats[$deviceId]['mid_poll_too_big_backoffs']++;
+                }
             }
 
             return;
@@ -160,9 +165,9 @@ class SnmpAdaptiveProfiler
             ) {
                 $this->cycleStats[$deviceId]['rtt_ms'][] = $durationMs;
             } elseif ($isBulkWalk) {
-                // Only treat an exit-0 valid bulk walk as stalled when it returned very few OIDs (<10)
-                // after >2.5s; healthy walks over large port/routing/FDB tables legitimately take >2.5s.
-                if (count($event->response->values()) < 10 && $this->isSlowBulkWalk($device, $deviceId, $durationMs)) {
+                // Only treat an exit-0 valid bulk walk as stalled when it exceeds the slow-walk threshold
+                // and returned very few OIDs (<10); healthy large table walks legitimately take >2.5s.
+                if ($this->isSlowBulkWalk($device, $deviceId, $durationMs) && count($event->response->values()) < 10) {
                     $this->recordSlowWalkBackoff($device, $deviceId);
                 } else {
                     $this->cycleStats[$deviceId]['saw_walk_success'] = true;
@@ -220,8 +225,9 @@ class SnmpAdaptiveProfiler
         $baseline = $this->persistedBaseline[$deviceId] ?? null;
 
         // 1. Update EWMA RTT and dynamic timeout ONLY when real single-PDU RTT samples were observed
+        // (NetSnmp CLI durations include process-spawn and MIB-parse overhead; obvious retry outliers are trimmed)
         if ($stats['rtt_ms'] !== []) {
-            $cycleRttMs = self::median($stats['rtt_ms']);
+            $cycleRttMs = self::representativeRtt($stats['rtt_ms']);
             $profile->avgRttMs = $profile->avgRttMs <= 0.0
                 ? $cycleRttMs
                 : (self::EWMA_ALPHA * $cycleRttMs) + ((1.0 - self::EWMA_ALPHA) * $profile->avgRttMs);
@@ -230,10 +236,15 @@ class SnmpAdaptiveProfiler
             $profile->timeoutMs = 0;
         }
 
-        // 2. Account for walk timeouts without losing counts when mid-poll backoff already ran
+        // 2. Account for walk timeouts and tooBig errors without losing counts when mid-poll backoff already ran
         $uncountedTimeouts = max(0, $stats['walk_timeouts'] - $stats['mid_poll_timeout_backoffs']);
         if ($uncountedTimeouts > 0) {
             $profile->timeouts += $uncountedTimeouts;
+        }
+
+        $uncountedTooBig = max(0, $stats['too_big'] - $stats['mid_poll_too_big_backoffs']);
+        if ($uncountedTooBig > 0) {
+            $profile->tooBig += $uncountedTooBig;
         }
 
         if (($stats['walk_timeouts'] > 0 || $stats['slow_walks'] > 0) && ! $stats['backed_off_mid_poll']) {
@@ -272,12 +283,16 @@ class SnmpAdaptiveProfiler
         }
 
         if ($this->storageMode() === 'attribs') {
-            $raw = $device->getAttrib(self::ATTRIB_KEY);
-            if (is_string($raw) && $raw !== '') {
-                $decoded = json_decode($raw, true);
-                if (is_array($decoded)) {
-                    return SnmpAdaptiveProfile::fromArray($decoded);
+            try {
+                $raw = $device->getAttrib(self::ATTRIB_KEY);
+                if (is_string($raw) && $raw !== '') {
+                    $decoded = json_decode($raw, true);
+                    if (is_array($decoded)) {
+                        return SnmpAdaptiveProfile::fromArray($decoded);
+                    }
                 }
+            } catch (\Throwable $throwable) {
+                Log::debug('Adaptive SNMP devices_attribs read failed: ' . $throwable->getMessage());
             }
 
             return null;
@@ -327,6 +342,7 @@ class SnmpAdaptiveProfiler
             'slow_walks' => 0,
             'mid_poll_timeout_backoffs' => 0,
             'too_big' => 0,
+            'mid_poll_too_big_backoffs' => 0,
             'backed_off_mid_poll' => false,
         ];
     }
@@ -377,10 +393,14 @@ class SnmpAdaptiveProfiler
 
         $rttSamples = $this->cycleStats[$deviceId]['rtt_ms'] ?? [];
         $refRttMs = $rttSamples !== []
-            ? self::median($rttSamples)
+            ? self::representativeRtt($rttSamples)
             : $this->getOrLoadProfile($device)->avgRttMs;
 
-        return $refRttMs > 0.0 && $refRttMs <= self::SLOW_WALK_MAX_RTT_MS;
+        if ($refRttMs <= 0.0 || $refRttMs > self::SLOW_WALK_MAX_RTT_MS) {
+            return false;
+        }
+
+        return $durationMs >= max(self::SLOW_WALK_THRESHOLD_MS, $refRttMs * self::SLOW_WALK_RTT_MULTIPLIER);
     }
 
     private function recordSlowWalkBackoff(Device $device, int $deviceId): void
@@ -429,16 +449,55 @@ class SnmpAdaptiveProfiler
         }
 
         if ($storageMode === 'attribs') {
-            try {
+            $writeAttribs = static function () use ($device, $profile): void {
                 $encoded = json_encode($profile->toArray(), JSON_THROW_ON_ERROR);
                 if ($device::class === Device::class) {
-                    DB::table('devices_attribs')->updateOrInsert(
-                        ['device_id' => $device->device_id, 'attrib_type' => self::ATTRIB_KEY],
-                        ['attrib_value' => $encoded],
-                    );
+                    $existingIds = DB::table('devices_attribs')
+                        ->where('device_id', $device->device_id)
+                        ->where('attrib_type', self::ATTRIB_KEY)
+                        ->orderBy('attrib_id')
+                        ->pluck('attrib_id');
+
+                    if ($existingIds->isEmpty()) {
+                        DB::table('devices_attribs')->insert([
+                            'device_id' => $device->device_id,
+                            'attrib_type' => self::ATTRIB_KEY,
+                            'attrib_value' => $encoded,
+                        ]);
+                    } else {
+                        $keepId = $existingIds->shift();
+                        DB::table('devices_attribs')
+                            ->where('attrib_id', $keepId)
+                            ->update(['attrib_value' => $encoded]);
+                        if ($existingIds->isNotEmpty()) {
+                            DB::table('devices_attribs')
+                                ->whereIntegerInRaw('attrib_id', $existingIds->all())
+                                ->delete();
+                        }
+                    }
                     $device->unsetRelation('attribs');
                 } else {
                     $device->setAttrib(self::ATTRIB_KEY, $encoded);
+                }
+            };
+
+            try {
+                if ($device::class === Device::class) {
+                    try {
+                        $lock = Cache::lock(self::CACHE_PREFIX . 'lock:' . $device->device_id, 5);
+                        if ($lock->get()) {
+                            try {
+                                $writeAttribs();
+                            } finally {
+                                $lock->release();
+                            }
+                        }
+                    } catch (\Throwable $lockThrowable) {
+                        Log::debug('Adaptive SNMP attribs lock unavailable (failing open): ' . $lockThrowable->getMessage());
+                        $writeAttribs();
+                    }
+                } else {
+                    $writeAttribs();
                 }
             } catch (\Throwable $throwable) {
                 Log::debug('Adaptive SNMP devices_attribs write failed: ' . $throwable->getMessage());
@@ -469,6 +528,10 @@ class SnmpAdaptiveProfiler
         $initialMaxRep = max($minMaxRep, min($maxMaxRep, (int) LibrenmsConfig::get('snmp.adaptive.initial_max_repeaters', 25)));
 
         $minTimeoutMs = max(200, (int) LibrenmsConfig::get('snmp.adaptive.min_timeout_ms', 1000));
+        $globalTimeoutMs = (int) round(max(0.0, (float) LibrenmsConfig::get('snmp.timeout', 1)) * 1000.0);
+        if ($globalTimeoutMs > 1000 && $globalTimeoutMs > $minTimeoutMs) {
+            $minTimeoutMs = $globalTimeoutMs;
+        }
         $maxTimeoutMs = max($minTimeoutMs, (int) LibrenmsConfig::get('snmp.adaptive.max_timeout_ms', 5000));
         $rttMultiplier = max(1.0, (float) LibrenmsConfig::get('snmp.adaptive.rtt_multiplier', 3.0));
 
@@ -492,6 +555,28 @@ class SnmpAdaptiveProfiler
         $roundedMs = (int) (ceil($rawMs / 100.0) * 100);
 
         return max($bounds['min_timeout_ms'], min($bounds['max_timeout_ms'], $roundedMs));
+    }
+
+    /**
+     * Compute median RTT after dropping obvious retry-inflated outlier samples.
+     *
+     * @param  float[]  $values
+     */
+    private static function representativeRtt(array $values): float
+    {
+        if (count($values) >= 3) {
+            $min = min($values);
+            $cutoff = max($min * 3.0, $min + 500.0);
+            $filtered = array_values(array_filter(
+                $values,
+                static fn (float $sample): bool => $sample <= $cutoff
+            ));
+            if ($filtered !== []) {
+                $values = $filtered;
+            }
+        }
+
+        return self::median($values);
     }
 
     /**

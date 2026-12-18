@@ -233,6 +233,8 @@ class LockRenewer:
     _RESOLUTION = 1.0
     _MIN_MAX_DURATION = 900.0
     _ERROR_RETRY_MAX = 10.0
+    _CIRCUIT_BACKOFF_BASE = 1.0
+    _CIRCUIT_BACKOFF_MAX = 15.0
 
     def __init__(self, lock_manager, enabled=True, type_desc="poller"):
         self._lm = lock_manager
@@ -242,6 +244,8 @@ class LockRenewer:
         self._mutex = threading.Lock()
         self._stop_event = threading.Event()
         self._thread = None
+        self._backoff_failures = 0
+        self._backoff_until = 0.0
 
     @classmethod
     def from_config(cls, config, lock_manager, type_desc="poller"):
@@ -255,6 +259,8 @@ class LockRenewer:
             return cls(lock_manager, True, type_desc)
         if isinstance(raw, bool):
             return cls(lock_manager, raw, type_desc)
+        if isinstance(raw, int) and raw in (0, 1):
+            return cls(lock_manager, bool(raw), type_desc)
         if isinstance(raw, str):
             norm = raw.strip().lower()
             if norm in ("1", "true", "yes", "on"):
@@ -277,6 +283,8 @@ class LockRenewer:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop_event.clear()
+            self._backoff_failures = 0
+            self._backoff_until = 0.0
             self._thread = threading.Thread(
                 target=self._loop, name="{}-lock-renewer".format(self._type)
             )
@@ -284,14 +292,20 @@ class LockRenewer:
             self._thread.start()
         logger.info("Lock renewal enabled for %s", self._type)
 
-    def stop(self):
-        """Stop the renewal thread cleanly."""
+    def stop(self, timeout=5.0):
+        """Stop the renewal thread cleanly, waiting up to timeout seconds."""
         with self._mutex:
             self._stop_event.set()
             thread = self._thread
             self._thread = None
-        if thread is not None:
-            thread.join()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+            if thread.is_alive():
+                logger.warning(
+                    "Lock renewer thread %s did not exit within %.1fs",
+                    thread.name,
+                    timeout,
+                )
 
     @contextmanager
     def keep(self, lock_name, owner, ttl, max_duration=None):
@@ -329,6 +343,8 @@ class LockRenewer:
     def _renew_once(self):
         now = time.monotonic()
         with self._mutex:
+            if now < self._backoff_until:
+                return
             due = sorted(
                 (
                     (name, entry)
@@ -369,20 +385,34 @@ class LockRenewer:
 
                 after = time.monotonic()
                 if result is LibreNMS.RenewalResult.ERROR:
+                    with self._mutex:
+                        self._backoff_failures += 1
+                        backoff = min(
+                            self._CIRCUIT_BACKOFF_BASE
+                            * (2 ** (self._backoff_failures - 1)),
+                            self._CIRCUIT_BACKOFF_MAX,
+                        )
+                        self._backoff_until = after + backoff
                     if after >= entry.expires_at:
                         logger.warning(
-                            "Temporary error renewing lock %s for %s past local expiry; ownership uncertain, will retry",
+                            "Temporary error renewing lock %s for %s past local expiry; ownership uncertain, backing off %.1fs",
                             lock_name,
                             entry.owner,
+                            backoff,
                         )
                     else:
                         logger.warning(
-                            "Temporary error renewing lock %s for %s; will retry",
+                            "Temporary error renewing lock %s for %s; backing off %.1fs",
                             lock_name,
                             entry.owner,
+                            backoff,
                         )
                     entry.next_due = self._retry_due(entry, after, retry_delay)
-                elif result:
+                    break
+                with self._mutex:
+                    self._backoff_failures = 0
+                    self._backoff_until = 0.0
+                if result:
                     entry.expires_at = attempt_started + float(entry.ttl)
                     remaining = entry.expires_at - after
                     next_interval = min(
@@ -552,17 +582,32 @@ class QueueManager:
                     self.performance.add_lock_error()
                 else:
                     runtime = t.delta()
-                    logger.info(
-                        "Completed %s run for %s in %.2fs",
-                        self.type,
-                        target_desc,
-                        runtime,
-                    )
                     outcome = (
                         result.value
                         if isinstance(result, WorkResult)
                         else WorkResult.SUCCESS.value
                     )
+                    if result is WorkResult.FAILED:
+                        logger.warning(
+                            "Failed %s run for %s in %.2fs",
+                            self.type,
+                            target_desc,
+                            runtime,
+                        )
+                    elif result is WorkResult.UNREACHABLE:
+                        logger.info(
+                            "Unreachable %s run for %s in %.2fs",
+                            self.type,
+                            target_desc,
+                            runtime,
+                        )
+                    else:
+                        logger.info(
+                            "Finished %s run for %s in %.2fs",
+                            self.type,
+                            target_desc,
+                            runtime,
+                        )
                     self.performance.add(runtime, outcome=outcome)
 
     def post_work(self, payload, queue_id):
@@ -604,7 +649,7 @@ class QueueManager:
             return True
         queue = self.get_queue(queue_id)
         if hasattr(queue, "put_many"):
-            if base_time is not None:
+            if base_time is not None or start_offset != 0:
                 res = queue.put_many(
                     payloads, base_time=base_time, start_offset=start_offset
                 )
@@ -689,7 +734,8 @@ class QueueManager:
         """
         Stop the worker threads and wait for them to finish.
         """
-        self.stop()  # make sure this has been called so we don't block forever
+        if not self._stop_event.is_set():
+            self.stop()  # make sure this has been called so we don't block forever
         for t in self._threads:
             t.join()
         del self._threads[:]
@@ -719,16 +765,25 @@ class QueueManager:
         :return:
         """
         logger.debug("Creating queue {}".format(self.queue_name(queue_type, group)))
+        redis_scheme = LibreNMS.normalize_redis_scheme(
+            getattr(self.config, "redis_scheme", None), "REDIS_SCHEME"
+        )
+        sentinel_scheme = LibreNMS.normalize_redis_scheme(
+            getattr(self.config, "redis_sentinel_scheme", None),
+            "REDIS_SENTINEL_SCHEME",
+        )
+        sentinel_ssl = sentinel_scheme in ("tls", "rediss")
+        redis_ssl = redis_scheme in ("tls", "rediss")
         try:
             sentinel_kwargs = {
                 "username": self.config.redis_sentinel_user,
                 "password": self.config.redis_sentinel_pass,
                 "socket_timeout": self.config.redis_timeout,
-                "unix_socket_path": self.config.redis_socket,
             }
-            sentinel_scheme = getattr(self.config, "redis_sentinel_scheme", None)
             if sentinel_scheme is not None:
-                sentinel_kwargs["ssl"] = sentinel_scheme == "tls"
+                sentinel_kwargs["ssl"] = sentinel_ssl
+            if self.config.redis_socket and not sentinel_ssl:
+                sentinel_kwargs["unix_socket_path"] = self.config.redis_socket
             return LibreNMS.RedisUniqueQueue(
                 self.queue_name(queue_type, group),
                 sentinel_kwargs=sentinel_kwargs,
@@ -742,7 +797,7 @@ class QueueManager:
                 sentinel=self.config.redis_sentinel,
                 sentinel_service=self.config.redis_sentinel_service,
                 socket_timeout=self.config.redis_timeout,
-                ssl=(self.config.redis_scheme == "tls"),
+                ssl=redis_ssl,
             )
 
         except ImportError:
@@ -764,6 +819,15 @@ class QueueManager:
                         type(e).__name__, e
                     )
                 )
+                err_msg = str(e).lower()
+                if "eval" in err_msg and (
+                    "noperm" in err_msg
+                    or "permission" in err_msg
+                    or "unknown command" in err_msg
+                ):
+                    logger.critical(
+                        "Redis ACL must allow the EVAL command (e.g. +@scripting or +eval) for atomic distributed locks and queue initialization"
+                    )
                 exit(2)
 
         return LibreNMS.UniqueQueue()
@@ -855,11 +919,12 @@ class TimedQueueManager(QueueManager):
         """
         self.timer.stop()
 
-    def stop(self):
+    def stop(self, stop_dispatch=True):
         """
         Stop the worker threads and dispatcher thread, does not wait for them to finish.
         """
-        self.stop_dispatch()
+        if stop_dispatch:
+            self.stop_dispatch()
         QueueManager.stop(self)
 
     def do_dispatch(self):

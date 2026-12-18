@@ -6,6 +6,7 @@ use App\Http\Requests\GraphImageRequest;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use LibreNMS\Exceptions\GraphException;
+use LibreNMS\Exceptions\NoGraphData;
 use LibreNMS\Util\Debug;
 use LibreNMS\Util\Graph;
 use LibreNMS\Util\Url;
@@ -35,10 +36,20 @@ class GraphController extends Controller
             if ($vmImage instanceof \App\Data\Graphing\GraphImage) {
                 $image = $vmImage;
                 $backendHeader = 'victoriametrics';
+                $status = 200;
+            } elseif ($backendOverride === 'victoriametrics') {
+                $backendHeader = 'victoriametrics';
+                $lastError = VictoriaMetricsGraph::$lastError;
+                $error = new NoGraphData($lastError ?? 'No VictoriaMetrics data available');
+                if (Debug::isEnabled()) {
+                    throw $error;
+                }
+                $image = Graph::errorImage($graphRequest->graphParams(), $error);
+                $status = $lastError !== null ? 503 : 404;
             } else {
                 $image = $graphRequest->graph()->render();
+                $status = 200;
             }
-            $status = 200;
         } catch (GraphException $graphException) {
             if (Debug::isEnabled()) {
                 throw $graphException;

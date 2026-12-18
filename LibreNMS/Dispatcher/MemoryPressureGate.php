@@ -23,6 +23,8 @@ final class MemoryPressureGate
         private readonly string $cgroupMaxPath = '/sys/fs/cgroup/memory.max',
         private readonly string $procMeminfoPath = '/proc/meminfo',
         private readonly ?string $cgroupStatPath = null,
+        private readonly string $procCgroupPath = '/proc/self/cgroup',
+        private readonly string $cgroupRoot = '/sys/fs/cgroup',
     ) {
     }
 
@@ -32,20 +34,24 @@ final class MemoryPressureGate
     public function usedPercent(): ?float
     {
         $cgroupPct = $this->readCgroupV2Percent($this->cgroupCurrentPath, $this->cgroupMaxPath, $this->cgroupStatPath);
-        if ($cgroupPct !== null) {
-            return $cgroupPct;
-        }
 
-        // Support systemd unit cgroups (MemoryMax=) and cgroup v1 when using default paths
-        if ($this->cgroupCurrentPath === '/sys/fs/cgroup/memory.current') {
+        // Support systemd unit cgroups (MemoryMax=), nested slices, and cgroup v1 when using default paths
+        if ($this->cgroupCurrentPath === $this->cgroupRoot . '/memory.current') {
             $selfV2 = $this->readProcessCgroupV2Percent();
             if ($selfV2 !== null) {
-                return $selfV2;
+                return $cgroupPct !== null ? max($cgroupPct, $selfV2) : $selfV2;
+            }
+            if ($cgroupPct !== null) {
+                return $cgroupPct;
             }
             $v1 = $this->readCgroupV1Percent();
             if ($v1 !== null) {
                 return $v1;
             }
+        }
+
+        if ($cgroupPct !== null) {
+            return $cgroupPct;
         }
 
         return $this->readProcMeminfoPercent();
@@ -96,7 +102,7 @@ final class MemoryPressureGate
 
         // Subtract reclaimable page cache (`inactive_file` in memory.stat) matching Kubernetes/systemd/Python gate
         $effectiveStatPath = $statPath ?? (dirname($curPath) . '/memory.stat');
-        $reclaimable = $this->readCgroupStatField($effectiveStatPath, 'inactive_file');
+        $reclaimable = $this->readCgroupStatField($effectiveStatPath, 'inactive_file') ?? 0.0;
         $used = max(0.0, $cur - $reclaimable);
 
         return min(100.0, max(0.0, ($used / $max) * 100.0));
@@ -104,31 +110,77 @@ final class MemoryPressureGate
 
     private function readProcessCgroupV2Percent(): ?float
     {
-        if (! is_readable('/proc/self/cgroup')) {
+        if (! is_readable($this->procCgroupPath)) {
             return null;
         }
-        $content = (string) @file_get_contents('/proc/self/cgroup');
+        $content = (string) @file_get_contents($this->procCgroupPath);
         foreach (explode("\n", $content) as $line) {
             if (str_starts_with($line, '0::')) {
                 $rel = trim(substr($line, 3));
-                if ($rel === '' || $rel === '/') {
+                if ($rel === '' || $rel === '/' || str_contains($rel, '..')) {
                     return null;
                 }
-                $dir = '/sys/fs/cgroup' . $rel;
-                $pct = $this->readCgroupV2Percent($dir . '/memory.current', $dir . '/memory.max', $dir . '/memory.stat');
-                if ($pct !== null) {
-                    return $pct;
+                $maxPct = null;
+                $currentRel = '/' . trim($rel, '/');
+                while (true) {
+                    $dir = $currentRel === '/' ? $this->cgroupRoot : ($this->cgroupRoot . $currentRel);
+                    $pct = $this->readCgroupV2Percent($dir . '/memory.current', $dir . '/memory.max', $dir . '/memory.stat');
+                    if ($pct !== null && ($maxPct === null || $pct > $maxPct)) {
+                        $maxPct = $pct;
+                    }
+                    if ($currentRel === '/') {
+                        break;
+                    }
+                    $parent = dirname($currentRel);
+                    if ($parent === $currentRel || $parent === '.' || $parent === '\\') {
+                        break;
+                    }
+                    $currentRel = $parent;
                 }
+
+                return $maxPct;
             }
         }
 
         return null;
     }
 
+    private function resolveCgroupV1MemoryDir(): string
+    {
+        $defaultDir = $this->cgroupRoot . '/memory';
+        if (! is_readable($this->procCgroupPath)) {
+            return $defaultDir;
+        }
+        $content = (string) @file_get_contents($this->procCgroupPath);
+        foreach (explode("\n", $content) as $line) {
+            $parts = explode(':', trim($line), 3);
+            if (count($parts) !== 3) {
+                continue;
+            }
+            $controllers = explode(',', $parts[1]);
+            if (! in_array('memory', $controllers, true)) {
+                continue;
+            }
+            $rel = trim($parts[2]);
+            if ($rel === '' || $rel === '/' || str_contains($rel, '..')) {
+                return $defaultDir;
+            }
+            $candidate = $defaultDir . '/' . trim($rel, '/');
+            if (is_readable($candidate . '/memory.usage_in_bytes') && is_readable($candidate . '/memory.limit_in_bytes')) {
+                return $candidate;
+            }
+
+            return $defaultDir;
+        }
+
+        return $defaultDir;
+    }
+
     private function readCgroupV1Percent(): ?float
     {
-        $curPath = '/sys/fs/cgroup/memory/memory.usage_in_bytes';
-        $maxPath = '/sys/fs/cgroup/memory/memory.limit_in_bytes';
+        $dir = $this->resolveCgroupV1MemoryDir();
+        $curPath = $dir . '/memory.usage_in_bytes';
+        $maxPath = $dir . '/memory.limit_in_bytes';
         if (! is_readable($curPath) || ! is_readable($maxPath)) {
             return null;
         }
@@ -143,19 +195,20 @@ final class MemoryPressureGate
         if ($max <= 0.0 || $max >= 1_152_921_504_606_846_976.0) {
             return null;
         }
-        $cache = $this->readCgroupStatField('/sys/fs/cgroup/memory/memory.stat', 'total_inactive_file');
-        if ($cache <= 0.0) {
-            $cache = $this->readCgroupStatField('/sys/fs/cgroup/memory/memory.stat', 'cache');
+        $statPath = $dir . '/memory.stat';
+        $cache = $this->readCgroupStatField($statPath, 'total_inactive_file');
+        if ($cache === null) {
+            $cache = $this->readCgroupStatField($statPath, 'cache') ?? 0.0;
         }
         $used = max(0.0, $cur - $cache);
 
         return min(100.0, max(0.0, ($used / $max) * 100.0));
     }
 
-    private function readCgroupStatField(string $path, string $field): float
+    private function readCgroupStatField(string $path, string $field): ?float
     {
         if (! is_readable($path)) {
-            return 0.0;
+            return null;
         }
         $content = (string) @file_get_contents($path);
         $prefix = $field . ' ';
@@ -168,7 +221,7 @@ final class MemoryPressureGate
             }
         }
 
-        return 0.0;
+        return null;
     }
 
     private function readProcMeminfoPercent(): ?float
