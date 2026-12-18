@@ -279,7 +279,7 @@ class VictoriaMetricsGraph
                 'unit' => '%',
                 'auth_model' => $device,
                 'queries' => [
-                    ['label' => 'CPU %', 'color' => '#f97316', 'promql' => "avg(processors_usage{hostname=\"{$host}\"}) or avg(processor_usage{hostname=\"{$host}\"})"],
+                    ['label' => 'CPU', 'color' => '#cc0000', 'promql' => "processors_usage{hostname=\"{$host}\"} or processor_usage{hostname=\"{$host}\"}"],
                 ],
             ];
         }
