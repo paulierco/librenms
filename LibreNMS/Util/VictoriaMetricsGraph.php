@@ -145,7 +145,18 @@ class VictoriaMetricsGraph
             return null;
         }
 
-        $svg = self::renderSvg($spec['title'], $spec['unit'], $seriesList, max(200, $params->width), max(100, $params->height), $params->isDark());
+        $compact = $params->is_small || ! $params->visible('legend') || $params->height < 90;
+        $showTitle = ! $compact && ($params->visible('title') || $params->width >= 380);
+        $svg = self::renderSvg(
+            $spec['title'],
+            $spec['unit'],
+            $seriesList,
+            max(40, $params->width),
+            max(20, $params->height),
+            $params->isDark(),
+            ! $compact,
+            $showTitle,
+        );
 
         return new GraphImage(ImageFormat::Svg, $spec['title'], $svg);
     }
@@ -459,8 +470,16 @@ class VictoriaMetricsGraph
      *
      * @param  array<int, array{label:string, color:string, points:array<int, array{0:float, 1:float}>}>  $seriesList
      */
-    public static function renderSvg(string $title, string $unit, array $seriesList, int $w, int $h, bool $dark = false): string
-    {
+    public static function renderSvg(
+        string $title,
+        string $unit,
+        array $seriesList,
+        int $w,
+        int $h,
+        bool $dark = false,
+        bool $showLegend = true,
+        bool $showTitle = true,
+    ): string {
         $bg = $dark ? '#121933' : '#ffffff';
         $fg = $dark ? '#e6ecff' : '#1e293b';
         $grid = $dark ? '#253159' : '#e2e8f0';
@@ -492,8 +511,11 @@ class VictoriaMetricsGraph
             $minV = 0.0;
             $maxV = 1.0;
         }
-        // Keep zero baseline for non-negative metrics (traffic, CPU, latency), while preserving full range for negative values (dBm, -48V)
-        if ($minV >= 0.0) {
+        // Keep zero baseline for non-negative metrics, and 0-100% scale for percentage metrics (CPU/Mem/Storage)
+        if ($unit === '%' && $minV >= 0.0 && $maxV <= 100.0) {
+            $minV = 0.0;
+            $maxV = 100.0;
+        } elseif ($minV >= 0.0) {
             $minV = 0.0;
         }
         if ($maxV <= $minV) {
@@ -503,38 +525,54 @@ class VictoriaMetricsGraph
         $spanV = $maxV - $minV;
         $spanT = ($maxT > $minT) ? ($maxT - $minT) : 1.0;
 
-        $padL = 68;
-        $padR = 16;
-        $padT = 26;
-        $padB = 38;
-        $plotW = max(20, $w - $padL - $padR);
-        $plotH = max(20, $h - $padT - $padB);
+        $compact = ! $showLegend || $w < 224 || $h < 90;
+        $padL = $compact ? 4 : 58;
+        $padR = $compact ? 4 : 16;
+        $padT = $compact ? 4 : ($showTitle ? 24 : 10);
+        $padB = $compact ? 4 : 36;
+        $plotW = max(16, $w - $padL - $padR);
+        $plotH = max(12, $h - $padT - $padB);
 
         $escTitle = htmlspecialchars($title, ENT_XML1 | ENT_QUOTES, 'UTF-8');
         $svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{$w}\" height=\"{$h}\" viewBox=\"0 0 {$w} {$h}\">"
-             . "<rect width=\"100%\" height=\"100%\" fill=\"{$bg}\" rx=\"4\"/>"
-             . "<text x=\"{$padL}\" y=\"17\" font-family=\"sans-serif\" font-size=\"12\" font-weight=\"bold\" fill=\"{$fg}\">{$escTitle}</text>";
+             . "<rect width=\"100%\" height=\"100%\" fill=\"{$bg}\" rx=\"3\"/>";
 
-        for ($i = 0; $i <= 3; $i++) {
-            $y = $padT + ($plotH * $i / 3.0);
-            $val = $maxV - ($spanV * $i / 3.0);
-            $lbl = htmlspecialchars(self::formatCompact($val) . ($unit !== '' ? ' ' . $unit : ''), ENT_XML1 | ENT_QUOTES, 'UTF-8');
-            $svg .= sprintf('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="%s" stroke-dasharray="3 3"/>', $padL, $y, $w - $padR, $y, $grid);
-            $svg .= sprintf('<text x="%d" y="%.1f" text-anchor="end" font-family="sans-serif" font-size="9" fill="%s">%s</text>', $padL - 5, $y + 3, $fg, $lbl);
+        if (! $compact && $showTitle) {
+            $svg .= "<text x=\"{$padL}\" y=\"16\" font-family=\"sans-serif\" font-size=\"11\" font-weight=\"bold\" fill=\"{$fg}\">{$escTitle}</text>";
         }
 
-        // X-axis time ticks (start, mid, end)
-        if ($minT !== PHP_FLOAT_MAX && $maxT >= $minT) {
-            $timeFmt = ($maxT - $minT) > 172800 ? 'm-d H:i' : 'H:i';
-            $axisY = $padT + $plotH + 12;
-            foreach ([0.0, 0.5, 1.0] as $frac) {
-                $tx = $padL + $frac * $plotW;
-                $tsLbl = htmlspecialchars(date($timeFmt, (int) round($minT + $frac * ($maxT - $minT))), ENT_XML1 | ENT_QUOTES, 'UTF-8');
-                $anchor = $frac === 0.0 ? 'start' : ($frac === 1.0 ? 'end' : 'middle');
-                $svg .= sprintf('<text x="%.1f" y="%.1f" text-anchor="%s" font-family="sans-serif" font-size="9" fill="%s">%s</text>', $tx, $axisY, $anchor, $fg, $tsLbl);
+        if ($compact) {
+            // Subtle center guide line only for sparkline thumbnails
+            $midY = $padT + ($plotH / 2.0);
+            $svg .= sprintf('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="%s" stroke-dasharray="2 2"/>', $padL, $midY, $w - $padR, $midY, $grid);
+        } else {
+            $yTicks = $unit === '%' ? 5 : 4;
+            for ($i = 0; $i <= $yTicks; $i++) {
+                $y = $padT + ($plotH * $i / (float) $yTicks);
+                $val = $maxV - ($spanV * $i / (float) $yTicks);
+                $lbl = htmlspecialchars(self::formatCompact($val) . ($unit !== '' ? ' ' . $unit : ''), ENT_XML1 | ENT_QUOTES, 'UTF-8');
+                $svg .= sprintf('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="%s" stroke-dasharray="2 2"/>', $padL, $y, $w - $padR, $y, $grid);
+                $svg .= sprintf('<text x="%d" y="%.1f" text-anchor="end" font-family="sans-serif" font-size="9" fill="%s">%s</text>', $padL - 5, $y + 3, $fg, $lbl);
+            }
+
+            // X-axis vertical gridlines & time ticks
+            if ($minT !== PHP_FLOAT_MAX && $maxT >= $minT) {
+                $spanSecs = $maxT - $minT;
+                $timeFmt = $spanSecs > 172800 ? 'm-d H:i' : ($spanSecs > 43200 ? 'D H:i' : 'H:i');
+                $axisY = $padT + $plotH + 12;
+                $xSteps = $w >= 480 ? 5 : 2;
+                for ($xi = 0; $xi <= $xSteps; $xi++) {
+                    $frac = $xi / (float) $xSteps;
+                    $tx = $padL + $frac * $plotW;
+                    $svg .= sprintf('<line x1="%.1f" y1="%d" x2="%.1f" y2="%d" stroke="%s" stroke-dasharray="2 2"/>', $tx, $padT, $tx, $padT + $plotH, $grid);
+                    $tsLbl = htmlspecialchars(date($timeFmt, (int) round($minT + $frac * $spanSecs)), ENT_XML1 | ENT_QUOTES, 'UTF-8');
+                    $anchor = $xi === 0 ? 'start' : ($xi === $xSteps ? 'end' : 'middle');
+                    $svg .= sprintf('<text x="%.1f" y="%.1f" text-anchor="%s" font-family="sans-serif" font-size="9" fill="%s">%s</text>', $tx, $axisY, $anchor, $fg, $tsLbl);
+                }
             }
         }
 
+        $baseY = sprintf('%.1f', $padT + $plotH);
         foreach ($seriesList as $s) {
             $escColor = htmlspecialchars($s['color'], ENT_XML1 | ENT_QUOTES, 'UTF-8');
             $coords = [];
@@ -550,21 +588,27 @@ class VictoriaMetricsGraph
                 $svg .= "<circle cx=\"{$coords[0][0]}\" cy=\"{$coords[0][1]}\" r=\"2.5\" fill=\"{$escColor}\"/>";
             } elseif ($coords !== []) {
                 $poly = implode(' ', array_map(static fn (array $p): string => $p[0] . ',' . $p[1], $coords));
-                $svg .= "<polyline fill=\"none\" stroke=\"{$escColor}\" stroke-width=\"1.8\" points=\"{$poly}\"/>";
+                $firstX = $coords[0][0];
+                $lastX = $coords[count($coords) - 1][0];
+                $areaPoly = "{$firstX},{$baseY} {$poly} {$lastX},{$baseY}";
+                $svg .= "<polygon fill=\"{$escColor}\" fill-opacity=\"0.22\" points=\"{$areaPoly}\"/>";
+                $svg .= "<polyline fill=\"none\" stroke=\"{$escColor}\" stroke-width=\"" . ($compact ? '1.4' : '1.8') . "\" points=\"{$poly}\"/>";
             }
         }
 
-        // Compact bottom legend
-        $legX = $padL;
-        $legY = $h - 7;
-        foreach (array_slice($seriesList, 0, 6) as $s) {
-            $escColor = htmlspecialchars($s['color'], ENT_XML1 | ENT_QUOTES, 'UTF-8');
-            $escLbl = htmlspecialchars(mb_substr($s['label'], 0, 20), ENT_XML1 | ENT_QUOTES, 'UTF-8');
-            $svg .= "<rect x=\"{$legX}\" y=\"" . ($legY - 7) . "\" width=\"8\" height=\"8\" rx=\"1\" fill=\"{$escColor}\"/>";
-            $svg .= '<text x="' . ($legX + 11) . "\" y=\"{$legY}\" font-family=\"sans-serif\" font-size=\"9\" fill=\"{$fg}\">{$escLbl}</text>";
-            $legX += max(56, min(120, (strlen($s['label']) * 6) + 22));
-            if ($legX > $w - $padR - 40) {
-                break;
+        if (! $compact) {
+            // Compact bottom legend
+            $legX = $padL;
+            $legY = $h - 7;
+            foreach (array_slice($seriesList, 0, 6) as $s) {
+                $escColor = htmlspecialchars($s['color'], ENT_XML1 | ENT_QUOTES, 'UTF-8');
+                $escLbl = htmlspecialchars(mb_substr($s['label'], 0, 20), ENT_XML1 | ENT_QUOTES, 'UTF-8');
+                $svg .= "<rect x=\"{$legX}\" y=\"" . ($legY - 7) . "\" width=\"8\" height=\"8\" rx=\"1\" fill=\"{$escColor}\"/>";
+                $svg .= '<text x="' . ($legX + 11) . "\" y=\"{$legY}\" font-family=\"sans-serif\" font-size=\"9\" fill=\"{$fg}\">{$escLbl}</text>";
+                $legX += max(56, min(120, (strlen($s['label']) * 6) + 22));
+                if ($legX > $w - $padR - 40) {
+                    break;
+                }
             }
         }
 
