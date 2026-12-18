@@ -8,7 +8,7 @@ final class AsyncSnmpPoller
 {
     private const int MAX_WALK_STEPS = 500;
 
-    // Core port columns polled via GETBULK in 2 compact multi-column groups
+    // Core port columns polled via GETBULK in 3 compact multi-column groups
     private const array PORT_GROUPS = [
         // Group 0: ifXTable 64-bit traffic + high-speed + alias
         [
@@ -19,14 +19,22 @@ final class AsyncSnmpPoller
             '.1.3.6.1.2.1.31.1.1.1.15', // ifHighSpeed
             '.1.3.6.1.2.1.31.1.1.1.18', // ifAlias
         ],
-        // Group 1: ifTable status + errors + discards
+        // Group 1: ifTable status + errors + discards + unknown protos
         [
             '.1.3.6.1.2.1.2.2.1.7',  // ifAdminStatus
             '.1.3.6.1.2.1.2.2.1.8',  // ifOperStatus
             '.1.3.6.1.2.1.2.2.1.13', // ifInDiscards
             '.1.3.6.1.2.1.2.2.1.14', // ifInErrors
+            '.1.3.6.1.2.1.2.2.1.15', // ifInUnknownProtos
             '.1.3.6.1.2.1.2.2.1.19', // ifOutDiscards
             '.1.3.6.1.2.1.2.2.1.20', // ifOutErrors
+        ],
+        // Group 2: ifXTable 64-bit multicast & broadcast packets (Non-Unicast graphs)
+        [
+            '.1.3.6.1.2.1.31.1.1.1.8',  // ifHCInMulticastPkts
+            '.1.3.6.1.2.1.31.1.1.1.9',  // ifHCInBroadcastPkts
+            '.1.3.6.1.2.1.31.1.1.1.12', // ifHCOutMulticastPkts
+            '.1.3.6.1.2.1.31.1.1.1.13', // ifHCOutBroadcastPkts
         ],
     ];
 
@@ -214,6 +222,13 @@ final class AsyncSnmpPoller
                     $outErr = isset($cols['.1.3.6.1.2.1.2.2.1.20']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.20']) : null;
                     $inDisc = isset($cols['.1.3.6.1.2.1.2.2.1.13']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.13']) : null;
                     $outDisc = isset($cols['.1.3.6.1.2.1.2.2.1.19']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.19']) : null;
+                    $inUnkProto = isset($cols['.1.3.6.1.2.1.2.2.1.15']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.15']) : null;
+                    $inMcast = isset($cols['.1.3.6.1.2.1.31.1.1.1.8']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.8']) : null;
+                    $inBcast = isset($cols['.1.3.6.1.2.1.31.1.1.1.9']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.9']) : null;
+                    $outMcast = isset($cols['.1.3.6.1.2.1.31.1.1.1.12']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.12']) : null;
+                    $outBcast = isset($cols['.1.3.6.1.2.1.31.1.1.1.13']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.13']) : null;
+                    $inNucast = ($inMcast !== null || $inBcast !== null) ? self::sumCounters($inMcast, $inBcast) : null;
+                    $outNucast = ($outMcast !== null || $outBcast !== null) ? self::sumCounters($outMcast, $outBcast) : null;
 
                     // Honor speed overrides; per RFC 2863 ifHighSpeed=0 means <500kbps/unknown so preserve existing ifSpeed
                     if (isset($inv['speed_override'])) {
@@ -279,9 +294,16 @@ final class AsyncSnmpPoller
                             $outErrStr = $outErr ?? 'U';
                             $inPktStr = $inPkt ?? 'U';
                             $outPktStr = $outPkt ?? 'U';
+                            $inNucastStr = $inNucast ?? 'U';
+                            $outNucastStr = $outNucast ?? 'U';
                             $inDiscStr = $inDisc ?? 'U';
                             $outDiscStr = $outDisc ?? 'U';
-                            $devPortRrd[] = "UPDATE {$rel} {$devTs}:{$inOct}:{$outOct}:{$inErrStr}:{$outErrStr}:{$inPktStr}:{$outPktStr}:U:U:{$inDiscStr}:{$outDiscStr}:U:U:U:U:U";
+                            $inUnkProtoStr = $inUnkProto ?? 'U';
+                            $inBcastStr = $inBcast ?? 'U';
+                            $outBcastStr = $outBcast ?? 'U';
+                            $inMcastStr = $inMcast ?? 'U';
+                            $outMcastStr = $outMcast ?? 'U';
+                            $devPortRrd[] = "UPDATE {$rel} {$devTs}:{$inOct}:{$outOct}:{$inErrStr}:{$outErrStr}:{$inPktStr}:{$outPktStr}:{$inNucastStr}:{$outNucastStr}:{$inDiscStr}:{$outDiscStr}:{$inUnkProtoStr}:{$inBcastStr}:{$outBcastStr}:{$inMcastStr}:{$outMcastStr}";
                         }
                     }
                     if ($tsdbEnabled) {
@@ -292,6 +314,12 @@ final class AsyncSnmpPoller
                         }
                         if ($outPkt !== null) {
                             $fields[] = "ifOutUcastPkts={$outPkt}";
+                        }
+                        if ($inNucast !== null) {
+                            $fields[] = "ifInNUcastPkts={$inNucast}";
+                        }
+                        if ($outNucast !== null) {
+                            $fields[] = "ifOutNUcastPkts={$outNucast}";
                         }
                         if ($inErr !== null) {
                             $fields[] = "ifInErrors={$inErr}";
@@ -304,6 +332,21 @@ final class AsyncSnmpPoller
                         }
                         if ($outDisc !== null) {
                             $fields[] = "ifOutDiscards={$outDisc}";
+                        }
+                        if ($inUnkProto !== null) {
+                            $fields[] = "ifInUnknownProtos={$inUnkProto}";
+                        }
+                        if ($inBcast !== null) {
+                            $fields[] = "ifInBroadcastPkts={$inBcast}";
+                        }
+                        if ($outBcast !== null) {
+                            $fields[] = "ifOutBroadcastPkts={$outBcast}";
+                        }
+                        if ($inMcast !== null) {
+                            $fields[] = "ifInMulticastPkts={$inMcast}";
+                        }
+                        if ($outMcast !== null) {
+                            $fields[] = "ifOutMulticastPkts={$outMcast}";
                         }
                         $devPortTsdb[] = "ports,hostname={$hostTag},port_id={$inv['port_id']},ifName={$ifNameTag} " . implode(',', $fields) . " {$devTs}";
                     }
@@ -1155,6 +1198,17 @@ final class AsyncSnmpPoller
         $s = trim((string) $val);
 
         return ctype_digit($s) ? $s : '0';
+    }
+
+    private static function sumCounters(?string $a, ?string $b): string
+    {
+        $va = $a ?? '0';
+        $vb = $b ?? '0';
+        if (function_exists('bcadd')) {
+            return bcadd($va, $vb, 0);
+        }
+
+        return (string) ((int) $va + (int) $vb);
     }
 
     private static function extractNumber(mixed $raw): ?float
