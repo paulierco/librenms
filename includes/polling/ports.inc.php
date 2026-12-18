@@ -900,6 +900,5 @@ $updated = DB::table('ports')->whereIntegerInRaw('port_id', $globally_updated_po
 
 d_echo("$updated updated\n");
 
-
 // Clear Variables Here
 unset($port_stats, $ports_found, $data_oids, $stat_oids, $stat_oids_db, $stat_oids_db_extended, $cisco_oids, $pagp_oids, $ifmib_oids, $hc_test, $ports_mapped, $ports, $_stat_oids, $rrd_def);
