@@ -421,6 +421,9 @@ final class PortActivityTracker
         }
 
         return $written;
+    }
+
+    /**
      * Classify a unified Switch Port Mapper search query as `ip`, `mac`, or `text`.
      */
     public static function classifySearchQuery(string $query): string
