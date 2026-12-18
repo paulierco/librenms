@@ -90,6 +90,7 @@ return [
             'snmp' => ['name' => 'SNMP'],
             'dispatcherservice' => ['name' => 'Dispatcher Service'],
             'poller_modules' => ['name' => 'Poller Modules'],
+            'poller_module_throttle' => ['name' => 'Module Throttling'],
             'ports' => ['name' => 'Ports Poller Module'],
         ],
         'system' => [
@@ -1752,6 +1753,20 @@ return [
         'ping' => [
             'description' => 'Path to ping',
         ],
+        'poller_module_throttle' => [
+            'enable' => [
+                'description' => 'Enable tiered per-module poller intervals',
+                'help' => 'Skip slow-changing poller modules (such as vlans, stp, arp-table, entity-physical) until their configured interval elapses, while automatically un-throttling all modules on device reboot.',
+            ],
+            'redis_prefix' => [
+                'description' => 'Module throttle Redis key prefix',
+                'help' => 'Redis key prefix used to store per-device module last-polled timestamps.',
+            ],
+            'intervals' => [
+                'description' => 'Per-module poll intervals (seconds)',
+                'help' => 'Map of poller module names to minimum poll intervals in seconds (e.g. vlans => 1800, stp => 1800, arp-table => 900).',
+            ],
+        ],
         'poller_modules' => [
             'unix-agent' => [
                 'description' => 'Unix Agent',
@@ -2370,6 +2385,10 @@ return [
             'backend' => [
                 'description' => 'SNMP polling backend',
                 'help' => 'Net-Snmp runs external snmp* commands.  Php-Snmp uses the php-snmp module starting from php 8.6 for improved performance.',
+            ],
+            'zero_mib_numeric' => [
+                'description' => 'Zero-MIB numeric OID polling in hot paths',
+                'help' => 'Query ports, processors, mempools, and sensors using static numeric OIDs with -m "" -On to skip Net-SNMP text MIB parsing on every subprocess call.',
             ],
             'transports' => [
                 'description' => 'Transport (priority)',

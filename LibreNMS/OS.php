@@ -63,6 +63,7 @@ use LibreNMS\Interfaces\Discovery\StpPortDiscovery;
 use LibreNMS\Interfaces\Discovery\VlanDiscovery;
 use LibreNMS\Interfaces\Discovery\VlanPortDiscovery;
 use LibreNMS\Interfaces\Discovery\VrfDiscovery;
+use LibreNMS\Polling\NumericSnmp;
 use LibreNMS\Interfaces\Discovery\VrfPortDiscovery;
 use LibreNMS\Interfaces\Polling\MefPolling;
 use LibreNMS\Interfaces\Polling\MempoolsPolling;
@@ -547,7 +548,7 @@ class OS implements
             return $mempools;
         }
 
-        $data = \SnmpQuery::numeric()->get($oids)->values();
+        $data = NumericSnmp::optimizeQuery(\SnmpQuery::numeric(), $oids)->get($oids)->values();
 
         return $mempools->each(function (Mempool $mempool) use ($data): void {
             $mempool->fillUsage(
@@ -680,14 +681,21 @@ class OS implements
             return $this->pollLegacySensors($sensors, [], []);
         }
 
-        $data = \SnmpQuery::options(new SnmpQueryOptions(
+        $options = new SnmpQueryOptions(
             oidFormat: SnmpOidOutput::Numeric,
             numericEnums: true,
             numericTimeticks: true,
             printUnits: false,
             stringFormat: SnmpStringOutput::Ascii, // strings as ascii, some devices end numbers with a null byte
             quickPrint: SnmpQuickPrint::Equals,
-        ))->get($oids)->throwIfConnectionError()->values();
+        );
+
+        if (NumericSnmp::shouldUseZeroMib($oids)) {
+            $options->mibs = [];
+            $options->mibDirs = [];
+        }
+
+        $data = \SnmpQuery::options($options)->get($oids)->throwIfConnectionError()->values();
         $values = [];
 
         foreach ($sensors as $sensor) {
