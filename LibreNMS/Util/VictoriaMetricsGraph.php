@@ -145,8 +145,9 @@ class VictoriaMetricsGraph
             return null;
         }
 
-        $compact = $params->is_small || ! $params->visible('legend') || $params->height < 90;
-        $showTitle = ! $compact && ($params->visible('title') || $params->width >= 380);
+        $isSparkline = $params->is_small || $params->height < 90;
+        $showLegend = ! $isSparkline && $params->visible('legend');
+        $showTitle = $showLegend && ($params->visible('title') || $params->width >= 380);
         $svg = self::renderSvg(
             $spec['title'],
             $spec['unit'],
@@ -154,7 +155,7 @@ class VictoriaMetricsGraph
             max(40, $params->width),
             max(20, $params->height),
             $params->isDark(),
-            ! $compact,
+            $showLegend,
             $showTitle,
         );
 
@@ -525,11 +526,11 @@ class VictoriaMetricsGraph
         $spanV = $maxV - $minV;
         $spanT = ($maxT > $minT) ? ($maxT - $minT) : 1.0;
 
-        $compact = ! $showLegend || $w < 224 || $h < 90;
+        $compact = $w < 224 || $h < 90;
         $padL = $compact ? 4 : 58;
         $padR = $compact ? 4 : 16;
         $padT = $compact ? 4 : ($showTitle ? 24 : 10);
-        $padB = $compact ? 4 : 36;
+        $padB = $compact ? 4 : ($showLegend ? 36 : 20);
         $plotW = max(16, $w - $padL - $padR);
         $plotH = max(12, $h - $padT - $padB);
 
@@ -596,7 +597,7 @@ class VictoriaMetricsGraph
             }
         }
 
-        if (! $compact) {
+        if (! $compact && $showLegend) {
             // Compact bottom legend
             $legX = $padL;
             $legY = $h - 7;
