@@ -185,7 +185,7 @@ class VictoriaMetricsGraph
         $device = ($params->deviceId ?? 0) > 0 ? Device::find($params->deviceId) : null;
         $host = $device ? self::escapePromLabel((string) $device->hostname) : null;
 
-        if (($fullType === 'port_bits' || $fullType === 'port_errors') && $portId !== null) {
+        if (in_array($fullType, ['port_bits', 'port_errors', 'port_upkts', 'port_nupkts'], true) && $portId !== null) {
             $port = Port::with('device')->find($portId);
             if (! $port instanceof Port) {
                 return null;
@@ -207,6 +207,36 @@ class VictoriaMetricsGraph
                     'queries' => [
                         ['label' => 'Inbound', 'color' => '#669900', 'promql' => 'max(' . implode(' or ', $inParts) . ') * 8'],
                         ['label' => 'Outbound', 'color' => '#5c5ca8', 'promql' => 'max(' . implode(' or ', $outParts) . ') * -8'],
+                    ],
+                ];
+            }
+
+            if ($fullType === 'port_upkts') {
+                $inParts = array_map(static fn (string $s): string => "rate(ports_INUCASTPKTS{{$s}}[{$rateWindow}]) or ports_ifInUcastPkts_rate{{$s}}", $portSel);
+                $outParts = array_map(static fn (string $s): string => "rate(ports_OUTUCASTPKTS{{$s}}[{$rateWindow}]) or ports_ifOutUcastPkts_rate{{$s}}", $portSel);
+
+                return [
+                    'title' => 'Unicast Packets (VictoriaMetrics)',
+                    'unit' => 'pps',
+                    'auth_model' => $port,
+                    'queries' => [
+                        ['label' => 'In', 'color' => '#663399', 'promql' => 'max(' . implode(' or ', $inParts) . ') or vector(0)'],
+                        ['label' => 'Out', 'color' => '#d15600', 'promql' => '(max(' . implode(' or ', $outParts) . ') or vector(0)) * -1'],
+                    ],
+                ];
+            }
+
+            if ($fullType === 'port_nupkts') {
+                $inParts = array_map(static fn (string $s): string => "rate(ports_INNUCASTPKTS{{$s}}[{$rateWindow}]) or rate(ports_INBROADCASTPKTS{{$s}}[{$rateWindow}]) or rate(ports_INMULTICASTPKTS{{$s}}[{$rateWindow}])", $portSel);
+                $outParts = array_map(static fn (string $s): string => "rate(ports_OUTNUCASTPKTS{{$s}}[{$rateWindow}]) or rate(ports_OUTBROADCASTPKTS{{$s}}[{$rateWindow}]) or rate(ports_OUTMULTICASTPKTS{{$s}}[{$rateWindow}])", $portSel);
+
+                return [
+                    'title' => 'Non-Unicast Packets (VictoriaMetrics)',
+                    'unit' => 'pps',
+                    'auth_model' => $port,
+                    'queries' => [
+                        ['label' => 'In', 'color' => '#22ccbb', 'promql' => 'max(' . implode(' or ', $inParts) . ') or vector(0)'],
+                        ['label' => 'Out', 'color' => '#ef4444', 'promql' => '(max(' . implode(' or ', $outParts) . ') or vector(0)) * -1'],
                     ],
                 ];
             }
@@ -370,6 +400,17 @@ class VictoriaMetricsGraph
                         'color' => '#0ea5e9',
                         'promql' => "avg(storage_perc{hostname=\"{$host}\"}) or (sum(storage_used{hostname=\"{$host}\"}) / clamp_min(sum(storage_used{hostname=\"{$host}\"}) + sum(storage_free{hostname=\"{$host}\"}), 1) * 100)",
                     ],
+                ],
+            ];
+        }
+
+        if ($fullType === 'device_availability' && $device instanceof Device && $host !== null) {
+            return [
+                'title' => 'Availability (VictoriaMetrics)',
+                'unit' => '%',
+                'auth_model' => $device,
+                'queries' => [
+                    ['label' => 'Availability', 'color' => '#663399', 'promql' => "avg(availability_availability{hostname=\"{$host}\"})"],
                 ],
             ];
         }
@@ -602,7 +643,7 @@ class VictoriaMetricsGraph
         }
         $spanV = $maxV - $minV;
         $spanT = ($maxT > $minT) ? ($maxT - $minT) : 1.0;
-        $fillArea = in_array($unit, ['%', 'bps', 'err/s', 's', 'ms', 'days'], true);
+        $fillArea = in_array($unit, ['%', 'bps', 'pps', 'err/s', 's', 'ms', 'days'], true);
 
         $compact = $w < 224 || $h < 90;
         $hasLimits = $limitHigh !== null || $limitLow !== null;
