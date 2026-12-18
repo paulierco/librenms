@@ -159,6 +159,7 @@ class VictoriaMetricsGraph
             $showTitle,
             $spec['limit_high'] ?? null,
             $spec['limit_low'] ?? null,
+            $spec['percentiles'] ?? false,
         );
 
         return new GraphImage(ImageFormat::Svg, $spec['title'], $svg);
@@ -167,7 +168,7 @@ class VictoriaMetricsGraph
     /**
      * Map core LibreNMS graph types to PromQL queries against VictoriaMetrics.
      *
-     * @return array{title:string, unit:string, auth_model:Model, limit_high?:float|null, limit_low?:float|null, queries:array<int, array{label:string, color:string, promql:string}>}|null
+     * @return array{title:string, unit:string, auth_model:Model, limit_high?:float|null, limit_low?:float|null, percentiles?:bool, queries:array<int, array{label:string, color:string, promql:string}>}|null
      */
     public static function buildQuerySpec(string $fullType, GraphParameters $params, string $rateWindow = '5m'): ?array
     {
@@ -406,9 +407,9 @@ class VictoriaMetricsGraph
                 'title' => 'ICMP Latency (VictoriaMetrics)',
                 'unit' => 'ms',
                 'auth_model' => $device,
+                'percentiles' => true,
                 'queries' => [
-                    ['label' => 'Avg RTT', 'color' => '#36399a', 'promql' => "max({__name__=~\"icmp[-_]perf_avg\",hostname=\"{$host}\"}) or max(icmp_sla_rtt_avg{hostname=\"{$host}\"})"],
-                    ['label' => 'Max RTT', 'color' => '#4db6ac', 'promql' => "max({__name__=~\"icmp[-_]perf_max\",hostname=\"{$host}\"}) or max(icmp_sla_rtt_max{hostname=\"{$host}\"})"],
+                    ['label' => 'Milliseconds', 'color' => '#663399', 'promql' => "avg({__name__=~\"icmp[-_]perf_avg\",hostname=\"{$host}\"}) or avg(icmp_sla_rtt_avg{hostname=\"{$host}\"})"],
                 ],
             ];
         }
@@ -486,6 +487,7 @@ class VictoriaMetricsGraph
         bool $showTitle = true,
         ?float $limitHigh = null,
         ?float $limitLow = null,
+        bool $showPercentiles = false,
     ): string {
         $bg = $dark ? '#121933' : '#ffffff';
         $fg = $dark ? '#e6ecff' : '#1e293b';
@@ -637,6 +639,17 @@ class VictoriaMetricsGraph
                     $svg .= "<polygon fill=\"{$escColor}\" fill-opacity=\"0.22\" points=\"{$areaPoly}\"/>";
                 }
                 $svg .= "<polyline fill=\"none\" stroke=\"{$escColor}\" stroke-width=\"" . ($compact ? '1.4' : '1.8') . "\" points=\"{$poly}\"/>";
+            }
+        }
+
+        if ($showPercentiles && isset($seriesList[0]['points']) && count($seriesList[0]['points']) >= 4) {
+            $sortedVals = array_map(static fn (array $p): float => (float) $p[1], $seriesList[0]['points']);
+            sort($sortedVals);
+            $cnt = count($sortedVals);
+            foreach ([[0.25, '#22ccbb'], [0.50, '#00bbcc'], [0.75, '#0099cc']] as [$pct, $pCol]) {
+                $pVal = $sortedVals[min($cnt - 1, (int) floor($pct * ($cnt - 1)))];
+                $py = $padT + (1.0 - (($pVal - $minV) / $spanV)) * $plotH;
+                $svg .= sprintf('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="%s" stroke-width="1"/>', $padL, $py, $w - $padR, $py, $pCol);
             }
         }
 
