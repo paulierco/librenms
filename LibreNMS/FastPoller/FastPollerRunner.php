@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace LibreNMS\FastPoller;
 
+use LibreNMS\Util\PortActivityTracker;
+
 /**
  * In-process orchestrator for the Pure-PHP async SNMP fast-poller loop.
  */
@@ -208,6 +210,29 @@ final class FastPollerRunner
                         }
                         if ($rateUpdates !== []) {
                             $dbWritten += $db->flushPortRateUpdates($rateUpdates, $batchSize);
+                        }
+
+                        // Change-only port_activity tracking (zero steady-state SQL writes)
+                        $trafficPids = [];
+                        foreach ($rateUpdates as $ru) {
+                            if (($ru['in_oct_rate'] ?? 0) > 0 || ($ru['out_oct_rate'] ?? 0) > 0) {
+                                $trafficPids[$ru['port_id']] = true;
+                            }
+                        }
+                        $activityObs = [];
+                        foreach ($filterMod($res['port_updates'], 'ports') as $pu) {
+                            if (isset($pu['port_id'], $pu['device_id'])) {
+                                $pid = (int) $pu['port_id'];
+                                $activityObs[] = [
+                                    'port_id' => $pid,
+                                    'device_id' => (int) $pu['device_id'],
+                                    'oper_status' => (string) ($pu['ifOperStatus'] ?? 'down'),
+                                    'has_traffic' => isset($trafficPids[$pid]),
+                                ];
+                            }
+                        }
+                        if ($activityObs !== []) {
+                            PortActivityTracker::flushBatchActivity($activityObs, $nowTs);
                         }
                     } catch (\Throwable $e) {
                         $dbOk = false;

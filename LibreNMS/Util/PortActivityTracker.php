@@ -373,6 +373,56 @@ final class PortActivityTracker
         return $out;
     }
 
+    /**
+     * Batch change-only `port_activity` upsert across multiple devices (used by FastPollerRunner).
+     * Steady-state ports generate zero SQL writes until status flips or `$refreshIntervalSecs` elapses.
+     *
+     * @param  list<array{port_id:int, device_id:int, oper_status:string, has_traffic:bool}>  $observed
+     */
+    public static function flushBatchActivity(array $observed, ?int $nowTs = null, int $refreshIntervalSecs = 3600): int
+    {
+        if ($observed === [] || ! self::hasPortActivityTable()) {
+            return 0;
+        }
+
+        $now = $nowTs ?? time();
+        $written = 0;
+
+        try {
+            foreach (array_chunk($observed, 500) as $chunk) {
+                $portIds = array_values(array_unique(array_map(static fn (array $r): int => $r['port_id'], $chunk)));
+                $existingRows = DB::table('port_activity')
+                    ->whereIn('port_id', $portIds)
+                    ->get(['port_id', 'last_oper_status', 'last_up_at', 'last_traffic_at', 'state_changes', 'updated_at']);
+
+                $existing = [];
+                foreach ($existingRows as $r) {
+                    $existing[(int) $r->port_id] = [
+                        'last_oper_status' => (string) $r->last_oper_status,
+                        'last_up_at' => $r->last_up_at !== null ? (int) $r->last_up_at : null,
+                        'last_traffic_at' => $r->last_traffic_at !== null ? (int) $r->last_traffic_at : null,
+                        'state_changes' => (int) $r->state_changes,
+                        'updated_at' => (int) $r->updated_at,
+                    ];
+                }
+
+                $delta = self::computeActivityDelta($chunk, $existing, $now, $refreshIntervalSecs);
+                if ($delta !== []) {
+                    DB::table('port_activity')->upsert(
+                        $delta,
+                        ['port_id'],
+                        ['device_id', 'last_oper_status', 'last_up_at', 'last_traffic_at', 'state_changes', 'updated_at']
+                    );
+                    $written += count($delta);
+                }
+            }
+        } catch (\Throwable) {
+            return $written;
+        }
+
+        return $written;
+    }
+
     private static function hasPortActivityTable(): bool
     {
         if (self::$hasPortActivityTable !== null) {
