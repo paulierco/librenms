@@ -639,9 +639,9 @@ class VictoriaMetricsGraph
     private static function paletteColor(int $index): string
     {
         $palette = [
-            '#3b82f6', '#22c55e', '#f97316', '#a855f7', '#06b6d4',
-            '#ef4444', '#eab308', '#ec4899', '#14b8a6', '#6366f1',
-            '#84cc16', '#f43f5e',
+            '#cc0000', '#008c00', '#4096ee', '#73880a', '#d15600',
+            '#6bba70', '#3f4c6b', '#c79810', '#8b5cf6', '#06b6d4',
+            '#ec4899', '#14b8a6',
         ];
 
         return $palette[$index % count($palette)];
