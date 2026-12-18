@@ -14,7 +14,12 @@ final class PortActivityTrackerTest extends TestCase
         $this->assertSame('aa:bb:cc:dd:ee:ff', PortActivityTracker::normalizeMac('AA-BB-CC-DD-EE-FF'));
         $this->assertSame('aa:bb:cc:dd:ee:ff', PortActivityTracker::normalizeMac('aabb.ccdd.eeff'));
         $this->assertSame('00:11:22:33:44:55', PortActivityTracker::normalizeMac('00:11:22:33:44:55'));
+        $this->assertSame('00:0a:1f:02:03:04', PortActivityTracker::normalizeMac('0:a:1f:2:3:4'));
         $this->assertSame('', PortActivityTracker::normalizeMac('invalid'));
+        // Hostnames that coincidentally contain 12 hex characters must NOT be misclassified as MACs
+        $this->assertSame('', PortActivityTracker::normalizeMac('edge-sw-cafe-01'));
+        $this->assertSame('', PortActivityTracker::normalizeMac('dead-beef-01-prod'));
+        $this->assertSame('text', PortActivityTracker::classifySearchQuery('edge-sw-cafe-01'));
     }
 
     public function test_change_only_port_activity_suppresses_steady_state_writes(): void
@@ -111,5 +116,17 @@ final class PortActivityTrackerTest extends TestCase
         $this->assertSame([10], $res['touch']);
         $this->assertCount(1, $res['insert']);
         $this->assertSame([], $res['close']);
+
+        // VLAN-scoped unresolved MAC suppresses closure only in that VLAN, and duplicate active rows self-heal
+        $dupActive = [
+            ['id' => 20, 'device_id' => 2, 'port_id' => 77, 'mac_address' => 'aa:bb:cc:dd:ee:01', 'vlan_id' => 10, 'last_seen_at' => 1000],
+            ['id' => 21, 'device_id' => 2, 'port_id' => 77, 'mac_address' => 'aa:bb:cc:dd:ee:01', 'vlan_id' => 10, 'last_seen_at' => 1500],
+            ['id' => 22, 'device_id' => 2, 'port_id' => 77, 'mac_address' => 'aa:bb:cc:dd:ee:01', 'vlan_id' => 20, 'last_seen_at' => 1500],
+        ];
+        $scoped = PortActivityTracker::computeMacDelta([], $dupActive, 5000, 3600, ['10:aa:bb:cc:dd:ee:01']);
+        // Older duplicate id=20 and VLAN-20 id=22 close; VLAN-10 newest id=21 is protected by '10:aa:bb:cc:dd:ee:01'
+        $this->assertContains(20, $scoped['close']);
+        $this->assertContains(22, $scoped['close']);
+        $this->assertNotContains(21, $scoped['close']);
     }
 }

@@ -1,6 +1,6 @@
 [Unit]
 Description=LibreNMS Pure-PHP Async Fast Poller Sidecar
-After=network-online.target mariadb.service
+After=network-online.target mariadb.service mysql.service redis-server.service redis.service valkey.service rrdcached.service
 Wants=network-online.target
 
 [Service]
@@ -12,6 +12,8 @@ ExecStart=/usr/bin/php -d opcache.enable_cli=1 -d opcache.jit=tracing -d opcache
 Restart=on-failure
 RestartSec=3
 KillSignal=SIGTERM
+TimeoutStopSec=30
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target

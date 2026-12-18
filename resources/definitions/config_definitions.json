@@ -7766,21 +7766,21 @@
         "fast_poller.skip_php_sensors": {
             "group": "poller",
             "section": "fast_poller",
-            "order": 35,
+            "order": 4,
             "type": "boolean",
             "default": false
         },
         "fast_poller.skip_php_storage": {
             "group": "poller",
             "section": "fast_poller",
-            "order": 36,
+            "order": 5,
             "type": "boolean",
             "default": false
         },
         "fast_poller.skip_php_bgp": {
             "group": "poller",
             "section": "fast_poller",
-            "order": 37,
+            "order": 6,
             "type": "boolean",
             "default": false
         },
@@ -7789,21 +7789,21 @@
             "units": "seconds",
             "group": "poller",
             "section": "fast_poller",
-            "order": 4,
+            "order": 7,
             "type": "integer"
         },
         "fast_poller.redis_prefix": {
             "default": "librenms:fastpoller",
             "group": "poller",
             "section": "fast_poller",
-            "order": 5,
+            "order": 8,
             "type": "text"
         },
         "fast_poller.use_db_fallback": {
             "default": false,
             "group": "poller",
             "section": "fast_poller",
-            "order": 6,
+            "order": 9,
             "type": "boolean"
         },
         "fast_poller.full_php_ports_interval": {
@@ -7811,7 +7811,7 @@
             "units": "seconds",
             "group": "poller",
             "section": "fast_poller",
-            "order": 7,
+            "order": 10,
             "type": "integer"
         },
         "fast_poller.snmp_interval_secs": {

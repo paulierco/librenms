@@ -6,6 +6,7 @@ use App\Facades\LibrenmsConfig;
 use App\Polling\Measure\Measurement;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use LibreNMS\Util\VictoriaMetricsAnalytics;
 
 class VictoriaMetrics extends BaseDatastore
 {
@@ -59,8 +60,7 @@ class VictoriaMetrics extends BaseDatastore
         $lines = $this->buffer;
         $this->buffer = [];
 
-        $url = rtrim((string) LibrenmsConfig::get('victoriametrics.url', 'http://127.0.0.1:8428'), '/')
-            . '/api/v2/write?precision=s';
+        $url = VictoriaMetricsAnalytics::resolveBaseUrl() . '/api/v2/write?precision=s';
         $token = (string) LibrenmsConfig::get('victoriametrics.token', '');
         $useGzip = (bool) LibrenmsConfig::get('victoriametrics.gzip', true);
         $timeout = max(1, (int) LibrenmsConfig::get('victoriametrics.timeout', 5));

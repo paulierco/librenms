@@ -55,7 +55,7 @@
                                 <i class="fa fa-search"></i> {{ __('Search') }}
                             </button>
                             @if($query !== '')
-                                <a href="{{ route('fleet-analytics.index', ['tab' => 'mapper', 'q' => $query, 'format' => 'json']) }}"
+                                <a href="{{ route('fleet-analytics.index', ['tab' => 'mapper', 'q' => $query, 'limit' => $limit, 'format' => 'json']) }}"
                                    class="btn btn-default" target="_blank">JSON</a>
                             @endif
                         </form>
@@ -155,13 +155,20 @@
                             <div class="form-group">
                                 <label for="unused-days">{{ __('Unused for at least:') }}</label>
                                 <select id="unused-days" name="days" class="form-control">
-                                    @foreach([1, 7, 30, 60, 90, 180, 365] as $d)
+                                    @php
+                                        $dayPresets = [1, 7, 30, 60, 90, 180, 365];
+                                        if (! in_array($days, $dayPresets, true)) {
+                                            $dayPresets[] = $days;
+                                            sort($dayPresets);
+                                        }
+                                    @endphp
+                                    @foreach($dayPresets as $d)
                                         <option value="{{ $d }}" {{ $days === $d ? 'selected' : '' }}>{{ $d }} {{ __('days') }}</option>
                                     @endforeach
                                 </select>
                             </div>
                             <button type="submit" class="btn btn-primary">{{ __('Filter') }}</button>
-                            <a href="{{ route('fleet-analytics.index', ['tab' => 'unused', 'days' => $days, 'format' => 'json']) }}"
+                            <a href="{{ route('fleet-analytics.index', ['tab' => 'unused', 'days' => $days, 'limit' => $limit, 'format' => 'json']) }}"
                                class="btn btn-default" target="_blank">JSON</a>
                         </form>
 
@@ -212,13 +219,19 @@
                             </div>
                             <div class="form-group">
                                 <select name="window" class="form-control">
-                                    @foreach(['1h', '6h', '24h', '7d', '30d'] as $w)
+                                    @php
+                                        $windowPresets = ['1h', '6h', '24h', '7d', '30d'];
+                                        if (! in_array($window, $windowPresets, true)) {
+                                            $windowPresets[] = $window;
+                                        }
+                                    @endphp
+                                    @foreach($windowPresets as $w)
                                         <option value="{{ $w }}" {{ $window === $w ? 'selected' : '' }}>{{ $w }}</option>
                                     @endforeach
                                 </select>
                             </div>
                             <button type="submit" class="btn btn-primary">{{ __('Run Report') }}</button>
-                            <a href="{{ route('fleet-analytics.index', ['tab' => 'reports', 'report' => $reportType, 'window' => $window, 'format' => 'json']) }}"
+                            <a href="{{ route('fleet-analytics.index', ['tab' => 'reports', 'report' => $reportType, 'window' => $window, 'limit' => $limit, 'format' => 'json']) }}"
                                class="btn btn-default" target="_blank">JSON</a>
                         </form>
 
@@ -284,7 +297,13 @@
                             <div class="form-group">
                                 <label>{{ __('Baseline:') }}</label>
                                 <select name="baseline" class="form-control">
-                                    @foreach(['24h', '3d', '7d', '14d', '30d'] as $bw)
+                                    @php
+                                        $baselinePresets = ['24h', '3d', '7d', '14d', '30d'];
+                                        if (! in_array($baseline, $baselinePresets, true)) {
+                                            $baselinePresets[] = $baseline;
+                                        }
+                                    @endphp
+                                    @foreach($baselinePresets as $bw)
                                         <option value="{{ $bw }}" {{ $baseline === $bw ? 'selected' : '' }}>{{ $bw }}</option>
                                     @endforeach
                                 </select>
@@ -292,13 +311,27 @@
                             <div class="form-group">
                                 <label>{{ __('Threshold (σ):') }}</label>
                                 <select name="z" class="form-control">
-                                    @foreach([2.0, 2.5, 3.0, 4.0, 5.0] as $zv)
+                                    @php
+                                        $zPresets = [2.0, 2.5, 3.0, 4.0, 5.0];
+                                        $hasCustomZ = true;
+                                        foreach ($zPresets as $zp) {
+                                            if (abs($zThreshold - $zp) < 0.01) {
+                                                $hasCustomZ = false;
+                                                break;
+                                            }
+                                        }
+                                        if ($hasCustomZ) {
+                                            $zPresets[] = round($zThreshold, 2);
+                                            sort($zPresets);
+                                        }
+                                    @endphp
+                                    @foreach($zPresets as $zv)
                                         <option value="{{ $zv }}" {{ abs($zThreshold - $zv) < 0.01 ? 'selected' : '' }}>{{ $zv }}σ</option>
                                     @endforeach
                                 </select>
                             </div>
                             <button type="submit" class="btn btn-primary">{{ __('Detect Anomalies') }}</button>
-                            <a href="{{ route('fleet-analytics.index', ['tab' => 'anomalies', 'metric' => $anomalyType, 'baseline' => $baseline, 'z' => $zThreshold, 'format' => 'json']) }}"
+                            <a href="{{ route('fleet-analytics.index', ['tab' => 'anomalies', 'metric' => $anomalyType, 'baseline' => $baseline, 'z' => $zThreshold, 'limit' => $limit, 'format' => 'json']) }}"
                                class="btn btn-default" target="_blank">JSON</a>
                         </form>
 
@@ -309,12 +342,31 @@
                                         <th>{{ __('Device') }}</th>
                                         <th>{{ __('Entity') }}</th>
                                         <th>{{ __('Direction') }}</th>
-                                        <th>{{ __('Current (5m)') }}</th>
+                                        <th>{{ __('Current (10m)') }}</th>
                                         <th>{{ __('Baseline Avg') }}</th>
                                         <th>{{ __('Z-Score') }}</th>
                                     </tr>
                                 </thead>
                                 <tbody>
+                                    @php
+                                        $formatMetricValue = static function (float $val, string $unit): string {
+                                            if ($unit === 'bps') {
+                                                if ($val >= 1_000_000_000) {
+                                                    return number_format($val / 1_000_000_000, 2) . ' Gbps';
+                                                }
+                                                if ($val >= 1_000_000) {
+                                                    return number_format($val / 1_000_000, 2) . ' Mbps';
+                                                }
+                                                if ($val >= 1_000) {
+                                                    return number_format($val / 1_000, 2) . ' kbps';
+                                                }
+
+                                                return number_format($val, 0) . ' bps';
+                                            }
+
+                                            return number_format($val, 2) . ' ' . $unit;
+                                        };
+                                    @endphp
                                     @forelse($anomalyRows as $a)
                                         <tr>
                                             <td>{{ $a['hostname'] }}</td>
@@ -324,8 +376,8 @@
                                                     {{ strtoupper($a['direction']) }}
                                                 </span>
                                             </td>
-                                            <td>{{ number_format((float) $a['current'], 2) }} {{ $a['unit'] }}</td>
-                                            <td>{{ number_format((float) $a['baseline_avg'], 2) }} {{ $a['unit'] }}</td>
+                                            <td>{{ $formatMetricValue((float) $a['current'], (string) $a['unit']) }}</td>
+                                            <td>{{ $formatMetricValue((float) $a['baseline_avg'], (string) $a['unit']) }}</td>
                                             <td><strong>{{ $a['z_score'] > 0 ? '+' : '' }}{{ $a['z_score'] }}σ</strong></td>
                                         </tr>
                                     @empty

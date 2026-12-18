@@ -1858,7 +1858,11 @@ return [
         'poller_module_throttle' => [
             'enable' => [
                 'description' => 'Enable tiered per-module poller intervals',
-                'help' => 'Allow slow-changing modules (vlans, stp, arp-table, entity-physical, os, etc.) to run on longer intervals while immediately re-polling on device reboot or manual poll.',
+                'help' => 'Allow slow-changing inventory modules (vlans, stp, arp-table, fdb-table, entity-physical, entity-state, packages) to run on longer intervals while immediately re-polling on device reboot or manual poll.',
+            ],
+            'intervals' => [
+                'description' => 'Per-module throttle intervals',
+                'help' => 'Map of poller module names to minimum polling intervals in seconds.',
             ],
             'redis_prefix' => [
                 'description' => 'Module throttle Redis key prefix',

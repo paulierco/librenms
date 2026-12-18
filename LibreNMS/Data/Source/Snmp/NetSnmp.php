@@ -83,7 +83,7 @@ readonly class NetSnmp implements SnmpBackendInterface, SnmpTranslatorInterface
                 '-m', implode(':', $options->mibs),
             );
         } else {
-            array_push($cmd, '-m', '');
+            array_push($cmd, '-M', '', '-m', '');
         }
 
         $cmd[] = $options->oidFormat == SnmpOidOutput::Numeric ? '-On' : ($options->oidFormat == SnmpOidOutput::Module ? '-OS' : '-Os');

@@ -183,10 +183,14 @@ final class Ber
 
     /**
      * Decode an unsigned BER integer (Counter32/Gauge32/TimeTicks/Counter64) without signed 64-bit overflow.
-     * Returns `int` when value <= PHP_INT_MAX, or exact unsigned decimal `string` for Counter64 >= 2^63.
+     * Returns `int` when value <= PHP_INT_MAX, exact unsigned decimal `string` for Counter64 >= 2^63,
+     * or `null` if the length exceeds RFC 2578 bounds (prevents O(N^2) CPU DoS on crafted packets).
      */
-    public static function decUintExact(string $buf, int $start, int $len): int|string
+    public static function decUintExact(string $buf, int $start, int $len, int $maxSigBytes = 8): int|string|null
     {
+        if ($len <= 0 || $len > ($maxSigBytes + 2)) {
+            return null;
+        }
         $firstNonZero = $start;
         $end = $start + $len;
         while ($firstNonZero < $end - 1 && ord($buf[$firstNonZero]) === 0) {
@@ -195,6 +199,9 @@ final class Ber
         $sigLen = $end - $firstNonZero;
         if ($sigLen <= 0) {
             return 0;
+        }
+        if ($sigLen > $maxSigBytes) {
+            return null;
         }
         // Fits cleanly in non-negative signed 64-bit PHP int if < 8 bytes or 8 bytes with MSB 0
         if ($sigLen < 8 || ($sigLen === 8 && (ord($buf[$firstNonZero]) & 0x80) === 0)) {
@@ -206,7 +213,7 @@ final class Ber
             return $v;
         }
 
-        // Pure-PHP arbitrary-precision base-256 -> base-10 conversion (zero ext-bcmath/gmp required)
+        // Pure-PHP arbitrary-precision base-256 -> base-10 conversion (bounded to <=8 bytes = 20 digits)
         $digits = [0];
         for ($i = $firstNonZero; $i < $end; $i++) {
             $carry = ord($buf[$i]);
@@ -222,6 +229,24 @@ final class Ber
         }
 
         return implode('', $digits);
+    }
+
+    /**
+     * Peek only the request-id from a PDU header without decoding varbinds.
+     */
+    public static function peekPduReqId(string $buf, int $pos, int $end): ?int
+    {
+        $pduTlv = self::decTlv($buf, $pos, $end);
+        if ($pduTlv === null) {
+            return null;
+        }
+        $pEnd = $pduTlv[1] + $pduTlv[2];
+        $r = self::decTlv($buf, $pduTlv[1], $pEnd);
+        if ($r === null || $r[0] !== self::TAG_INT || $r[2] <= 0 || $r[2] > 9) {
+            return null;
+        }
+
+        return self::decInt($buf, $r[1], $r[2]);
     }
 
     /**
@@ -387,7 +412,8 @@ final class Ber
             $vTag = $vTlv[0];
             $val = match ($vTag) {
                 self::TAG_INT => self::decInt($buf, $vTlv[1], $vTlv[2]),
-                self::TAG_COUNTER32, self::TAG_GAUGE32, self::TAG_TIMETICKS, self::TAG_COUNTER64 => self::decUintExact($buf, $vTlv[1], $vTlv[2]),
+                self::TAG_COUNTER32, self::TAG_GAUGE32, self::TAG_TIMETICKS => self::decUintExact($buf, $vTlv[1], $vTlv[2], 4),
+                self::TAG_COUNTER64 => self::decUintExact($buf, $vTlv[1], $vTlv[2], 8),
                 self::TAG_IPADDR => $vTlv[2] === 4 ? (@inet_ntop(substr($buf, $vTlv[1], 4)) ?: substr($buf, $vTlv[1], 4)) : substr($buf, $vTlv[1], $vTlv[2]),
                 self::TAG_OCTET => substr($buf, $vTlv[1], $vTlv[2]),
                 self::TAG_OID => self::decOid($buf, $vTlv[1], $vTlv[2]),

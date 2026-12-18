@@ -6,11 +6,14 @@
 
 | CLI Option | LibreNMS Config Fallback | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `-w, --workers` | `service_poller_workers` | `24` | Maximum concurrent `lnms device:poll` worker subprocesses on this node. |
+| `-w, --workers` | `service_poller_workers` | `24` | Maximum concurrent poller workers (`lnms poller:worker` persistent OPcache+JIT workers by default, or one-shot `lnms device:poll` with `--no-persistent-workers`). |
+| `--discovery-workers` | `service_discovery_workers` | `4` | Maximum concurrent `lnms device:discover` worker subprocesses on this node. |
+| `--services-workers` | `service_services_workers` | `4` | Maximum concurrent `check-services.php` worker subprocesses on this node. |
 | `-g, --poller-group` | `distributed_poller_group` | `""` (all) | Comma-separated list of `poller_group` IDs assigned to this poller node. |
 | `-i, --interval` | `service_poller_frequency` | `300` | Polling cycle interval in seconds. |
 | `-t, --timeout` | `max(30, interval - 10)` | `290` | Per-device poll subprocess timeout in seconds before termination. |
 | `--memory-limit-pct` | — | `85` | Pause spawning new workers when host memory usage exceeds this percentage (`MemoryPressureGate`). |
+| `--no-persistent-workers` | — | `false` | Spawn a fresh PHP process per device instead of reusing persistent warm OPcache+JIT `lnms poller:worker` processes. |
 | `--once` | — | `false` | Execute a single polling dispatch cycle and exit cleanly. |
 | `--dry-run` | — | `false` | Log due devices and verify Redis locks without spawning poller subprocesses. |
 

@@ -62,7 +62,7 @@ LUA;
 
         try {
             $conn = Redis::connection($connection);
-            $conn->command('PING');
+            self::probeConnection($conn, $prefix);
 
             return new self($prefix, $owner, $conn, $connection, $requireDistributed);
         } catch (\Throwable) {
@@ -85,7 +85,7 @@ LUA;
         try {
             Redis::purge($this->connectionName);
             $conn = Redis::connection($this->connectionName);
-            $conn->command('PING');
+            self::probeConnection($conn, $this->prefix);
             $this->redis = $conn;
 
             return true;
@@ -94,6 +94,26 @@ LUA;
 
             return false;
         }
+    }
+
+    /**
+     * Probe Redis liveness safely on both standalone and Cluster connections.
+     * PhpRedis \RedisCluster::ping() requires a routing key/slot argument, so cluster
+     * connections probe with a single-key GET instead of parameterless PING.
+     */
+    private static function probeConnection(Connection $conn, string $prefix): void
+    {
+        $rawClient = $conn->client();
+        $isCluster = (is_object($rawClient) && is_a($rawClient, 'RedisCluster'))
+            || str_contains($conn::class, 'Cluster');
+
+        if ($isCluster) {
+            $conn->get($prefix . '__ping__');
+
+            return;
+        }
+
+        $conn->command('PING');
     }
 
     public function isDistributed(): bool

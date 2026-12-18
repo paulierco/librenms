@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LibreNMS\Tests\Unit;
 
 use App\Console\Commands\VictoriaMetricsImportRrd;
+use App\Data\TimeSeries\MetricIdentity;
 use App\Graphs\VictoriaMetricsSeriesReader;
 use LibreNMS\Data\Store\VictoriaMetrics;
 use LibreNMS\Tests\TestCase;
@@ -111,5 +112,48 @@ final class VictoriaMetricsStoreTest extends TestCase
         $this->assertSame($end - (48 * 3600) + 1, $ranges[2][0]);
         $this->assertLessThan($ranges[1][0], $ranges[0][1]);
         $this->assertLessThan($ranges[2][0], $ranges[1][1]);
+    }
+
+    public function testSumMemberSeriesAllowPartialMatchesRrdAddnanAndPromqlCoversSensorDescrPoeAtmVp(): void
+    {
+        $partial = VictoriaMetricsSeriesReader::sumMemberSeries(
+            [
+                [10.0, 10.0, null],
+                [20.0, null, null],
+            ],
+            3,
+            allowPartial: true,
+        );
+        $this->assertSame([30.0, 10.0, null], $partial);
+
+        // IPMI / OS sensor_descr sensor PromQL
+        $ipmiPromql = VictoriaMetricsSeriesReader::buildPromql(
+            new MetricIdentity('sensor', ['hostname' => 'srv01', 'class' => 'temperature', 'type' => 'ipmi', 'descr' => 'CPU1 Temp']),
+            'sensor'
+        );
+        $this->assertNotNull($ipmiPromql);
+        $this->assertStringContainsString('ipmi_sensor', $ipmiPromql);
+        $this->assertStringContainsString('sensor_descr="CPU1 Temp"', $ipmiPromql);
+        $this->assertStringContainsString('descr="CPU1 Temp"', $ipmiPromql);
+
+        // Legacy port_poe -> poe and atm_vp -> atm-vp mappings
+        $poePromql = VictoriaMetricsSeriesReader::buildPromql(
+            new MetricIdentity('port_poe', ['hostname' => 'sw01', 'id' => 42]),
+            'PortPwrAllocated',
+            '',
+            '5m',
+            [42 => 'Gi1/0/1']
+        );
+        $this->assertNotNull($poePromql);
+        $this->assertStringContainsString('poe_PortPwrAllocated', $poePromql);
+        $this->assertStringContainsString('port_poe_PortPwrAllocated', $poePromql);
+
+        $atmPromql = VictoriaMetricsSeriesReader::buildPromql(
+            new MetricIdentity('atm_vp', ['hostname' => 'rtr01', 'ifIndex' => 7, 'vp' => 35]),
+            'inCells'
+        );
+        $this->assertNotNull($atmPromql);
+        $this->assertStringContainsString('vp_id="35"', $atmPromql);
+        $this->assertStringContainsString('rate(', $atmPromql);
     }
 }

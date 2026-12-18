@@ -33,6 +33,27 @@ final class ModuleThrottle
         'packages' => 3600,
     ];
 
+    /**
+     * Inventory/topology modules that do not register `device_graphs` rows and therefore
+     * should not suppress stale graph pruning in `PollDevice` when throttled.
+     *
+     * @var list<string>
+     */
+    public const array NON_GRAPH_MODULES = [
+        'vlans',
+        'stp',
+        'arp-table',
+        'fdb-table',
+        'entity-physical',
+        'entity-state',
+        'packages',
+    ];
+
+    public static function producesGraphs(string $module): bool
+    {
+        return ! in_array($module, self::NON_GRAPH_MODULES, true);
+    }
+
     /** @var (callable(string, string): mixed)|null */
     private static $redisHashReader = null;
 

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LibreNMS\Tests\Unit;
 
+use LibreNMS\FastEvents\AsyncEventReceiver;
 use LibreNMS\FastEvents\EventParser;
 use LibreNMS\FastPoller\Ber;
 use LibreNMS\Tests\TestCase;
@@ -77,5 +78,34 @@ final class FastEventsParserTest extends TestCase
         $trap = EventParser::parseSnmpTrap($pkt, '192.0.2.30');
         $this->assertNotNull($trap);
         $this->assertSame(['bgp-peers'], $trap['trigger_modules']);
+    }
+
+    public function test_facility_width_trap_community_fail_closed_and_secondary_ip_filter(): void
+    {
+        // All syslog facility and severity names fit MariaDB syslog.facility/priority/level varchar(10)
+        $this->assertSame('clock', EventParser::facilityName(15));
+        for ($f = 0; $f <= 23; $f++) {
+            $this->assertLessThanOrEqual(10, strlen(EventParser::facilityName($f)));
+        }
+        for ($s = 0; $s <= 7; $s++) {
+            $this->assertLessThanOrEqual(10, strlen(EventParser::severityName($s)));
+        }
+
+        // SNMPv2c trap community validation must fail closed when no v2c community is configured
+        $this->assertFalse(AsyncEventReceiver::isValidTrapCommunity(null, 'public'));
+        $this->assertFalse(AsyncEventReceiver::isValidTrapCommunity('', 'public'));
+        $this->assertFalse(AsyncEventReceiver::isValidTrapCommunity('secret', 'public'));
+        $this->assertTrue(AsyncEventReceiver::isValidTrapCommunity('secret', 'secret'));
+
+        // Loopback, link-local, unspecified, and multicast secondary IPs are excluded from reverse IP maps
+        $this->assertFalse(AsyncEventReceiver::isUsableSecondaryIp('127.0.0.1'));
+        $this->assertFalse(AsyncEventReceiver::isUsableSecondaryIp('169.254.1.10'));
+        $this->assertFalse(AsyncEventReceiver::isUsableSecondaryIp('0.0.0.0'));
+        $this->assertFalse(AsyncEventReceiver::isUsableSecondaryIp('224.0.0.5'));
+        $this->assertFalse(AsyncEventReceiver::isUsableSecondaryIp('::1'));
+        $this->assertFalse(AsyncEventReceiver::isUsableSecondaryIp('fe80::1'));
+        $this->assertFalse(AsyncEventReceiver::isUsableSecondaryIp('::'));
+        $this->assertTrue(AsyncEventReceiver::isUsableSecondaryIp('10.10.1.5'));
+        $this->assertTrue(AsyncEventReceiver::isUsableSecondaryIp('2001:db8::5'));
     }
 }

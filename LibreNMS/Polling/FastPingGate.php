@@ -195,7 +195,17 @@ final class FastPingGate
             $recordedBin = @inet_pton($recorded);
             $expected = trim($device->pollerTarget(), " \t\n\r\0\x0B[]");
             if (filter_var($expected, FILTER_VALIDATE_IP) === false && ! empty($device->ip)) {
-                $expected = trim((string) $device->ip, " \t\n\r\0\x0B[]");
+                $candidateIp = trim((string) $device->ip, " \t\n\r\0\x0B[]");
+                $familyFlag = match ($addressFamily) {
+                    AddressFamily::IPv4 => FILTER_FLAG_IPV4,
+                    AddressFamily::IPv6 => FILTER_FLAG_IPV6,
+                    default => filter_var($recorded, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false
+                        ? FILTER_FLAG_IPV6
+                        : FILTER_FLAG_IPV4,
+                };
+                if (filter_var($candidateIp, FILTER_VALIDATE_IP, $familyFlag) !== false) {
+                    $expected = $candidateIp;
+                }
             }
             if (filter_var($expected, FILTER_VALIDATE_IP) !== false) {
                 $expectedBin = @inet_pton($expected);

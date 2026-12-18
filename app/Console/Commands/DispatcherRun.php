@@ -50,33 +50,38 @@ class DispatcherRun extends LnmsCommand
         }
 
         $defaultPollerFreq = (int) (LibrenmsConfig::get('service_poller_frequency') ?: LibrenmsConfig::get('rrd.step', 300));
-        $isScheduledByDispatcher = static function (string $key): bool {
-            $sched = (string) LibrenmsConfig::get("schedule_type.{$key}", 'dispatcher');
+        // Match LibreNMS/service.py schedule_type semantics: 'legacy' defers to service_*_enabled,
+        // otherwise require 'dispatcher' (excluding 'cron', 'disabled', 'queue', etc.), with per-node DB override.
+        $isTaskEnabled = static function (string $key, mixed $nodeEnabled, bool $serviceDefault): bool {
+            $sched = (string) LibrenmsConfig::get("schedule_type.{$key}", 'legacy');
+            $globalEnabled = $sched === 'legacy'
+                ? (bool) LibrenmsConfig::get("service_{$key}_enabled", $serviceDefault)
+                : $sched === 'dispatcher';
 
-            return $sched !== 'cron';
+            return $nodeEnabled !== null ? (bool) $nodeEnabled : $globalEnabled;
         };
 
-        $pollerEnabled = (bool) ($nodeConfig->poller_enabled ?? LibrenmsConfig::get('service_poller_enabled', true)) && $isScheduledByDispatcher('poller');
+        $pollerEnabled = $isTaskEnabled('poller', $nodeConfig?->poller_enabled, true);
         $pollerWorkers = max(1, (int) ($this->option('workers') ?? $nodeConfig->poller_workers ?? LibrenmsConfig::get('service_poller_workers', 24)));
         $pollerFreq = max(10, (int) ($this->option('interval') ?? $nodeConfig->poller_frequency ?? $defaultPollerFreq));
         $pollerTimeout = max(10.0, (float) ($this->option('timeout') ?? max(30, $pollerFreq - 10)));
 
-        $discoveryEnabled = (bool) ($nodeConfig->discovery_enabled ?? LibrenmsConfig::get('service_discovery_enabled', true)) && $isScheduledByDispatcher('discovery');
+        $discoveryEnabled = $isTaskEnabled('discovery', $nodeConfig?->discovery_enabled, true);
         $discoveryWorkers = max(0, (int) ($this->option('discovery-workers') ?? $nodeConfig->discovery_workers ?? LibrenmsConfig::get('service_discovery_workers', 4)));
         $discoveryFreq = max(60, (int) ($nodeConfig->discovery_frequency ?? LibrenmsConfig::get('service_discovery_frequency', 21600)));
 
-        $servicesEnabled = (bool) ($nodeConfig->services_enabled ?? LibrenmsConfig::get('service_services_enabled', true)) && $isScheduledByDispatcher('services');
+        $servicesEnabled = $isTaskEnabled('services', $nodeConfig?->services_enabled, true);
         $servicesWorkers = max(0, (int) ($this->option('services-workers') ?? $nodeConfig->services_workers ?? LibrenmsConfig::get('service_services_workers', 4)));
         $servicesFreq = max(30, (int) ($nodeConfig->services_frequency ?? LibrenmsConfig::get('service_services_frequency', 300)));
 
-        $alertingEnabled = (bool) ($nodeConfig->alerting_enabled ?? LibrenmsConfig::get('service_alerting_enabled', true)) && $isScheduledByDispatcher('alerting');
+        $alertingEnabled = $isTaskEnabled('alerting', $nodeConfig?->alerting_enabled, true);
         $alertingFreq = max(15, (int) ($nodeConfig->alerting_frequency ?? LibrenmsConfig::get('service_alerting_frequency', 60)));
 
-        $billingEnabled = (bool) ($nodeConfig->billing_enabled ?? LibrenmsConfig::get('service_billing_enabled', true)) && $isScheduledByDispatcher('billing');
+        $billingEnabled = $isTaskEnabled('billing', $nodeConfig?->billing_enabled, true);
         $billingPollFreq = max(60, (int) ($nodeConfig->billing_frequency ?? LibrenmsConfig::get('service_billing_frequency', 300)));
         $billingCalcFreq = max(60, (int) ($nodeConfig->billing_calculate_frequency ?? LibrenmsConfig::get('service_billing_calculate_frequency', 60)));
 
-        $pingEnabled = (bool) ($nodeConfig->ping_enabled ?? LibrenmsConfig::get('service_ping_enabled', false)) && $isScheduledByDispatcher('ping');
+        $pingEnabled = $isTaskEnabled('ping', $nodeConfig?->ping_enabled, false);
         $pingFreq = max(15, (int) ($nodeConfig->ping_frequency ?? LibrenmsConfig::get('service_ping_frequency', 60)));
 
         $updateEnabled = (bool) ($nodeConfig->update_enabled ?? LibrenmsConfig::get('service_update_enabled', false));
@@ -105,7 +110,7 @@ class DispatcherRun extends LnmsCommand
             : new WorkerPool($pollerWorkers, $memGate);
         $discoveryPool = new WorkerPool(max(1, $discoveryWorkers), $memGate);
         $servicesPool = new WorkerPool(max(1, $servicesWorkers), $memGate);
-        $schedPool = new WorkerPool(4, $memGate);
+        $schedPool = new WorkerPool(6, $memGate);
 
         $running = true;
         $shutdownRequested = false;
@@ -137,6 +142,9 @@ class DispatcherRun extends LnmsCommand
         ));
 
         $lastPollBucket = -1;
+        $lastHealthBucket = -1;
+        $lastPollFetchErr = 0.0;
+        $onceFetchFailed = false;
         $lastDiscoverStart = 0.0;
         $lastServicesStart = 0.0;
         $lastAlertStart = 0.0;
@@ -256,19 +264,28 @@ class DispatcherRun extends LnmsCommand
             // guarantee each device is polled at most once per cycle across all nodes.
             $currentBucket = intdiv((int) $now, $pollerFreq);
             if ($pollerEnabled && ($runOnce ? $lastPollBucket === -1 : $currentBucket !== $lastPollBucket)) {
-                // Report end-of-cycle cluster health right at the cycle boundary (:00)
+                // Report end-of-cycle cluster health once per bucket boundary (:00)
                 // before queuing the next cycle so Devices Pending reflects real overruns.
-                if (! $runOnce && $lastPollBucket !== -1) {
+                if (! $runOnce && $lastPollBucket !== -1 && $lastHealthBucket !== $currentBucket) {
                     $emitClusterHealth($now, flushStats: true);
+                    $lastHealthBucket = $currentBucket;
                 }
-                try {
-                    $pollQueue = self::fetchDueDeviceIds($pollerGroups, 0, orderLongestFirst: ! $runOnce, overdueSeconds: (int) ceil($pollerFreq * 1.5));
-                    $lastPollBucket = $currentBucket;
-                    if ($pollQueue !== []) {
-                        $this->line(sprintf('Queued %d devices for polling', count($pollQueue)));
+                if (($now - $lastPollFetchErr) >= 5.0) {
+                    try {
+                        $pollQueue = self::fetchDueDeviceIds($pollerGroups, 0, orderLongestFirst: ! $runOnce, overdueSeconds: (int) ceil($pollerFreq * 1.5));
+                        $lastPollBucket = $currentBucket;
+                        $lastPollFetchErr = 0.0;
+                        if ($pollQueue !== []) {
+                            $this->line(sprintf('Queued %d devices for polling', count($pollQueue)));
+                        }
+                    } catch (\Throwable $e) {
+                        $lastPollFetchErr = $now;
+                        $this->warn('Failed to fetch due poll devices (retrying in 5s): ' . $e->getMessage());
+                        if ($runOnce) {
+                            $onceFetchFailed = true;
+                            break;
+                        }
                     }
-                } catch (\Throwable $e) {
-                    $this->warn('Failed to fetch due poll devices (retrying): ' . $e->getMessage());
                 }
             }
 
@@ -343,29 +360,35 @@ class DispatcherRun extends LnmsCommand
 
                 // 4. Cluster-singleton periodic tasks (pass -f so schedule_type.*=dispatcher executes them)
                 if ($alertingEnabled && ($now - $lastAlertStart) >= $alertingFreq) {
-                    $lastAlertStart = $now;
-                    $this->dispatchSingleton($schedPool, $lock, 'alerts:run', max(30, $alertingFreq - 5), [PHP_BINARY, base_path('alerts.php'), '-f'], $dryRun, $baseDir);
+                    if ($this->dispatchSingleton($schedPool, $lock, 'alerts:run', max(30, $alertingFreq - 5), [PHP_BINARY, base_path('alerts.php'), '-f'], $dryRun, $baseDir)) {
+                        $lastAlertStart = $now;
+                    }
                 }
                 if ($billingEnabled && ($now - $lastBillingPoll) >= $billingPollFreq) {
-                    $lastBillingPoll = $now;
-                    $this->dispatchSingleton($schedPool, $lock, 'billing:poll', max(60, $billingPollFreq - 10), [PHP_BINARY, base_path('poll-billing.php'), '-f'], $dryRun, $baseDir);
+                    if ($this->dispatchSingleton($schedPool, $lock, 'billing:poll', max(60, $billingPollFreq - 10), [PHP_BINARY, base_path('poll-billing.php'), '-f'], $dryRun, $baseDir)) {
+                        $lastBillingPoll = $now;
+                    }
                 }
                 if ($billingEnabled && ($now - $lastBillingCalc) >= $billingCalcFreq) {
-                    $lastBillingCalc = $now;
-                    $this->dispatchSingleton($schedPool, $lock, 'billing:calc', max(60, $billingCalcFreq - 10), [PHP_BINARY, base_path('billing-calculate.php'), '-f'], $dryRun, $baseDir);
+                    if ($this->dispatchSingleton($schedPool, $lock, 'billing:calc', max(60, $billingCalcFreq - 10), [PHP_BINARY, base_path('billing-calculate.php'), '-f'], $dryRun, $baseDir)) {
+                        $lastBillingCalc = $now;
+                    }
                 }
                 if ($pingEnabled && ($now - $lastPingStart) >= $pingFreq) {
-                    $lastPingStart = $now;
                     $pingCmd = [PHP_BINARY, base_path('ping.php'), '-f'];
+                    $pingLock = 'ping:run:' . ($pollerGroups === [] ? 'all' : implode(',', $pollerGroups));
                     if ($pollerGroups !== []) {
                         $pingCmd[] = '-g';
                         $pingCmd[] = implode(',', $pollerGroups);
                     }
-                    $this->dispatchSingleton($schedPool, $lock, 'ping:run', max(20, $pingFreq - 5), $pingCmd, $dryRun, $baseDir);
+                    if ($this->dispatchSingleton($schedPool, $lock, $pingLock, max(20, $pingFreq - 5), $pingCmd, $dryRun, $baseDir)) {
+                        $lastPingStart = $now;
+                    }
                 }
                 if ($updateEnabled && ($now - $lastUpdateStart) >= $updateFreq) {
-                    $lastUpdateStart = $now;
-                    $this->dispatchSingleton($schedPool, $lock, 'daily:run', 1800, ['/bin/bash', base_path('daily.sh')], $dryRun, $baseDir);
+                    if ($this->dispatchSingleton($schedPool, $lock, 'daily:run', 1800, ['/bin/bash', base_path('daily.sh')], $dryRun, $baseDir)) {
+                        $lastUpdateStart = $now;
+                    }
                 }
             }
 
@@ -445,7 +468,7 @@ class DispatcherRun extends LnmsCommand
             $sStats['failed'],
         ));
 
-        return self::SUCCESS;
+        return $onceFetchFailed ? self::FAILURE : self::SUCCESS;
     }
 
     /**
@@ -539,6 +562,7 @@ class DispatcherRun extends LnmsCommand
 
     /**
      * @param  list<string>  $cmd
+     * @return bool True when the singleton was spawned (or is already held by a peer); false on local capacity/Redis unavailability so the caller retries next tick.
      */
     private function dispatchSingleton(
         WorkerPool $pool,
@@ -548,26 +572,26 @@ class DispatcherRun extends LnmsCommand
         array $cmd,
         bool $dryRun,
         string $baseDir,
-    ): void {
+    ): bool {
         if (! $pool->hasCapacity()) {
-            return;
+            return false;
         }
         // Add +15s grace buffer so the 5s SIGTERM->SIGKILL timeout window never outlives the Redis lock
         $lockStatus = $lock->acquireStatus($lockName, $ttlSeconds + 15);
         if ($lockStatus === RedisLock::STATUS_UNAVAILABLE) {
             $lock->reconnect();
 
-            return;
+            return false;
         }
         if ($lockStatus !== RedisLock::STATUS_ACQUIRED) {
-            return;
+            return true;
         }
 
         if ($dryRun) {
             $this->line("DRY-RUN {$lockName}");
             $lock->release($lockName);
 
-            return;
+            return true;
         }
 
         $spawned = $pool->spawn(
@@ -582,7 +606,11 @@ class DispatcherRun extends LnmsCommand
 
         if (! $spawned) {
             $lock->release($lockName);
+
+            return false;
         }
+
+        return true;
     }
 
     /**

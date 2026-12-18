@@ -440,10 +440,10 @@ class RecurringTimer:
         self._thread_name = thread_name
         self._event = threading.Event()
 
-    def _loop(self):
-        while not self._event.is_set():
-            self._event.wait(normalize_wait(self.duration))
-            if not self._event.is_set():
+    def _loop(self, stop_event):
+        while not stop_event.is_set():
+            stop_event.wait(normalize_wait(self.duration))
+            if not stop_event.is_set():
                 try:
                     self.target()
                 except Exception:
@@ -454,10 +454,13 @@ class RecurringTimer:
                     )
 
     def start(self):
-        self._timer_thread = threading.Thread(target=self._loop, daemon=True)
+        stop_event = threading.Event()
+        self._event = stop_event
+        self._timer_thread = threading.Thread(
+            target=self._loop, args=(stop_event,), daemon=True
+        )
         if self._thread_name:
             self._timer_thread.name = self._thread_name
-        self._event.clear()
         self._timer_thread.start()
 
     def stop(self):

@@ -9,6 +9,8 @@ use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Facades\Schema;
+use LibreNMS\Enum\PollingMethodType;
+use LibreNMS\Enum\SecretType;
 use LibreNMS\Polling\ModuleThrottle;
 
 /**
@@ -72,9 +74,9 @@ final class AsyncEventReceiver
             $ready = @socket_select($read, $w, $e, 0, 50_000);
 
             if ($ready !== false && $ready > 0) {
-                $tickPackets = 0;
                 foreach ($read as $sock) {
-                    while (self::$running && $tickPackets < self::MAX_PACKETS_PER_TICK) {
+                    $sockPackets = 0;
+                    while (self::$running && $sockPackets < self::MAX_PACKETS_PER_TICK) {
                         $buf = '';
                         $fromIp = '';
                         $fromPort = 0;
@@ -82,7 +84,7 @@ final class AsyncEventReceiver
                         if ($n === false || $n <= 0) {
                             break;
                         }
-                        $tickPackets++;
+                        $sockPackets++;
 
                         $normalizedIp = self::normalizeIp($fromIp);
                         $deviceId = $this->ipToDeviceId[$normalizedIp] ?? null;
@@ -108,8 +110,8 @@ final class AsyncEventReceiver
                         } elseif ($sock === $trapSock) {
                             $parsed = EventParser::parseSnmpTrap($buf, $normalizedIp);
                             if ($parsed !== null) {
-                                $expectedCommunity = $this->deviceCommunity[$deviceId] ?? '';
-                                if ($expectedCommunity !== '' && ! hash_equals($expectedCommunity, $parsed['community'])) {
+                                $expectedCommunity = $this->deviceCommunity[$deviceId] ?? null;
+                                if (! self::isValidTrapCommunity($expectedCommunity, $parsed['community'])) {
                                     continue;
                                 }
                                 $eventlogBatch[] = [
@@ -202,23 +204,23 @@ final class AsyncEventReceiver
             try {
                 if (Schema::hasTable('device_polling_methods') && Schema::hasTable('secrets')) {
                     $rows = DB::table('device_polling_methods as dpm')
+                        ->join('devices as d', 'd.device_id', '=', 'dpm.device_id')
                         ->join('secrets as s', 's.id', '=', 'dpm.secret_id')
-                        ->where('dpm.method', 'snmp')
-                        ->select(['dpm.device_id', 's.secret'])
+                        ->where('d.disabled', 0)
+                        ->where('dpm.method_type', PollingMethodType::Snmp->value)
+                        ->where('dpm.enabled', 1)
+                        ->where('s.secret_type', SecretType::SnmpCommunity->value)
+                        ->select(['dpm.device_id', 's.data'])
                         ->get();
                     foreach ($rows as $row) {
                         $did = (int) $row->device_id;
-                        $rawSecret = (string) ($row->secret ?? '');
+                        $rawSecret = (string) ($row->data ?? '');
                         if ($rawSecret === '') {
                             continue;
                         }
-                        try {
-                            $decoded = json_decode(Crypt::decryptString($rawSecret), true);
-                            if (is_array($decoded) && isset($decoded['community']) && is_string($decoded['community']) && $decoded['community'] !== '') {
-                                $communities[$did] = $decoded['community'];
-                            }
-                        } catch (\Throwable) {
-                            // Ignore undecryptable or non-v2c secret rows
+                        $community = self::decryptCommunitySecret($rawSecret);
+                        if ($community !== null && $community !== '') {
+                            $communities[$did] = $community;
                         }
                     }
                 } elseif (Schema::hasColumn('devices', 'community')) {
@@ -234,6 +236,7 @@ final class AsyncEventReceiver
             }
 
             // Map secondary/loopback interface IPs (syslog/trap source IPs often differ from management IP)
+            // Skip non-routable loopback/link-local/unspecified/multicast addresses that collide across devices
             foreach (DB::table('ipv4_addresses')
                 ->join('ports', 'ipv4_addresses.port_id', '=', 'ports.port_id')
                 ->join('devices', 'ports.device_id', '=', 'devices.device_id')
@@ -241,7 +244,7 @@ final class AsyncEventReceiver
                 ->select(['devices.device_id', 'ipv4_addresses.ipv4_address'])
                 ->cursor() as $row) {
                 $norm = self::normalizeIp((string) $row->ipv4_address);
-                if ($norm !== '' && ! isset($map[$norm])) {
+                if ($norm !== '' && self::isUsableSecondaryIp($norm) && ! isset($map[$norm])) {
                     $map[$norm] = (int) $row->device_id;
                 }
             }
@@ -253,7 +256,7 @@ final class AsyncEventReceiver
                 ->select(['devices.device_id', 'ipv6_addresses.ipv6_address'])
                 ->cursor() as $row) {
                 $norm = self::normalizeIp((string) $row->ipv6_address);
-                if ($norm !== '' && ! isset($map[$norm])) {
+                if ($norm !== '' && self::isUsableSecondaryIp($norm) && ! isset($map[$norm])) {
                     $map[$norm] = (int) $row->device_id;
                 }
             }
@@ -333,6 +336,83 @@ final class AsyncEventReceiver
                 fwrite(STDERR, 'WARN fast-events Redis trigger publish failed: ' . $e->getMessage() . "\n");
             }
         }
+    }
+
+    /**
+     * Fail-closed SNMPv2c trap community validation.
+     * Devices without a configured SNMPv2c community (e.g. SNMPv3-only or failed secret load) reject traps.
+     */
+    public static function isValidTrapCommunity(?string $expectedCommunity, string $receivedCommunity): bool
+    {
+        if ($expectedCommunity === null || $expectedCommunity === '') {
+            return false;
+        }
+
+        return hash_equals($expectedCommunity, $receivedCommunity);
+    }
+
+    /**
+     * Decrypt a LibreNMS `secrets.data` payload (EncryptedSecret uses PHP-serialized `encrypt()`, with raw string fallback).
+     */
+    public static function decryptCommunitySecret(string $rawSecret): ?string
+    {
+        $decoded = null;
+        try {
+            $decrypted = Crypt::decrypt($rawSecret);
+            if (is_string($decrypted)) {
+                $decoded = json_decode($decrypted, true);
+            } elseif (is_array($decrypted)) {
+                $decoded = $decrypted;
+            }
+        } catch (\Throwable) {
+            try {
+                $decoded = json_decode(Crypt::decryptString($rawSecret), true);
+            } catch (\Throwable) {
+                return null;
+            }
+        }
+
+        if (is_array($decoded) && isset($decoded['community']) && is_string($decoded['community']) && $decoded['community'] !== '') {
+            return $decoded['community'];
+        }
+
+        return null;
+    }
+
+    /**
+     * Exclude loopback, link-local, unspecified, and multicast interface IPs that collide across every device.
+     */
+    public static function isUsableSecondaryIp(string $normalizedIp): bool
+    {
+        $bin = @inet_pton($normalizedIp);
+        if ($bin === false) {
+            return false;
+        }
+
+        if (strlen($bin) === 4) {
+            $b0 = ord($bin[0]);
+            $b1 = ord($bin[1]);
+
+            return $b0 !== 0
+                && $b0 !== 127
+                && ! ($b0 === 169 && $b1 === 254)
+                && $b0 < 224;
+        }
+
+        if (strlen($bin) === 16) {
+            if ($bin === str_repeat("\0", 16) || $bin === str_repeat("\0", 15) . "\x01") {
+                return false;
+            }
+            $b0 = ord($bin[0]);
+            $b1 = ord($bin[1]);
+            if ($b0 === 0xFE && ($b1 & 0xC0) === 0x80) {
+                return false;
+            }
+
+            return $b0 !== 0xFF;
+        }
+
+        return false;
     }
 
     private static function normalizeIp(string $raw): string

@@ -240,22 +240,25 @@ class SnmpAdaptiveProfiler
             $profile->cleanCycles = 0;
             $profile->optimalMaxRep = max($bounds['min_max_rep'], intdiv($profile->optimalMaxRep, 2));
         } elseif ($stats['walk_timeouts'] === 0 && $stats['slow_walks'] === 0 && $stats['too_big'] === 0 && $stats['saw_walk_success']) {
-            $profile->cleanCycles++;
-            if (
-                $profile->cleanCycles >= self::RAMP_UP_CLEAN_CYCLES
-                && $profile->avgRttMs > 0.0
-                && $profile->avgRttMs <= self::RAMP_UP_MAX_RTT_MS
-                && $profile->optimalMaxRep < $bounds['max_max_rep']
-            ) {
-                $profile->optimalMaxRep = min($bounds['max_max_rep'], $profile->optimalMaxRep + self::RAMP_UP_STEP);
-                $profile->cleanCycles = 0;
+            if ($profile->optimalMaxRep < $bounds['max_max_rep']) {
+                $profile->cleanCycles++;
+                if (
+                    $profile->cleanCycles >= self::RAMP_UP_CLEAN_CYCLES
+                    && $profile->avgRttMs > 0.0
+                    && $profile->avgRttMs <= self::RAMP_UP_MAX_RTT_MS
+                ) {
+                    $profile->optimalMaxRep = min($bounds['max_max_rep'], $profile->optimalMaxRep + self::RAMP_UP_STEP);
+                    $profile->cleanCycles = 0;
+                }
+            } else {
+                $profile->cleanCycles = min(self::RAMP_UP_CLEAN_CYCLES, $profile->cleanCycles + 1);
             }
         }
 
         $profile->optimalMaxRep = max($bounds['min_max_rep'], min($bounds['max_max_rep'], $profile->optimalMaxRep));
         $profile->updatedAt = $now ?? time();
 
-        $this->persistProfile($device, $profile, $baseline);
+        $this->persistProfile($device, $profile, $baseline, $bounds['max_max_rep']);
 
         unset($this->activeProfiles[$deviceId], $this->persistedBaseline[$deviceId]);
 
@@ -338,7 +341,7 @@ class SnmpAdaptiveProfiler
         if (count($this->activeProfiles) >= self::MAX_TRACKED_DEVICES) {
             $oldest = array_key_first($this->activeProfiles);
             if ($oldest !== null) {
-                unset($this->activeProfiles[$oldest], $this->persistedBaseline[$oldest]);
+                unset($this->activeProfiles[$oldest], $this->persistedBaseline[$oldest], $this->cycleStats[$oldest]);
             }
         }
 
@@ -414,14 +417,14 @@ class SnmpAdaptiveProfiler
         ));
     }
 
-    private function persistProfile(Device $device, SnmpAdaptiveProfile $profile, ?SnmpAdaptiveProfile $baseline): void
+    private function persistProfile(Device $device, SnmpAdaptiveProfile $profile, ?SnmpAdaptiveProfile $baseline, int $maxMaxRep): void
     {
         $storageMode = $this->storageMode();
         $needsTtlRefresh = $storageMode === 'cache'
             && $baseline instanceof SnmpAdaptiveProfile
             && ($profile->updatedAt - $baseline->updatedAt) >= intdiv(self::CACHE_TTL_SECONDS, 2);
 
-        if (! $needsTtlRefresh && ! $profile->isSignificantlyDifferentFrom($baseline)) {
+        if (! $needsTtlRefresh && ! $profile->isSignificantlyDifferentFrom($baseline, $maxMaxRep)) {
             return;
         }
 

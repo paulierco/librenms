@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Graphs;
 
 use App\Data\Graphing\DataSeries;
+use App\Data\Graphing\Formula;
 use App\Data\Graphing\SeriesSum;
 use App\Data\TimeSeries\MetricIdentity;
 use App\Data\TimeSeries\SeriesData;
@@ -13,6 +14,7 @@ use App\Models\Port;
 use Illuminate\Http\Client\Pool;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
+use LibreNMS\Util\VictoriaMetricsAnalytics;
 
 /**
  * Universal VictoriaMetrics SeriesData reader for all LibreNMS AbstractSeriesGraph subclasses.
@@ -81,8 +83,13 @@ class VictoriaMetricsSeriesReader
 
         // Batch-preload referenced Port ifNames in ONE query (eliminates N+1 SQL on multi-port graphs)
         $portIds = [];
+        $hasSum = false;
         foreach ($series as $item) {
-            if ($item instanceof DataSeries && $item->metric->measurement === 'port' && isset($item->metric->tags['id'])) {
+            if ($item instanceof SeriesSum) {
+                $hasSum = true;
+                continue;
+            }
+            if (in_array($item->metric->measurement, ['port', 'port_poe'], true) && isset($item->metric->tags['id'])) {
                 $pid = (int) $item->metric->tags['id'];
                 if ($pid > 0) {
                     $portIds[$pid] = $pid;
@@ -99,17 +106,41 @@ class VictoriaMetricsSeriesReader
             }
         }
 
-        /** @var array<string, array{promql: string, scale: float, offset: float}> $queries */
+        /** @var array<string, array{promql: string, scale: float, offset: float, optional: bool}> $queries */
         $queries = [];
+        /** @var array<string, list<string>> $formulaFields */
+        $formulaFields = [];
         foreach ($series as $key => $item) {
             if (! $item instanceof DataSeries) {
                 continue;
             }
-            if (! is_string($item->field)) {
-                // Formula / unsupported series: fail back to RRD in auto mode so series are never silently dropped
-                if ($backend === 'auto') {
-                    return null;
+            if ($item->field instanceof Formula) {
+                $fields = $item->field->fields();
+                $allBuilt = $fields !== [];
+                $subQueries = [];
+                foreach ($fields as $f) {
+                    $promql = self::buildPromql($item->metric, $f, (string) $key, $rateWindow, $portIfNames);
+                    if ($promql === null) {
+                        $allBuilt = false;
+                        break;
+                    }
+                    $subQueries["{$key}::__f::{$f}"] = [
+                        'promql' => $promql,
+                        'scale' => 1.0,
+                        'offset' => 0.0,
+                        'optional' => false,
+                    ];
                 }
+                if (! $allBuilt) {
+                    if ($backend === 'auto') {
+                        return null;
+                    }
+                    continue;
+                }
+                foreach ($subQueries as $sqKey => $sqVal) {
+                    $queries[$sqKey] = $sqVal;
+                }
+                $formulaFields[$key] = $fields;
                 continue;
             }
             $promql = self::buildPromql($item->metric, $item->field, (string) $key, $rateWindow, $portIfNames);
@@ -123,14 +154,37 @@ class VictoriaMetricsSeriesReader
                 'promql' => $promql,
                 'scale' => $item->scale,
                 'offset' => $item->offset,
+                'optional' => false,
             ];
+            if ($item->minField !== null && $item->minField !== $item->field) {
+                $minPromql = self::buildPromql($item->metric, $item->minField, (string) $key, $rateWindow, $portIfNames);
+                if ($minPromql !== null) {
+                    $queries["{$key}::__min"] = [
+                        'promql' => $minPromql,
+                        'scale' => $item->scale,
+                        'offset' => $item->offset,
+                        'optional' => true,
+                    ];
+                }
+            }
+            if ($item->maxField !== null && $item->maxField !== $item->field) {
+                $maxPromql = self::buildPromql($item->metric, $item->maxField, (string) $key, $rateWindow, $portIfNames);
+                if ($maxPromql !== null) {
+                    $queries["{$key}::__max"] = [
+                        'promql' => $maxPromql,
+                        'scale' => $item->scale,
+                        'offset' => $item->offset,
+                        'optional' => true,
+                    ];
+                }
+            }
         }
 
         if ($queries === []) {
             return null;
         }
 
-        $baseUrl = rtrim((string) LibrenmsConfig::get('victoriametrics.url', 'http://127.0.0.1:8428'), '/');
+        $baseUrl = VictoriaMetricsAnalytics::resolveBaseUrl();
         $token = (string) LibrenmsConfig::get('victoriametrics.token', '');
         $timeout = max(1, (int) LibrenmsConfig::get('victoriametrics.timeout', 5));
         $headers = $token !== '' ? ['Authorization' => 'Bearer ' . $token] : [];
@@ -167,23 +221,29 @@ class VictoriaMetricsSeriesReader
         $allTimestamps = [];
         $worstEarliestTs = null;
         $worstLatestTs = null;
+        $bestEarliestTs = null;
+        $bestLatestTs = null;
 
         foreach ($queries as $key => $q) {
             $resp = $responses[$key] ?? null;
             if (! $resp instanceof Response || $resp->failed()) {
+                if ($q['optional']) {
+                    continue;
+                }
+
                 return null;
             }
             $json = $resp->json();
             $results = $json['data']['result'] ?? [];
             if (! is_array($results) || $results === []) {
-                if ($backend === 'auto') {
+                if ($backend === 'auto' && ! $q['optional'] && ! $hasSum) {
                     return null;
                 }
                 continue;
             }
             $values = $results[0]['values'] ?? [];
             if (! is_array($values)) {
-                if ($backend === 'auto') {
+                if ($backend === 'auto' && ! $q['optional'] && ! $hasSum) {
                     return null;
                 }
                 continue;
@@ -209,27 +269,39 @@ class VictoriaMetricsSeriesReader
                 }
             }
             if ($map === [] || $seriesEarliest === null || $seriesLatest === null) {
-                if ($backend === 'auto') {
+                if ($backend === 'auto' && ! $q['optional'] && ! $hasSum) {
                     return null;
                 }
                 continue;
             }
             $rawMaps[$key] = $map;
-            if ($worstEarliestTs === null || $seriesEarliest > $worstEarliestTs) {
-                $worstEarliestTs = $seriesEarliest;
-            }
-            if ($worstLatestTs === null || $seriesLatest < $worstLatestTs) {
-                $worstLatestTs = $seriesLatest;
+            if (! $q['optional']) {
+                if ($worstEarliestTs === null || $seriesEarliest > $worstEarliestTs) {
+                    $worstEarliestTs = $seriesEarliest;
+                }
+                if ($worstLatestTs === null || $seriesLatest < $worstLatestTs) {
+                    $worstLatestTs = $seriesLatest;
+                }
+                if ($bestEarliestTs === null || $seriesEarliest < $bestEarliestTs) {
+                    $bestEarliestTs = $seriesEarliest;
+                }
+                if ($bestLatestTs === null || $seriesLatest > $bestLatestTs) {
+                    $bestLatestTs = $seriesLatest;
+                }
             }
         }
 
-        if ($rawMaps === [] || $allTimestamps === [] || $worstEarliestTs === null || $worstLatestTs === null) {
+        if ($rawMaps === [] || $allTimestamps === [] || $bestEarliestTs === null || $bestLatestTs === null) {
             return null;
         }
 
-        // In auto mode, fail back to RRD when any series lacks start or recent/end coverage for the window
+        // In auto mode, fail back to RRD when VictoriaMetrics lacks start/end coverage for the window.
+        // Aggregate graphs (SeriesSum, e.g. 48-port switch) check best coverage across present members
+        // so a single newly added port does not force fallback to RRD.
         $maxGap = max(900, (int) ($range * 0.25));
-        if ($backend === 'auto' && ($worstEarliestTs > $start + $maxGap || $worstLatestTs < $end - $maxGap)) {
+        $checkEarliest = $hasSum ? $bestEarliestTs : $worstEarliestTs;
+        $checkLatest = $hasSum ? $bestLatestTs : $worstLatestTs;
+        if ($backend === 'auto' && ($checkEarliest === null || $checkLatest === null || $checkEarliest > $start + $maxGap || $checkLatest < $end - $maxGap)) {
             return null;
         }
 
@@ -241,17 +313,61 @@ class VictoriaMetricsSeriesReader
 
         foreach ($series as $key => $item) {
             if ($item instanceof DataSeries) {
+                if ($item->field instanceof Formula) {
+                    $fields = $formulaFields[$key] ?? [];
+                    if ($fields === []) {
+                        continue;
+                    }
+                    $avg = [];
+                    $hasAnyValue = false;
+                    foreach ($timestamps as $ts) {
+                        $pointFields = [];
+                        foreach ($fields as $f) {
+                            $pointFields[$f] = $rawMaps["{$key}::__f::{$f}"][$ts] ?? null;
+                        }
+                        $val = $item->field->evaluate($pointFields);
+                        if ($val !== null && is_finite($val)) {
+                            $avg[] = ($val * $item->scale) + $item->offset;
+                            $hasAnyValue = true;
+                        } else {
+                            $avg[] = null;
+                        }
+                    }
+                    if (! $hasAnyValue) {
+                        if ($backend === 'auto' && ! $hasSum) {
+                            return null;
+                        }
+                        continue;
+                    }
+                    $outSeries[$key] = [
+                        'avg' => $avg,
+                        'min' => null,
+                        'max' => null,
+                    ];
+                    continue;
+                }
+
                 if (! isset($rawMaps[$key])) {
                     continue;
                 }
                 $avg = [];
+                $minMap = $rawMaps["{$key}::__min"] ?? null;
+                $maxMap = $rawMaps["{$key}::__max"] ?? null;
+                $minArr = $minMap !== null ? [] : null;
+                $maxArr = $maxMap !== null ? [] : null;
                 foreach ($timestamps as $ts) {
                     $avg[] = $rawMaps[$key][$ts] ?? null;
+                    if ($minArr !== null) {
+                        $minArr[] = $minMap[$ts] ?? null;
+                    }
+                    if ($maxArr !== null) {
+                        $maxArr[] = $maxMap[$ts] ?? null;
+                    }
                 }
                 $outSeries[$key] = [
                     'avg' => $avg,
-                    'min' => null,
-                    'max' => null,
+                    'min' => $minArr,
+                    'max' => $maxArr,
                 ];
                 continue;
             }
@@ -262,7 +378,7 @@ class VictoriaMetricsSeriesReader
                     $memberKeys[] = $member;
                 }
             }
-            if ($memberKeys === [] || ($backend === 'auto' && count($memberKeys) !== count($item->series))) {
+            if ($memberKeys === []) {
                 if ($backend === 'auto') {
                     return null;
                 }
@@ -274,7 +390,7 @@ class VictoriaMetricsSeriesReader
                 $memberArrays[] = $outSeries[$mk]['avg'];
             }
             $outSeries[$key] = [
-                'avg' => self::sumMemberSeries($memberArrays, count($timestamps)),
+                'avg' => self::sumMemberSeries($memberArrays, count($timestamps), allowPartial: true),
                 'min' => null,
                 'max' => null,
             ];
@@ -344,6 +460,43 @@ class VictoriaMetricsSeriesReader
             return 'max(' . implode(' or ', $parts) . ')';
         }
 
+        // 1b. Port PoE (legacy `poe` measurement vs canonical `port_poe`)
+        if ($meas === 'port_poe' && $host !== null) {
+            $safeField = preg_replace('/[^a-zA-Z0-9_]/', '_', $field) ?? $field;
+            $portId = isset($tags['id']) ? (int) $tags['id'] : 0;
+            $parts = [];
+            if ($portId > 0) {
+                $parts[] = "port_poe_{$safeField}{hostname=\"{$host}\",id=\"{$portId}\"}";
+                $parts[] = "poe_{$safeField}{hostname=\"{$host}\",port_id=\"{$portId}\"}";
+                $ifNameStr = $portIfNames[$portId] ?? null;
+                if ($ifNameStr === null) {
+                    $port = Port::query()->find($portId, ['ifName']);
+                    if ($port instanceof Port && $port->ifName !== null && $port->ifName !== '') {
+                        $ifNameStr = (string) $port->ifName;
+                    }
+                }
+                if ($ifNameStr !== null) {
+                    $ifName = self::escapeLabel($ifNameStr);
+                    $parts[] = "poe_{$safeField}{hostname=\"{$host}\",ifName=\"{$ifName}\"}";
+                }
+            } else {
+                $parts[] = "port_poe_{$safeField}{hostname=\"{$host}\"}";
+                $parts[] = "poe_{$safeField}{hostname=\"{$host}\"}";
+            }
+
+            return 'max(' . implode(' or ', $parts) . ')';
+        }
+
+        // 1c. ATM VP (legacy `atm-vp` with `vp_id` tag vs canonical `atm_vp` with `vp` tag)
+        if ($meas === 'atm_vp' && $host !== null) {
+            $safeField = preg_replace('/[^a-zA-Z0-9_]/', '_', $field) ?? $field;
+            $ifIndex = isset($tags['ifIndex']) ? self::escapeLabel((string) $tags['ifIndex']) : null;
+            $vp = isset($tags['vp']) ? self::escapeLabel((string) $tags['vp']) : null;
+            if ($ifIndex !== null && $vp !== null) {
+                return "max(rate({__name__=~\"atm[-_]vp_{$safeField}\",hostname=\"{$host}\",ifIndex=\"{$ifIndex}\",vp_id=\"{$vp}\"}[{$rateWindow}]) or rate(atm_vp_{$safeField}{hostname=\"{$host}\",ifIndex=\"{$ifIndex}\",vp=\"{$vp}\"}[{$rateWindow}]))";
+            }
+        }
+
         // 2. Processors (matches DataStore `processors_usage` + FastPoller/ImportRRD `processors_usage`)
         if ($meas === 'processor' && $field === 'usage' && $host !== null) {
             $pType = isset($tags['type']) ? self::escapeLabel((string) $tags['type']) : null;
@@ -386,18 +539,30 @@ class VictoriaMetricsSeriesReader
             }
         }
 
-        // 4. Sensors (matches legacy `sensor_sensor{sensor_class,sensor_type,sensor_index}`, `ipmi_sensor`, and canonical `{class,type,index}`)
+        // 4. Sensors (matches legacy `sensor_sensor`/`ipmi_sensor` by index OR descr, and canonical `{class,type,index|descr}`)
         if ($meas === 'sensor' && $host !== null) {
             $safeField = preg_replace('/[^a-zA-Z0-9_]/', '_', $field) ?? $field;
             $sCls = isset($tags['class']) ? self::escapeLabel((string) $tags['class']) : null;
             $sType = isset($tags['type']) ? self::escapeLabel((string) $tags['type']) : null;
             $sIdx = isset($tags['index']) ? self::escapeLabel((string) $tags['index']) : null;
-            if ($sCls !== null && $sType !== null && $sIdx !== null) {
-                $legacySel = "hostname=\"{$host}\",sensor_class=\"{$sCls}\",sensor_type=\"{$sType}\",sensor_index=\"{$sIdx}\"";
-                $canonSel = "hostname=\"{$host}\",class=\"{$sCls}\",type=\"{$sType}\",index=\"{$sIdx}\"";
+            $sDescr = isset($tags['descr']) ? self::escapeLabel((string) $tags['descr']) : null;
+            if ($sCls !== null && $sType !== null && ($sIdx !== null || $sDescr !== null)) {
                 $metricPrefix = $sType === 'ipmi' ? 'ipmi' : 'sensor';
+                $parts = [];
+                if ($sIdx !== null) {
+                    $legacySel = "hostname=\"{$host}\",sensor_class=\"{$sCls}\",sensor_type=\"{$sType}\",sensor_index=\"{$sIdx}\"";
+                    $canonSel = "hostname=\"{$host}\",class=\"{$sCls}\",type=\"{$sType}\",index=\"{$sIdx}\"";
+                    $parts[] = "{$metricPrefix}_{$safeField}{{$legacySel}}";
+                    $parts[] = "sensor_{$safeField}{{$canonSel}}";
+                }
+                if ($sDescr !== null) {
+                    $legacyDescrSel = "hostname=\"{$host}\",sensor_class=\"{$sCls}\",sensor_type=\"{$sType}\",sensor_descr=\"{$sDescr}\"";
+                    $canonDescrSel = "hostname=\"{$host}\",class=\"{$sCls}\",type=\"{$sType}\",descr=\"{$sDescr}\"";
+                    $parts[] = "{$metricPrefix}_{$safeField}{{$legacyDescrSel}}";
+                    $parts[] = "sensor_{$safeField}{{$canonDescrSel}}";
+                }
 
-                return "max({$metricPrefix}_{$safeField}{{$legacySel}} or sensor_{$safeField}{{$canonSel}})";
+                return 'max(' . implode(' or ', $parts) . ')';
             }
         }
 
@@ -453,26 +618,36 @@ class VictoriaMetricsSeriesReader
     }
 
     /**
-     * Sum member series across timestamps, returning null whenever any member is missing at that point.
+     * Sum member series across timestamps.
+     * When `$allowPartial` is false (strict mode), returns null if any member is missing at that point.
+     * When `$allowPartial` is true (matching RRD `ADDNAN` semantics), sums all available members and
+     * returns null only when every member is missing at that timestamp.
      *
      * @param  list<list<float|null>>  $memberArrays
      * @return list<float|null>
      */
-    public static function sumMemberSeries(array $memberArrays, int $count): array
+    public static function sumMemberSeries(array $memberArrays, int $count, bool $allowPartial = false): array
     {
         $sumAvg = [];
         for ($idx = 0; $idx < $count; $idx++) {
             $total = 0.0;
+            $hasValue = false;
             $complete = $memberArrays !== [];
             foreach ($memberArrays as $series) {
                 $v = $series[$idx] ?? null;
                 if ($v === null) {
                     $complete = false;
-                    break;
+                    if (! $allowPartial) {
+                        break;
+                    }
+                    continue;
                 }
                 $total += $v;
+                $hasValue = true;
             }
-            $sumAvg[] = $complete ? $total : null;
+            $sumAvg[] = $allowPartial
+                ? ($hasValue ? $total : null)
+                : ($complete ? $total : null);
         }
 
         return $sumAvg;

@@ -6,6 +6,7 @@ namespace App\Console\Commands;
 
 use App\Console\LnmsCommand;
 use App\Facades\LibrenmsConfig;
+use App\Facades\Rrd as RrdFacade;
 use App\Models\Device;
 use App\Models\Mempool;
 use App\Models\Port;
@@ -15,6 +16,7 @@ use App\Models\Storage;
 use Illuminate\Support\Facades\Http;
 use LibreNMS\Data\Store\Rrd;
 use LibreNMS\RRD\RrdPath;
+use LibreNMS\Util\VictoriaMetricsAnalytics;
 use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Process\Process;
 
@@ -46,7 +48,7 @@ class VictoriaMetricsImportRrd extends LnmsCommand
         $rrdtool = trim((string) LibrenmsConfig::get('rrdtool', 'rrdtool')) ?: 'rrdtool';
         $rrdcached = trim((string) LibrenmsConfig::get('rrdcached', ''));
         $remoteRrdcached = $rrdcached !== '' && ! str_starts_with($rrdcached, 'unix:');
-        $vmUrl = rtrim((string) LibrenmsConfig::get('victoriametrics.url', 'http://127.0.0.1:8428'), '/') . '/api/v2/write?precision=s';
+        $vmUrl = VictoriaMetricsAnalytics::resolveBaseUrl() . '/api/v2/write?precision=s';
         $vmToken = (string) LibrenmsConfig::get('victoriametrics.token', '');
         $timeout = max(5, (int) LibrenmsConfig::get('victoriametrics.timeout', 15));
 
@@ -82,7 +84,7 @@ class VictoriaMetricsImportRrd extends LnmsCommand
         $batchesSent = 0;
         $errors = 0;
 
-        $query->select(['device_id', 'hostname'])->chunkById(200, function ($devices) use (
+        $query->select(['device_id', 'hostname', 'os'])->chunkById(200, function ($devices) use (
             $rrdDir,
             $rrdtool,
             $rrdcached,
@@ -205,61 +207,89 @@ class VictoriaMetricsImportRrd extends LnmsCommand
 
                 foreach ($mems as $mp) {
                     $cls = (string) ($mp->mempool_class ?? '');
-                    $memRrd = $cls !== ''
+                    $primaryRrd = $cls !== ''
                         ? RrdPath::make($host, Rrd::safeName('mempool-' . $mp->mempool_type . '-' . $cls . '-' . $mp->mempool_index) . '.rrd')
                         : RrdPath::make($host, Rrd::safeName('mempool-' . $mp->mempool_type . '-' . $mp->mempool_index) . '.rrd');
-                    if (! $this->rrdExists($rrdDir, $memRrd, $remoteRrdcached) && $cls !== '') {
-                        $memRrd = RrdPath::make($host, Rrd::safeName('mempool-' . $mp->mempool_type . '-' . $mp->mempool_index) . '.rrd');
+                    $fallbackRrd = $cls !== ''
+                        ? RrdPath::make($host, Rrd::safeName('mempool-' . $mp->mempool_type . '-' . $mp->mempool_index) . '.rrd')
+                        : null;
+
+                    $rows = [];
+                    if ($this->rrdExists($rrdDir, $primaryRrd, $remoteRrdcached)) {
+                        $rows = $this->fetchRrdTiered($rrdtool, $rrdDir, $primaryRrd, $ranges, $rrdcached, $errors);
                     }
-                    if (! $this->rrdExists($rrdDir, $memRrd, $remoteRrdcached)) {
+                    if ($rows === [] && $fallbackRrd instanceof RrdPath && $this->rrdExists($rrdDir, $fallbackRrd, $remoteRrdcached)) {
+                        $rows = $this->fetchRrdTiered($rrdtool, $rrdDir, $fallbackRrd, $ranges, $rrdcached, $errors);
+                    }
+                    if ($rows === []) {
                         continue;
                     }
                     $filesRead++;
                     $mType = self::escapeTag((string) $mp->mempool_type);
-                    $mClass = self::escapeTag($cls !== '' ? $cls : 'system');
+                    $mClassTag = $cls !== '' ? ',class=' . self::escapeTag($cls) : '';
                     $mIdx = self::escapeTag((string) $mp->mempool_index);
-                    foreach ($this->fetchRrdTiered($rrdtool, $rrdDir, $memRrd, $ranges, $rrdcached, $errors) as $row) {
+                    foreach ($rows as $row) {
                         $used = $row['values']['used'] ?? null;
                         $free = $row['values']['free'] ?? null;
                         if ($used === null || ! is_finite($used)) {
                             continue;
                         }
-                        $freeVal = ($free !== null && is_finite($free)) ? $free : 0.0;
-                        $total = $used + $freeVal;
-                        $perc = $total > 0.0 ? round(($used / $total) * 100.0, 2) : 0.0;
+                        $fields = ['used=' . self::formatNumber($used)];
+                        if ($free !== null && is_finite($free)) {
+                            $total = $used + $free;
+                            $perc = $total > 0.0 ? round(($used / $total) * 100.0, 2) : 0.0;
+                            $fields[] = 'free=' . self::formatNumber($free);
+                            $fields[] = 'perc=' . self::formatNumber($perc);
+                        }
                         $enqueue(sprintf(
-                            'mempool,hostname=%s,type=%s,class=%s,index=%s,mempool_id=%d used=%s,free=%s,perc=%s %d',
+                            'mempool,hostname=%s,type=%s%s,index=%s,mempool_id=%d %s %d',
                             $hostTag,
                             $mType,
-                            $mClass,
+                            $mClassTag,
                             $mIdx,
                             (int) $mp->mempool_id,
-                            self::formatNumber($used),
-                            self::formatNumber($freeVal),
-                            self::formatNumber($perc),
+                            implode(',', $fields),
                             $row['ts']
                         ));
                     }
                 }
 
-                // 5. Sensors (canonical `sensor` tags + `sensor_id`)
+                // 5. Sensors (canonical `sensor` tags + `sensor_id`, honoring IPMI & OS `sensor_descr` naming)
+                $useOsSensorDescr = (bool) LibrenmsConfig::getOsSetting((string) ($device->os ?? ''), 'sensor_descr', false);
                 $sensors = Sensor::query()
                     ->where('device_id', $device->device_id)
                     ->get(['sensor_id', 'sensor_class', 'sensor_type', 'sensor_index', 'sensor_descr', 'poller_type']);
 
                 foreach ($sensors as $sensor) {
-                    $keyPart = $sensor->poller_type === 'ipmi' ? (string) $sensor->sensor_descr : (string) $sensor->sensor_index;
-                    $sensorRrd = RrdPath::make($host, Rrd::safeName('sensor-' . $sensor->sensor_class . '-' . $sensor->sensor_type . '-' . $keyPart) . '.rrd');
-                    if (! $this->rrdExists($rrdDir, $sensorRrd, $remoteRrdcached)) {
+                    $usesDescr = $sensor->poller_type === 'ipmi' || $useOsSensorDescr;
+                    $primaryKey = $usesDescr ? (string) $sensor->sensor_descr : (string) $sensor->sensor_index;
+                    $altKey = $usesDescr ? (string) $sensor->sensor_index : (string) $sensor->sensor_descr;
+                    $primaryRrd = RrdPath::make($host, Rrd::safeName('sensor-' . $sensor->sensor_class . '-' . $sensor->sensor_type . '-' . $primaryKey) . '.rrd');
+                    $altRrd = $altKey !== $primaryKey
+                        ? RrdPath::make($host, Rrd::safeName('sensor-' . $sensor->sensor_class . '-' . $sensor->sensor_type . '-' . $altKey) . '.rrd')
+                        : null;
+
+                    $matchedDescr = $usesDescr;
+                    $rows = [];
+                    if ($this->rrdExists($rrdDir, $primaryRrd, $remoteRrdcached)) {
+                        $rows = $this->fetchRrdTiered($rrdtool, $rrdDir, $primaryRrd, $ranges, $rrdcached, $errors);
+                    }
+                    if ($rows === [] && $altRrd instanceof RrdPath && $this->rrdExists($rrdDir, $altRrd, $remoteRrdcached)) {
+                        $rows = $this->fetchRrdTiered($rrdtool, $rrdDir, $altRrd, $ranges, $rrdcached, $errors);
+                        if ($rows !== []) {
+                            $matchedDescr = ! $usesDescr;
+                        }
+                    }
+                    if ($rows === []) {
                         continue;
                     }
                     $filesRead++;
                     $sCls = self::escapeTag((string) $sensor->sensor_class);
                     $sType = self::escapeTag((string) $sensor->sensor_type);
-                    $keyTag = $sensor->poller_type === 'ipmi'
+                    $keyTag = $matchedDescr
                         ? 'descr=' . self::escapeTag((string) $sensor->sensor_descr)
                         : 'index=' . self::escapeTag((string) $sensor->sensor_index);
-                    foreach ($this->fetchRrdTiered($rrdtool, $rrdDir, $sensorRrd, $ranges, $rrdcached, $errors) as $row) {
+                    foreach ($rows as $row) {
                         $val = $row['values']['sensor'] ?? null;
                         if ($val !== null && is_finite($val)) {
                             $enqueue(sprintf(
@@ -301,22 +331,29 @@ class VictoriaMetricsImportRrd extends LnmsCommand
                         }
                     }
 
-                    if (is_dir($hostDir)) {
+                    $moduleFiles = [];
+                    if ($remoteRrdcached) {
+                        try {
+                            $moduleFiles = RrdFacade::getRrdFiles($host, 'poller-perf-');
+                        } catch (\Throwable) {
+                            $moduleFiles = [];
+                        }
+                    } elseif (is_dir($hostDir)) {
                         $moduleFiles = glob($hostDir . '/poller-perf-*.rrd') ?: [];
-                        foreach ($moduleFiles as $modFile) {
-                            $base = basename($modFile, '.rrd');
-                            $moduleName = substr($base, strlen('poller-perf-'));
-                            if ($moduleName === '') {
-                                continue;
-                            }
-                            $modRrd = RrdPath::make($host, basename($modFile));
-                            $filesRead++;
-                            $modTag = self::escapeTag($moduleName);
-                            foreach ($this->fetchRrdTiered($rrdtool, $rrdDir, $modRrd, $ranges, $rrdcached, $errors) as $row) {
-                                $val = $row['values']['poller'] ?? null;
-                                if ($val !== null && is_finite($val)) {
-                                    $enqueue("poller-perf,hostname={$hostTag},module={$modTag} poller=" . self::formatNumber($val) . " {$row['ts']}");
-                                }
+                    }
+                    foreach ($moduleFiles as $modFile) {
+                        $base = basename($modFile, '.rrd');
+                        $moduleName = substr($base, strlen('poller-perf-'));
+                        if ($moduleName === '') {
+                            continue;
+                        }
+                        $modRrd = RrdPath::make($host, basename($modFile));
+                        $filesRead++;
+                        $modTag = self::escapeTag($moduleName);
+                        foreach ($this->fetchRrdTiered($rrdtool, $rrdDir, $modRrd, $ranges, $rrdcached, $errors) as $row) {
+                            $val = $row['values']['poller'] ?? null;
+                            if ($val !== null && is_finite($val)) {
+                                $enqueue("poller-perf,hostname={$hostTag},module={$modTag} poller=" . self::formatNumber($val) . " {$row['ts']}");
                             }
                         }
                     }
@@ -327,34 +364,41 @@ class VictoriaMetricsImportRrd extends LnmsCommand
                         ->get(['storage_id', 'type', 'storage_descr']);
 
                     foreach ($storages as $st) {
-                        $stRrd = RrdPath::make($host, Rrd::safeName('storage-' . $st->type . '-' . $st->storage_descr) . '.rrd');
-                        if (! $this->rrdExists($rrdDir, $stRrd, $remoteRrdcached)) {
-                            $stRrd = RrdPath::make($host, Rrd::safeName('storage-' . $st->storage_descr) . '.rrd');
+                        $primaryStRrd = RrdPath::make($host, Rrd::safeName('storage-' . $st->type . '-' . $st->storage_descr) . '.rrd');
+                        $fallbackStRrd = RrdPath::make($host, Rrd::safeName('storage-' . $st->storage_descr) . '.rrd');
+                        $rows = [];
+                        if ($this->rrdExists($rrdDir, $primaryStRrd, $remoteRrdcached)) {
+                            $rows = $this->fetchRrdTiered($rrdtool, $rrdDir, $primaryStRrd, $ranges, $rrdcached, $errors);
                         }
-                        if (! $this->rrdExists($rrdDir, $stRrd, $remoteRrdcached)) {
+                        if ($rows === [] && $this->rrdExists($rrdDir, $fallbackStRrd, $remoteRrdcached)) {
+                            $rows = $this->fetchRrdTiered($rrdtool, $rrdDir, $fallbackStRrd, $ranges, $rrdcached, $errors);
+                        }
+                        if ($rows === []) {
                             continue;
                         }
                         $filesRead++;
                         $stType = self::escapeTag((string) $st->type);
                         $stDescr = self::escapeTag((string) $st->storage_descr);
-                        foreach ($this->fetchRrdTiered($rrdtool, $rrdDir, $stRrd, $ranges, $rrdcached, $errors) as $row) {
+                        foreach ($rows as $row) {
                             $used = $row['values']['used'] ?? null;
                             $free = $row['values']['free'] ?? null;
                             if ($used === null || ! is_finite($used)) {
                                 continue;
                             }
-                            $freeVal = ($free !== null && is_finite($free)) ? $free : 0.0;
-                            $total = $used + $freeVal;
-                            $perc = $total > 0.0 ? round(($used / $total) * 100.0, 2) : 0.0;
+                            $fields = ['used=' . self::formatNumber($used)];
+                            if ($free !== null && is_finite($free)) {
+                                $total = $used + $free;
+                                $perc = $total > 0.0 ? round(($used / $total) * 100.0, 2) : 0.0;
+                                $fields[] = 'free=' . self::formatNumber($free);
+                                $fields[] = 'perc=' . self::formatNumber($perc);
+                            }
                             $enqueue(sprintf(
-                                'storage,hostname=%s,type=%s,descr=%s,storage_id=%d used=%s,free=%s,perc=%s %d',
+                                'storage,hostname=%s,type=%s,descr=%s,storage_id=%d %s %d',
                                 $hostTag,
                                 $stType,
                                 $stDescr,
                                 (int) $st->storage_id,
-                                self::formatNumber($used),
-                                self::formatNumber($freeVal),
-                                self::formatNumber($perc),
+                                implode(',', $fields),
                                 $row['ts']
                             ));
                         }

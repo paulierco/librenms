@@ -70,7 +70,7 @@ final class SnmpAdaptiveProfile
     /**
      * Avoid unnecessary MariaDB `devices_attribs` writes when only minor RTT jitter occurred.
      */
-    public function isSignificantlyDifferentFrom(?self $previous): bool
+    public function isSignificantlyDifferentFrom(?self $previous, ?int $maxMaxRep = null): bool
     {
         if (! $previous instanceof self) {
             return true;
@@ -85,8 +85,12 @@ final class SnmpAdaptiveProfile
             return true;
         }
 
-        // Persist cleanCycles progress only while recovering back toward max_repeaters ceiling
-        if ($this->cleanCycles !== $previous->cleanCycles && $this->cleanCycles <= 5) {
+        // Persist cleanCycles progress only while recovering below the max_repeaters ceiling
+        if (
+            $this->cleanCycles !== $previous->cleanCycles
+            && $this->cleanCycles <= 5
+            && ($maxMaxRep === null || $this->optimalMaxRep < $maxMaxRep)
+        ) {
             return true;
         }
 

@@ -77,7 +77,7 @@ final class FastPollerRunner
                 }
             }
 
-            $res = $poller->pollAll($devices, $cfg);
+            $res = $poller->pollAll($devices, $cfg, static fn (): bool => ! self::$running);
 
             $dbWritten = 0;
             $redisWritten = 0;
@@ -172,17 +172,60 @@ final class FastPollerRunner
                         // Only check rate flush window once we actually have previous baselines
                         $doRateFlush = $prevPortCounters !== [] && $hotPath->shouldFlushTelemetrySql($nowTs, $rateFlushInterval);
                         $rateUpdates = [];
-                        $calcDeltaRate = static function (int|string|null $c, int|string|null $p, int $dt): ?int {
-                            if ($c === null || $p === null || $dt <= 0) {
+                        $trafficPids = [];
+
+                        $subtractUnsigned = static function (int|string $cur, int|string $prev): ?int {
+                            $cs = is_int($cur) ? (string) $cur : trim($cur);
+                            $ps = is_int($prev) ? (string) $prev : trim($prev);
+                            if (! ctype_digit($cs) || ! ctype_digit($ps)) {
                                 return null;
                             }
-                            $cf = (float) $c;
-                            $pf = (float) $p;
-                            if ($cf < $pf) {
+                            $cl = strlen($cs);
+                            $pl = strlen($ps);
+                            if ($cl < $pl || ($cl === $pl && strcmp($cs, $ps) < 0)) {
+                                return null; // counter wrapped or reset
+                            }
+                            if ($cs === $ps) {
+                                return 0;
+                            }
+                            // Exact arbitrary-precision decimal subtraction (no float rounding > 2^53)
+                            $diff = '';
+                            $borrow = 0;
+                            for ($i = 1; $i <= $cl; $i++) {
+                                $d1 = (int) $cs[$cl - $i];
+                                $d2 = $i <= $pl ? (int) $ps[$pl - $i] : 0;
+                                $sub = $d1 - $d2 - $borrow;
+                                if ($sub < 0) {
+                                    $sub += 10;
+                                    $borrow = 1;
+                                } else {
+                                    $borrow = 0;
+                                }
+                                $diff = $sub . $diff;
+                            }
+                            $diff = ltrim($diff, '0');
+                            if ($diff === '') {
+                                return 0;
+                            }
+                            // Reject deltas exceeding PHP_INT_MAX (impossible rate / counter glitch)
+                            $maxIntStr = (string) PHP_INT_MAX;
+                            if (strlen($diff) > strlen($maxIntStr) || (strlen($diff) === strlen($maxIntStr) && strcmp($diff, $maxIntStr) > 0)) {
                                 return null;
                             }
 
-                            return (int) round(($cf - $pf) / $dt);
+                            return (int) $diff;
+                        };
+
+                        $calcDeltaRate = static function (int|string|null $c, int|string|null $p, int $dt) use ($subtractUnsigned): ?int {
+                            if ($c === null || $p === null || $dt <= 0) {
+                                return null;
+                            }
+                            $delta = $subtractUnsigned($c, $p);
+                            if ($delta === null) {
+                                return null;
+                            }
+
+                            return (int) round($delta / $dt);
                         };
                         foreach ($res['port_counters'] ?? [] as $cur) {
                             $pid = $cur['port_id'];
@@ -190,20 +233,28 @@ final class FastPollerRunner
                                 continue;
                             }
                             $prev = $prevPortCounters[$pid] ?? null;
-                            if ($doRateFlush && $prev !== null && $cur['ts'] > $prev['ts']) {
-                                $dt = $cur['ts'] - $prev['ts'];
-                                $inRate = $calcDeltaRate($cur['in_oct'], $prev['in_oct'], $dt);
-                                $outRate = $calcDeltaRate($cur['out_oct'], $prev['out_oct'], $dt);
-                                if ($inRate !== null && $outRate !== null) {
-                                    $rateUpdates[] = [
-                                        'port_id' => $pid,
-                                        'in_oct_rate' => $inRate,
-                                        'out_oct_rate' => $outRate,
-                                        'in_pkt_rate' => $calcDeltaRate($cur['in_pkt'], $prev['in_pkt'], $dt),
-                                        'out_pkt_rate' => $calcDeltaRate($cur['out_pkt'], $prev['out_pkt'], $dt),
-                                        'in_err_rate' => $calcDeltaRate($cur['in_err'], $prev['in_err'], $dt),
-                                        'out_err_rate' => $calcDeltaRate($cur['out_err'], $prev['out_err'], $dt),
-                                    ];
+                            if ($prev !== null && $cur['ts'] > $prev['ts']) {
+                                $inDelta = $subtractUnsigned($cur['in_oct'], $prev['in_oct']);
+                                $outDelta = $subtractUnsigned($cur['out_oct'], $prev['out_oct']);
+                                // Track traffic every cycle independent of SQL rate_flush_interval_secs
+                                if (($inDelta !== null && $inDelta > 0) || ($outDelta !== null && $outDelta > 0)) {
+                                    $trafficPids[$pid] = true;
+                                }
+                                if ($doRateFlush) {
+                                    $dt = $cur['ts'] - $prev['ts'];
+                                    $inRate = $calcDeltaRate($cur['in_oct'], $prev['in_oct'], $dt);
+                                    $outRate = $calcDeltaRate($cur['out_oct'], $prev['out_oct'], $dt);
+                                    if ($inRate !== null && $outRate !== null) {
+                                        $rateUpdates[] = [
+                                            'port_id' => $pid,
+                                            'in_oct_rate' => $inRate,
+                                            'out_oct_rate' => $outRate,
+                                            'in_pkt_rate' => $calcDeltaRate($cur['in_pkt'], $prev['in_pkt'], $dt),
+                                            'out_pkt_rate' => $calcDeltaRate($cur['out_pkt'], $prev['out_pkt'], $dt),
+                                            'in_err_rate' => $calcDeltaRate($cur['in_err'], $prev['in_err'], $dt),
+                                            'out_err_rate' => $calcDeltaRate($cur['out_err'], $prev['out_err'], $dt),
+                                        ];
+                                    }
                                 }
                             }
                             $prevPortCounters[$pid] = $cur;
@@ -213,12 +264,6 @@ final class FastPollerRunner
                         }
 
                         // Change-only port_activity tracking (zero steady-state SQL writes)
-                        $trafficPids = [];
-                        foreach ($rateUpdates as $ru) {
-                            if ($ru['in_oct_rate'] > 0 || $ru['out_oct_rate'] > 0) {
-                                $trafficPids[$ru['port_id']] = true;
-                            }
-                        }
                         $activityObs = [];
                         foreach ($res['port_counters'] ?? [] as $pc) {
                             if (isset($pc['port_id'], $pc['device_id']) && ! isset($failedPortDevices[$pc['device_id']])) {

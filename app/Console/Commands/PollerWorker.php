@@ -12,6 +12,8 @@ use Illuminate\Contracts\Bus\Dispatcher;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Facade;
+use LibreNMS\Data\Store\Datastore;
+use LibreNMS\Data\Store\InfluxDBv2;
 use LibreNMS\Util\ModuleList;
 use Symfony\Component\Console\Input\InputOption;
 
@@ -63,10 +65,12 @@ class PollerWorker extends LnmsCommand
 
         $jobs = 0;
         $lastConfigReload = time();
+        // Keep idle self-exit 60s above maxUptime so the parent pool retires aged idle workers first without TOCTOU races
+        $idleMaxUptime = $maxUptime + 60;
 
         while ($this->running) {
-            // Check maxUptime periodically even while idle on STDIN (prevents MySQL wait_timeout & RrdProcess 1200s expiry)
-            if ((time() - $workerStartedAt) >= $maxUptime) {
+            // Safety fallback: self-exit while idle if orphaned or parent did not retire us (prevents MySQL/RrdProcess expiry)
+            if ((time() - $workerStartedAt) >= $idleMaxUptime) {
                 break;
             }
 
@@ -145,10 +149,26 @@ class PollerWorker extends LnmsCommand
                     // Best effort
                 }
 
-                // Flush all enabled/resolved buffered datastores (VictoriaMetrics, InfluxDB, InfluxDBv2, Kafka)
+                // Flush buffered datastores without breaking persistent handles on subsequent devices
                 try {
                     if (app()->resolved('Datastore')) {
-                        app('Datastore')->terminate();
+                        /** @var Datastore $ds */
+                        $ds = app('Datastore');
+                        $resetInfluxV2 = false;
+                        foreach ($ds->getStores() as $store) {
+                            if ($store instanceof InfluxDBv2) {
+                                // InfluxDBv2::terminate() permanently closes its WriteApi; drop & recreate it cleanly
+                                $resetInfluxV2 = true;
+                                continue;
+                            }
+                            $store->terminate();
+                        }
+                        if ($resetInfluxV2) {
+                            app()->forgetInstance(InfluxDBv2::class);
+                            app()->forgetInstance('Datastore');
+                            Facade::clearResolvedInstance('Datastore');
+                            unset($ds, $store);
+                        }
                     }
                 } catch (\Throwable) {
                     // Best effort
@@ -162,6 +182,7 @@ class PollerWorker extends LnmsCommand
 
             $memMb = round(memory_get_usage(true) / 1048576, 1);
             $duration = round(microtime(true) - $started, 3);
+            $willRecycle = $jobs >= $maxJobs || $memMb >= $maxMemoryMb || (time() - $workerStartedAt) >= $maxUptime;
 
             $payload = [
                 'ok' => $ok,
@@ -169,6 +190,7 @@ class PollerWorker extends LnmsCommand
                 'duration' => $duration,
                 'jobs' => $jobs,
                 'mem_mb' => $memMb,
+                'recycling' => $willRecycle,
             ];
             if ($error !== null) {
                 $payload['error'] = mb_substr($error, 0, 200);
@@ -178,7 +200,7 @@ class PollerWorker extends LnmsCommand
             fwrite(STDOUT, "\n" . self::DONE_PREFIX . $encoded . "\n");
             fflush(STDOUT);
 
-            if ($jobs >= $maxJobs || $memMb >= $maxMemoryMb || (time() - $workerStartedAt) >= $maxUptime) {
+            if ($willRecycle) {
                 break;
             }
         }

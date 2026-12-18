@@ -376,6 +376,11 @@ final class SnmpAdaptiveProfilerTest extends TestCase
         $this->assertSame(50, $profile->optimalMaxRep);
         $this->assertSame(1, $profile->cleanCycles);
         $this->assertSame(0, $profile->timeouts);
+
+        // At max_max_rep ceiling, cleanCycles progress alone must not trigger unnecessary persistence writes
+        $ceilingPrev = new SnmpAdaptiveProfile(avgRttMs: 15.0, optimalMaxRep: 50, timeoutMs: 1000, cleanCycles: 0, updatedAt: 1_750_000_000);
+        $ceilingNext = new SnmpAdaptiveProfile(avgRttMs: 15.0, optimalMaxRep: 50, timeoutMs: 1000, cleanCycles: 1, updatedAt: 1_750_000_300);
+        $this->assertFalse($ceilingNext->isSignificantlyDifferentFrom($ceilingPrev, 50));
     }
 
     private function makeDevice(int $id): Device

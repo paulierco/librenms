@@ -60,8 +60,9 @@ final class Config
             if ($line === '' || $line[0] === '#') {
                 continue;
             }
-            if ($line[0] === '[' && str_ends_with($line, ']')) {
-                $section = trim(substr($line, 1, -1));
+            $uncommented = trim(self::stripInlineComment($line));
+            if ($uncommented !== '' && $uncommented[0] === '[' && str_ends_with($uncommented, ']')) {
+                $section = trim(substr($uncommented, 1, -1));
                 $out[$section] ??= [];
                 continue;
             }

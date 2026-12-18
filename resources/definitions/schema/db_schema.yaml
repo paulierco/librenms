@@ -1154,7 +1154,7 @@ mac_port_history:
     - { Field: active, Type: tinyint, 'Null': false, Extra: '', Default: '1' }
   Indexes:
     PRIMARY: { Name: PRIMARY, Columns: [id], Unique: true, Type: BTREE }
-    mac_port_history_device_id_index: { Name: mac_port_history_device_id_index, Columns: [device_id], Unique: false, Type: BTREE }
+    mac_port_history_device_id_active_index: { Name: mac_port_history_device_id_active_index, Columns: [device_id, active], Unique: false, Type: BTREE }
     mac_port_history_last_seen_at_index: { Name: mac_port_history_last_seen_at_index, Columns: [last_seen_at], Unique: false, Type: BTREE }
     mac_port_history_mac_address_active_index: { Name: mac_port_history_mac_address_active_index, Columns: [mac_address, active], Unique: false, Type: BTREE }
     mac_port_history_port_id_active_index: { Name: mac_port_history_port_id_active_index, Columns: [port_id, active], Unique: false, Type: BTREE }

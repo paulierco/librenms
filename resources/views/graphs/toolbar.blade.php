@@ -199,7 +199,7 @@
                                 if (! in_array($defaultBackend, ['auto', 'victoriametrics', 'rrd'], true)) {
                                     $defaultBackend = 'rrd';
                                 }
-                                $queryBackend = request()->query('backend');
+                                $queryBackend = request()->input('backend');
                                 $selectedBackend = (is_string($queryBackend) && in_array($queryBackend, ['auto', 'victoriametrics', 'rrd'], true))
                                     ? $queryBackend
                                     : $defaultBackend;

@@ -132,6 +132,13 @@ final class DispatcherPhpTest extends TestCase
             // Drops to 79% (< 80% resume threshold) -> resumes
             file_put_contents($curPath, (string) 790_000_000);
             $this->assertFalse($gate->isUnderPressure());
+
+            // Low maxUsedPercent (<= 5%) must still have a positive resume threshold (maxUsedPercent / 2)
+            file_put_contents($curPath, (string) 50_000_000); // 5%
+            $lowGate = new MemoryPressureGate(4.0, $curPath, $maxPath, '/nonexistent/meminfo', $statPath);
+            $this->assertTrue($lowGate->isUnderPressure());
+            file_put_contents($curPath, (string) 15_000_000); // 1.5% <= 2.0% -> resumes
+            $this->assertFalse($lowGate->isUnderPressure());
         } finally {
             @unlink($dir . '/memory.current');
             @unlink($dir . '/memory.max');

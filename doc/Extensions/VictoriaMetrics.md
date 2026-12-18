@@ -10,8 +10,10 @@ Configure via `./lnms config:set` or `config.php`:
 | :--- | :--- | :--- |
 | `victoriametrics.enable` | `false` | Enable writing polled metrics to VictoriaMetrics via InfluxDB Line Protocol (`/api/v2/write`). |
 | `victoriametrics.url` | `http://127.0.0.1:8428` | Base URL of your VictoriaMetrics single-node or `vminsert`/`vmselect` endpoint. |
-| `victoriametrics.token` | `""` | Optional bearer/token header (`Authorization: Token <token>`). Leave empty if unauthenticated. |
-| `victoriametrics.timeout` | `5` | HTTP timeout in seconds for PromQL `/api/v1/query_range` graph queries. |
+| `victoriametrics.token` | `""` | Optional bearer token header (`Authorization: Bearer <token>`). Leave empty if unauthenticated. |
+| `victoriametrics.timeout` | `5` | HTTP timeout in seconds for both Influx Line Protocol writes (`/api/v2/write`) and PromQL queries (`/api/v1/query`, `/api/v1/query_range`). |
+| `victoriametrics.batch_size` | `2000` | Maximum number of buffered Influx Line Protocol lines flushed per HTTP batch. |
+| `victoriametrics.gzip` | `true` | Gzip-compress HTTP write batches (`Content-Encoding: gzip`) when `zlib` is available. |
 | `graph.backend` | `rrd` | Graph rendering backend: `rrd` (default RRDtool), `auto` (query VictoriaMetrics first, fall back to RRD for unsupported graph types), or `victoriametrics` (VictoriaMetrics-first for core graph families). |
 | `rrd.enable` | `true` | Keep `true` during canary rollout alongside VictoriaMetrics (`graph.backend = auto`), or set `false` when fully migrated to VictoriaMetrics. |
 
@@ -27,11 +29,13 @@ lnms config:set graph.backend auto
 
 `LibreNMS\Util\VictoriaMetricsGraph` natively renders SVGs from VictoriaMetrics for:
 
-- **Ports (`port_bits`, `port_errors`)** — resolves `port_id` from `graph.php?id=<port_id>&type=port_bits` and queries `ports_INOCTETS` / `ports_OUTOCTETS` / `ports_INERRORS` / `ports_OUTERRORS` (with automatic fallback to `ports_ifInOctets` / `ports_ifOutOctets`).
-- **Processors (`device_processor`, `processor_usage`)** — queries `avg(processors_usage{hostname="..."})`.
-- **Mempools (`device_mempool`, `mempool_usage`)** — queries `avg(mempools_perc{hostname="..."})`.
-- **ICMP Latency (`device_icmp_perf`, `device_ping_perf`)** — queries `icmp_perf_avg` and `icmp_perf_max`.
-- **Sensors (`sensor_*`)** — queries `sensors_value{hostname="..."}`.
+- **Ports (`port_bits`, `port_errors`, `device_bits`)** — resolves `port_id` from `graph.php?id=<port_id>&type=port_bits` and queries `ports_INOCTETS` / `ports_OUTOCTETS` / `ports_INERRORS` / `ports_OUTERRORS` (with automatic fallback to `ports_ifInOctets` / `ports_ifOutOctets` and RRD-backfilled `ports_if*_rate`).
+- **Processors (`device_processor`, `processor_usage`)** — queries `processors_usage` / `processor_usage`.
+- **Mempools (`device_mempool`, `mempool_usage`)** — queries `mempool_perc` / `mempools_perc` (or `mempool_used / (mempool_used + mempool_free) * 100`).
+- **Storage (`device_storage`, `storage_usage`)** — queries `storage_perc` (or `storage_used / (storage_used + storage_free) * 100`).
+- **ICMP Latency (`device_icmp_perf`, `device_ping_perf`)** — queries `icmp-perf_avg` / `icmp_perf_avg` / `icmp_sla_rtt_avg` and `icmp-perf_max` / `icmp_perf_max` / `icmp_sla_rtt_max`.
+- **Sensors (`sensor_*`)** — queries `sensor_sensor` and `ipmi_sensor` (by `sensor_class`/`sensor_type`/`sensor_index`, `sensor_descr`, canonical `{class,type,index|descr}`, or `sensor_id`).
+- **Uptime & Poller Performance (`device_uptime`, `device_poller_perf`, `device_poller_modules_perf`)** — queries `uptime_uptime` and `poller-perf_poller` / `poller_perf_poller`.
 
 Relative negative timestamps (e.g. `from=-3600`, `from=-86400`) are automatically normalized to Unix epoch seconds before querying VictoriaMetrics.
 

@@ -74,4 +74,53 @@ final class VictoriaMetricsAnomalyDetectorTest extends TestCase
         $this->assertSame([], $rows);
         $this->assertNotNull(VictoriaMetricsAnomalyDetector::lastError());
     }
+
+    public function test_multicore_cpu_separation_baseline_offset_step_and_latency_outage_exclusion(): void
+    {
+        $queries = [];
+        VictoriaMetricsAnalytics::setQueryRunner(static function (string $promql) use (&$queries): array {
+            $queries[] = $promql;
+            if (str_starts_with($promql, 'avg_over_time((')) {
+                return [
+                    ['metric' => ['hostname' => 'rtr01', 'processor_type' => 'hr', 'processor_index' => '1'], 'value' => 20.0],
+                    ['metric' => ['hostname' => 'rtr01', 'processor_type' => 'hr', 'processor_index' => '2'], 'value' => 25.0],
+                ];
+            }
+            if (str_starts_with($promql, 'stddev_over_time((')) {
+                return [
+                    ['metric' => ['hostname' => 'rtr01', 'processor_type' => 'hr', 'processor_index' => '1'], 'value' => 5.0],
+                    ['metric' => ['hostname' => 'rtr01', 'processor_type' => 'hr', 'processor_index' => '2'], 'value' => 5.0],
+                ];
+            }
+
+            return [
+                ['metric' => ['hostname' => 'rtr01', 'processor_type' => 'hr', 'processor_index' => '1'], 'value' => 95.0], // +15σ spike
+                ['metric' => ['hostname' => 'rtr01', 'processor_type' => 'hr', 'processor_index' => '2'], 'value' => 26.0], // normal
+            ];
+        });
+
+        $cpuRows = VictoriaMetricsAnomalyDetector::detectCpuAnomalies('30d', 3.0, 10);
+        $this->assertCount(1, $cpuRows);
+        $this->assertSame('hr:1', $cpuRows[0]['entity']);
+        $this->assertSame('spike', $cpuRows[0]['direction']);
+        $this->assertStringContainsString('[30d:1h] offset 10m', $queries[1]);
+        $this->assertStringContainsString('[30d:1h] offset 10m', $queries[2]);
+
+        $this->assertSame('10m', VictoriaMetricsAnomalyDetector::baselineSubqueryStep('24h'));
+        $this->assertSame('30m', VictoriaMetricsAnomalyDetector::baselineSubqueryStep('7d'));
+        $this->assertSame('1h', VictoriaMetricsAnomalyDetector::baselineSubqueryStep('30d'));
+
+        // Latency anomaly query excludes outage zeros via icmp_sla_up and includes icmp-perf fallback
+        $latencyPromql = '';
+        VictoriaMetricsAnalytics::setQueryRunner(static function (string $promql) use (&$latencyPromql): array {
+            if ($latencyPromql === '') {
+                $latencyPromql = $promql;
+            }
+
+            return [];
+        });
+        VictoriaMetricsAnomalyDetector::detectLatencyAnomalies('7d', 3.0, 10);
+        $this->assertStringContainsString('icmp_sla_up', $latencyPromql);
+        $this->assertStringContainsString('icmp[-_]perf_avg', $latencyPromql);
+    }
 }

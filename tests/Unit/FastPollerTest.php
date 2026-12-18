@@ -10,6 +10,13 @@ use LibreNMS\Util\FastPoller;
 
 final class FastPollerTest extends TestCase
 {
+    protected function setUp(): void
+    {
+        parent::setUp();
+        // FastPoller requires rrdcached (or rrd.enable=false) before PHP polling may safely skip
+        LibrenmsConfig::set('rrdcached', 'unix:/run/rrdcached/rrdcached.sock');
+    }
+
     protected function tearDown(): void
     {
         FastPoller::setTestReaders(null);
@@ -234,5 +241,21 @@ final class FastPollerTest extends TestCase
 
         LibrenmsConfig::set('os.generic.bad_ifXEntry', ['BadSwitch1000']);
         $this->assertFalse(FastPoller::shouldSkipPhpPorts(42, $now + 60, ['device_id' => 42, 'os' => 'generic', 'hardware' => 'badswitch1000']));
+    }
+
+    public function testLocalRrdWithoutRrdcachedDisablesSkipGateEvenWhenVictoriaMetricsEnabled(): void
+    {
+        LibrenmsConfig::set('fast_poller.enable', true);
+        LibrenmsConfig::set('fast_poller.skip_php_ports', true);
+        LibrenmsConfig::set('rrd.enable', true);
+        LibrenmsConfig::set('rrdcached', '');
+        LibrenmsConfig::set('victoriametrics.enable', true);
+
+        $this->assertFalse(FastPoller::isEnabled());
+        $this->assertFalse(FastPoller::shouldSkipPhpPorts(42, 1_750_000_000));
+
+        // Disabling RRD allows VictoriaMetrics-only FastPoller skip gate
+        LibrenmsConfig::set('rrd.enable', false);
+        $this->assertTrue(FastPoller::isEnabled());
     }
 }

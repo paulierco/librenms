@@ -6,7 +6,9 @@ use App\Models\Device;
 use App\Models\PortsFdb;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 use LibreNMS\DB\BulkTableSync;
 use LibreNMS\Enum\PollingMethodType;
 use LibreNMS\Interfaces\Data\DataStorageInterface;
@@ -54,25 +56,28 @@ class FdbTable implements Module
         });
         Log::info("FDB: {$counts['inserted']} added, {$counts['updated']} updated, {$counts['unchanged']} unchanged, {$counts['deleted']} duplicates removed");
 
-        $macObservations = [];
-        $unresolvedMacs = [];
-        foreach ($rows as $fdb) {
-            $pid = (int) ($fdb->port_id ?? 0);
-            $macStr = (string) $fdb->mac_address;
-            if ($pid <= 0) {
-                if ($macStr !== '') {
-                    $unresolvedMacs[] = $macStr;
+        if ($rows->isNotEmpty()) {
+            $macObservations = [];
+            $unresolvedMacs = [];
+            foreach ($rows as $fdb) {
+                $pid = (int) ($fdb->port_id ?? 0);
+                $macStr = (string) $fdb->mac_address;
+                $vlanId = max(0, min(65535, (int) ($fdb->vlan ?? 0)));
+                if ($pid <= 0) {
+                    if ($macStr !== '') {
+                        $unresolvedMacs[] = "{$vlanId}:{$macStr}";
+                    }
+                    continue;
                 }
-                continue;
+                $macObservations[] = [
+                    'device_id' => (int) $device->device_id,
+                    'port_id' => $pid,
+                    'mac_address' => $macStr,
+                    'vlan_id' => $vlanId,
+                ];
             }
-            $macObservations[] = [
-                'device_id' => (int) $device->device_id,
-                'port_id' => $pid,
-                'mac_address' => $macStr,
-                'vlan_id' => max(0, min(65535, (int) ($fdb->vlan ?? 0))),
-            ];
+            PortActivityTracker::recordMacObservations((int) $device->device_id, $macObservations, null, 3600, $unresolvedMacs);
         }
-        PortActivityTracker::recordMacObservations((int) $device->device_id, $macObservations, null, 3600, $unresolvedMacs);
     }
 
     /**
@@ -96,6 +101,10 @@ class FdbTable implements Module
      */
     public function cleanup(Device $device): int
     {
+        if (Schema::hasTable('mac_port_history')) {
+            DB::table('mac_port_history')->where('device_id', $device->device_id)->delete();
+        }
+
         return $device->portsFdb()->delete();
     }
 

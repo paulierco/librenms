@@ -388,6 +388,11 @@ final class SnmpV3
 
         $isReport = $pdu['tag'] === Ber::PDU_REPORT;
 
+        // Never accept unauthenticated/uncredentialed non-Report SNMPv3 packets
+        if ($creds === null && ! ($isReport && $allowUnauthReport)) {
+            return null;
+        }
+
         // Enforce required security level & username on all non-report responses (and reports unless explicitly allowed)
         if ($creds !== null && ! ($isReport && $allowUnauthReport)) {
             $level = strtolower($creds['auth_level']);

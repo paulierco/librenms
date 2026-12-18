@@ -21,6 +21,7 @@ final class PersistentWorkerPool
      *     busy: bool,
      *     device_id: ?int,
      *     job_id: ?string,
+     *     spawned_at: float,
      *     started_at: float,
      *     timeout: float,
      *     on_complete: ?callable
@@ -29,6 +30,8 @@ final class PersistentWorkerPool
     private array $workers = [];
 
     private const int MAX_STDOUT_BUF_BYTES = 1_048_576;
+
+    private const int MAX_READS_PER_TICK = 16;
 
     /**
      * Workers sent SIGTERM that are being reaped non-blockingly with a bounded SIGKILL grace period.
@@ -55,6 +58,7 @@ final class PersistentWorkerPool
         private readonly string $baseDir,
         private readonly int $maxJobsPerWorker = 200,
         private readonly int $maxMemoryMb = 256,
+        private readonly int $maxUptimeSeconds = 900,
     ) {
     }
 
@@ -78,7 +82,7 @@ final class PersistentWorkerPool
 
     public function hasCapacity(): bool
     {
-        if ($this->activeCount() >= $this->maxWorkers) {
+        if (($this->activeCount() + count($this->terminating)) >= $this->maxWorkers) {
             return false;
         }
 
@@ -88,7 +92,7 @@ final class PersistentWorkerPool
             }
         }
 
-        return count($this->workers) < $this->maxWorkers && ! $this->memGate->isUnderPressure();
+        return (count($this->workers) + count($this->terminating)) < $this->maxWorkers && ! $this->memGate->isUnderPressure();
     }
 
     public function activeCount(): int
@@ -114,13 +118,13 @@ final class PersistentWorkerPool
         float $timeout,
         ?callable $onComplete = null,
     ): bool {
-        if ($this->activeCount() >= $this->maxWorkers) {
+        if (($this->activeCount() + count($this->terminating)) >= $this->maxWorkers) {
             return false;
         }
 
         $slotId = $this->findIdleWorker();
         if ($slotId === null) {
-            if (count($this->workers) >= $this->maxWorkers || $this->memGate->isUnderPressure()) {
+            if ((count($this->workers) + count($this->terminating)) >= $this->maxWorkers || $this->memGate->isUnderPressure()) {
                 return false;
             }
             $slotId = $this->spawnWorker();
@@ -163,65 +167,7 @@ final class PersistentWorkerPool
                 continue;
             }
 
-            // Drain any available stdout lines non-blockingly (bounded to prevent OOM on runaway output)
-            while (($chunk = @fread($this->workers[$slotId]['stdout'], 65536)) !== false && $chunk !== '') {
-                $this->workers[$slotId]['buf'] .= $chunk;
-                if (strlen($this->workers[$slotId]['buf']) > self::MAX_STDOUT_BUF_BYTES) {
-                    $this->workers[$slotId]['buf'] = substr($this->workers[$slotId]['buf'], -65536);
-                }
-            }
-
-            while (($nlPos = strpos($this->workers[$slotId]['buf'], "\n")) !== false) {
-                $line = trim(substr($this->workers[$slotId]['buf'], 0, $nlPos));
-                $this->workers[$slotId]['buf'] = substr($this->workers[$slotId]['buf'], $nlPos + 1);
-
-                // Only accept DONE_PREFIX when worker is actually busy and JSON device_id matches the dispatched job
-                $markerPos = strpos($line, PollerWorker::DONE_PREFIX);
-                if ($markerPos !== false && $this->workers[$slotId]['busy']) {
-                    $json = substr($line, $markerPos + strlen(PollerWorker::DONE_PREFIX));
-                    $decoded = json_decode($json, true);
-                    $expectedDid = $this->workers[$slotId]['device_id'];
-                    if (! is_array($decoded) || ($expectedDid !== null && (int) ($decoded['device_id'] ?? -1) !== $expectedDid)) {
-                        continue;
-                    }
-                    $ok = (bool) ($decoded['ok'] ?? false);
-                    $duration = isset($decoded['duration'])
-                        ? (float) $decoded['duration']
-                        : ($now - $this->workers[$slotId]['started_at']);
-
-                    $jobId = $this->workers[$slotId]['job_id'] ?? 'poll:unknown';
-                    $cb = $this->workers[$slotId]['on_complete'];
-
-                    $this->workers[$slotId]['busy'] = false;
-                    $this->workers[$slotId]['device_id'] = null;
-                    $this->workers[$slotId]['job_id'] = null;
-                    $this->workers[$slotId]['on_complete'] = null;
-
-                    if ($ok) {
-                        $this->completed++;
-                    } else {
-                        $this->failed++;
-                    }
-
-                    if ($cb !== null) {
-                        $cb();
-                    }
-
-                    $finished[] = [
-                        'id' => $jobId,
-                        'exit_code' => $ok ? 0 : 1,
-                        'duration' => $duration,
-                        'timed_out' => false,
-                    ];
-
-                    // Retire surplus workers immediately after finishing when pool size was reduced live
-                    if (count($this->workers) > $this->maxWorkers) {
-                        @fwrite($this->workers[$slotId]['stdin'], "quit\n");
-                        $this->destroyWorker($slotId, forceKill: false);
-                        break;
-                    }
-                }
-            }
+            $this->drainAndParseStdout($slotId, $now, $finished, self::MAX_READS_PER_TICK);
 
             if (! isset($this->workers[$slotId])) {
                 continue;
@@ -230,6 +176,10 @@ final class PersistentWorkerPool
             $status = proc_get_status($this->workers[$slotId]['proc']);
             if (! $status['running']) {
                 if ($this->workers[$slotId]['busy']) {
+                    // One final non-blocking drain in case the worker flushed DONE_PREFIX right before exiting
+                    $this->drainAndParseStdout($slotId, $now, $finished, 64);
+                }
+                if (isset($this->workers[$slotId]) && $this->workers[$slotId]['busy']) {
                     $jobId = $this->workers[$slotId]['job_id'] ?? 'poll:unknown';
                     $duration = $now - $this->workers[$slotId]['started_at'];
                     $cb = $this->workers[$slotId]['on_complete'];
@@ -244,6 +194,15 @@ final class PersistentWorkerPool
                         'timed_out' => false,
                     ];
                 }
+                if (isset($this->workers[$slotId])) {
+                    $this->destroyWorker($slotId, forceKill: false);
+                }
+                continue;
+            }
+
+            // Retire aged idle workers from parent cleanly (prevents TOCTOU race with child self-exit)
+            if (! $this->workers[$slotId]['busy'] && ($now - $this->workers[$slotId]['spawned_at']) >= $this->maxUptimeSeconds) {
+                @fwrite($this->workers[$slotId]['stdin'], "quit\n");
                 $this->destroyWorker($slotId, forceKill: false);
                 continue;
             }
@@ -266,6 +225,81 @@ final class PersistentWorkerPool
         }
 
         return $finished;
+    }
+
+    /**
+     * @param  list<array{id: string, exit_code: int, duration: float, timed_out: bool}>  $finished
+     */
+    private function drainAndParseStdout(int $slotId, float $now, array &$finished, int $maxReads): void
+    {
+        if (! isset($this->workers[$slotId])) {
+            return;
+        }
+
+        // Drain available stdout non-blockingly with a per-tick read cap to prevent event-loop starvation
+        $reads = 0;
+        while ($reads < $maxReads && ($chunk = @fread($this->workers[$slotId]['stdout'], 65536)) !== false && $chunk !== '') {
+            $reads++;
+            $this->workers[$slotId]['buf'] .= $chunk;
+            if (strlen($this->workers[$slotId]['buf']) > self::MAX_STDOUT_BUF_BYTES) {
+                $this->workers[$slotId]['buf'] = substr($this->workers[$slotId]['buf'], -65536);
+            }
+        }
+
+        while (isset($this->workers[$slotId]) && ($nlPos = strpos($this->workers[$slotId]['buf'], "\n")) !== false) {
+            $line = trim(substr($this->workers[$slotId]['buf'], 0, $nlPos));
+            $this->workers[$slotId]['buf'] = substr($this->workers[$slotId]['buf'], $nlPos + 1);
+
+            // Only accept DONE_PREFIX when worker is actually busy and JSON device_id matches the dispatched job
+            $markerPos = strpos($line, PollerWorker::DONE_PREFIX);
+            if ($markerPos !== false && $this->workers[$slotId]['busy']) {
+                $json = substr($line, $markerPos + strlen(PollerWorker::DONE_PREFIX));
+                $decoded = json_decode($json, true);
+                $expectedDid = $this->workers[$slotId]['device_id'];
+                if (! is_array($decoded) || ($expectedDid !== null && (int) ($decoded['device_id'] ?? -1) !== $expectedDid)) {
+                    continue;
+                }
+                $ok = (bool) ($decoded['ok'] ?? false);
+                $recycling = ! empty($decoded['recycling']);
+                $duration = isset($decoded['duration'])
+                    ? (float) $decoded['duration']
+                    : ($now - $this->workers[$slotId]['started_at']);
+
+                $jobId = $this->workers[$slotId]['job_id'] ?? 'poll:unknown';
+                $cb = $this->workers[$slotId]['on_complete'];
+
+                $this->workers[$slotId]['busy'] = false;
+                $this->workers[$slotId]['device_id'] = null;
+                $this->workers[$slotId]['job_id'] = null;
+                $this->workers[$slotId]['on_complete'] = null;
+
+                if ($ok) {
+                    $this->completed++;
+                } else {
+                    $this->failed++;
+                }
+
+                if ($cb !== null) {
+                    $cb();
+                }
+
+                $finished[] = [
+                    'id' => $jobId,
+                    'exit_code' => $ok ? 0 : 1,
+                    'duration' => $duration,
+                    'timed_out' => false,
+                ];
+
+                // Retire recycling or surplus workers immediately before another job can be written to their stdin
+                if ($recycling || count($this->workers) > $this->maxWorkers) {
+                    if (! $recycling) {
+                        @fwrite($this->workers[$slotId]['stdin'], "quit\n");
+                    }
+                    $this->destroyWorker($slotId, forceKill: false);
+                    break;
+                }
+            }
+        }
     }
 
     public function terminateAll(): void
@@ -318,11 +352,15 @@ final class PersistentWorkerPool
 
     private function findIdleWorker(): ?int
     {
+        $now = microtime(true);
         foreach ($this->workers as $slotId => $worker) {
             if (! $worker['busy']) {
                 $status = proc_get_status($worker['proc']);
-                if ($status['running']) {
+                if ($status['running'] && ($now - $worker['spawned_at']) < $this->maxUptimeSeconds) {
                     return $slotId;
+                }
+                if ($status['running']) {
+                    @fwrite($worker['stdin'], "quit\n");
                 }
                 $this->destroyWorker($slotId, forceKill: false);
             }
@@ -342,6 +380,7 @@ final class PersistentWorkerPool
             'poller:worker',
             '--max-jobs=' . $this->maxJobsPerWorker,
             '--max-memory=' . $this->maxMemoryMb,
+            '--max-uptime=' . $this->maxUptimeSeconds,
             '--no-ansi',
         ];
 
@@ -368,6 +407,7 @@ final class PersistentWorkerPool
             'busy' => false,
             'device_id' => null,
             'job_id' => null,
+            'spawned_at' => microtime(true),
             'started_at' => 0.0,
             'timeout' => 300.0,
             'on_complete' => null,

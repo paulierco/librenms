@@ -93,6 +93,7 @@ final class FastPollerStorageBgpTest extends TestCase
     public function test_redis_skip_gates_for_storage_and_bgp_peers(): void
     {
         LibrenmsConfig::set('fast_poller.enable', true);
+        LibrenmsConfig::set('rrdcached', 'unix:/run/rrdcached/rrdcached.sock');
         LibrenmsConfig::set('fast_poller.skip_php_storage', true);
         LibrenmsConfig::set('fast_poller.skip_php_bgp', true);
         LibrenmsConfig::set('fast_poller.stale_seconds', 180);

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LibreNMS\Util;
 
+use App\Facades\DeviceCache;
 use App\Facades\LibrenmsConfig;
 use App\Models\Port;
 use Illuminate\Support\Facades\Log;
@@ -30,6 +31,12 @@ final class FastPoller
     public static function isEnabled(): bool
     {
         if (! (bool) LibrenmsConfig::get('fast_poller.enable', false)) {
+            return false;
+        }
+
+        // When local RRD storage is enabled without rrdcached, FastPoller cannot update RRD files;
+        // never skip PHP polling or local RRDs will go stale/blank even if VictoriaMetrics is enabled.
+        if ((bool) LibrenmsConfig::get('rrd.enable', true) && trim((string) LibrenmsConfig::get('rrdcached', '')) === '') {
             return false;
         }
 
@@ -127,6 +134,22 @@ final class FastPoller
     public static function requiresPhpPorts(array $device): bool
     {
         $assoc = (string) ($device['port_association_mode'] ?? '');
+        if ($assoc === '') {
+            $deviceId = (int) ($device['device_id'] ?? 0);
+            if ($deviceId > 0) {
+                try {
+                    $cached = DeviceCache::get($deviceId);
+                    if ($cached->exists) {
+                        $assoc = (string) $cached->polling()->snmp()->portAssociationMode;
+                    }
+                } catch (\Throwable) {
+                    // Fall back to global setting
+                }
+            }
+            if ($assoc === '') {
+                $assoc = (string) LibrenmsConfig::get('default_port_association_mode', 'ifIndex');
+            }
+        }
         if ($assoc !== '' && $assoc !== '1' && strcasecmp($assoc, 'ifIndex') !== 0) {
             return true;
         }

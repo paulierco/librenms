@@ -68,7 +68,7 @@ final class MemoryPressureGate
 
         if ($pct >= $this->maxUsedPercent) {
             $this->paused = true;
-        } elseif ($pct <= max(0.0, $this->maxUsedPercent - self::RESUME_MARGIN_PCT)) {
+        } elseif ($pct <= max($this->maxUsedPercent / 2.0, $this->maxUsedPercent - self::RESUME_MARGIN_PCT)) {
             $this->paused = false;
         }
 

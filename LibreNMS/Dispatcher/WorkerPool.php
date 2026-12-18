@@ -15,7 +15,6 @@ final class WorkerPool
      * @var array<string, array{
      *     id: string,
      *     proc: resource,
-     *     pipes: array<int, resource>,
      *     started_at: float,
      *     timeout: float,
      *     on_finish: ?callable,
@@ -66,8 +65,8 @@ final class WorkerPool
 
         $descriptors = [
             0 => ['pipe', 'r'],
-            1 => ['pipe', 'w'],
-            2 => ['pipe', 'w'],
+            1 => ['file', '/dev/null', 'w'],
+            2 => ['file', '/dev/null', 'w'],
         ];
 
         $proc = @proc_open($command, $descriptors, $pipes, $cwd);
@@ -77,14 +76,13 @@ final class WorkerPool
             return false;
         }
 
-        fclose($pipes[0]);
-        stream_set_blocking($pipes[1], false);
-        stream_set_blocking($pipes[2], false);
+        if (isset($pipes[0]) && is_resource($pipes[0])) {
+            fclose($pipes[0]);
+        }
 
         $this->active[$jobId] = [
             'id' => $jobId,
             'proc' => $proc,
-            'pipes' => $pipes,
             'started_at' => microtime(true),
             'timeout' => max(1.0, $timeoutSeconds),
             'on_finish' => $onFinish,
@@ -105,10 +103,6 @@ final class WorkerPool
         $finished = [];
 
         foreach ($this->active as $jobId => &$job) {
-            // Drain pipes non-blockingly so child processes never block on full pipe buffers
-            @stream_get_contents($job['pipes'][1]);
-            @stream_get_contents($job['pipes'][2]);
-
             $status = proc_get_status($job['proc']);
             $elapsed = $now - $job['started_at'];
 
@@ -127,8 +121,6 @@ final class WorkerPool
             $timedOut = $job['killed_at'] !== null;
             $exitCode = (int) $status['exitcode'];
 
-            @fclose($job['pipes'][1]);
-            @fclose($job['pipes'][2]);
             $closeCode = proc_close($job['proc']);
             if ($exitCode < 0 && $closeCode >= 0) {
                 $exitCode = $closeCode;

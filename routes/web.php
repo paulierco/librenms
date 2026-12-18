@@ -205,7 +205,9 @@ Route::middleware(['auth'])->group(function (): void {
         Route::delete('{poller}', [PollerController::class, 'destroy'])->name('poller.destroy');
         Route::delete('cluster/{poller_cluster}', [PollerController::class, 'destroyCluster'])->name('poller-cluster.destroy');
     });
-    Route::get('fleet-analytics', [App\Http\Controllers\FleetAnalyticsController::class, 'index'])->name('fleet-analytics.index');
+    Route::get('fleet-analytics', [App\Http\Controllers\FleetAnalyticsController::class, 'index'])
+        ->middleware('can:viewAny,App\Models\Port')
+        ->name('fleet-analytics.index');
     Route::delete('ports/purge', [App\Http\Controllers\PortsController::class, 'purge'])->name('ports.purge');
     Route::get('ports/{view?}/{graph?}', [App\Http\Controllers\PortsController::class, 'index'])
         ->middleware('saved-filter:ports')->name('ports');

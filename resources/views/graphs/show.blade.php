@@ -130,12 +130,31 @@
                 return headers[name.toLowerCase()] || headers[name] || null;
             }
 
+            const seenToBySignal = typeof WeakMap === 'function' ? new WeakMap() : null;
+
+            function shouldApplyBackend(config) {
+                if (!seenToBySignal || !config || !config.signal || !config.params) {
+                    return true;
+                }
+                const toVal = Number(config.params.to);
+                if (!Number.isFinite(toVal)) {
+                    return true;
+                }
+                const prevTo = seenToBySignal.get(config.signal);
+                if (prevTo !== undefined && toVal < prevTo) {
+                    // Ignore shifted compare ("before") response so it never overwrites the primary graph badge
+                    return false;
+                }
+                seenToBySignal.set(config.signal, toVal);
+                return true;
+            }
+
             function installAxiosHook() {
                 if (window.__lnmsVmAxiosHooked || !window.axios || !window.axios.interceptors) return;
                 window.__lnmsVmAxiosHooked = true;
                 window.axios.interceptors.response.use(function (resp) {
                     const url = (resp && resp.config && resp.config.url) ? String(resp.config.url) : '';
-                    if (url.indexOf('graph-data') !== -1) {
+                    if (url.indexOf('graph-data') !== -1 && shouldApplyBackend(resp && resp.config)) {
                         updateActiveBackend(readHeader(resp.headers, 'X-Graph-Backend'));
                     }
                     return resp;

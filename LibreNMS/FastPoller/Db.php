@@ -24,8 +24,8 @@ final class Db
         $host = trim((string) ($u['host'] ?? '127.0.0.1'), '[]');
         $port = $u['port'] ?? 3306;
         $db = ltrim($u['path'] ?? '/librenms', '/');
-        $this->dbUser = urldecode($u['user'] ?? 'librenms');
-        $this->dbPass = urldecode($u['pass'] ?? '');
+        $this->dbUser = rawurldecode($u['user'] ?? 'librenms');
+        $this->dbPass = rawurldecode($u['pass'] ?? '');
 
         $queryParams = [];
         if (isset($u['query'])) {
@@ -219,7 +219,7 @@ final class Db
                 if (str_starts_with($transport, 'tcp')) {
                     continue;
                 }
-                $bulkEnabled = ! array_key_exists('bulk', $settings) || (bool) $settings['bulk'];
+                $bulkEnabled = ! isset($settings['bulk']) || (bool) $settings['bulk'];
 
                 $secretJson = null;
                 $hasSecretRecord = $r['secret_id'] !== null && ! empty($r['secret_data']);
@@ -237,7 +237,7 @@ final class Db
 
                 $isV3 = ($r['secret_type'] === 'snmp-v3') || (($settings['version'] ?? '') === 'v3');
                 $v3Creds = null;
-                $community = 'public';
+                $community = $isV3 ? '' : 'public';
                 if ($isV3) {
                     if (! is_array($secretJson)) {
                         continue;
@@ -262,10 +262,15 @@ final class Db
                 $portNum = (int) ($settings['port'] ?? 0);
                 $osName = (string) ($r['os'] ?? '');
                 $hardware = (string) ($r['hardware'] ?? '');
-                $portAssoc = (string) ($settings['port_association_mode'] ?? 'ifIndex');
+                $defaultPortAssoc = self::globalDefaultPortAssociationMode($this->pdo);
+                $portAssoc = (string) ($settings['port_association_mode'] ?? $defaultPortAssoc);
+                if ($portAssoc === '') {
+                    $portAssoc = $defaultPortAssoc;
+                }
                 $portsEligible = $bulkEnabled
                     && ($portAssoc === '' || $portAssoc === '1' || strcasecmp($portAssoc, 'ifIndex') === 0)
-                    && ! self::requiresPhpPortsFast($osName);
+                    && ! self::requiresPhpPortsFast($osName, $hardware);
+                $osCaps = self::osPollingCapabilities($osName);
 
                 $devices[$did] = [
                     'device_id' => $did,
@@ -280,13 +285,13 @@ final class Db
                     'ports_eligible' => $portsEligible,
                     'ports' => [],
                     'processors' => [],
-                    'processors_complete' => true,
+                    'processors_complete' => ! $osCaps['custom_processors'],
                     'mempools' => [],
                     'mempools_complete' => true,
                     'sensors' => [],
-                    'sensors_complete' => true,
+                    'sensors_complete' => ! $osCaps['custom_sensors'],
                     'storages' => [],
-                    'storage_complete' => true,
+                    'storage_complete' => ! $osCaps['custom_storage'],
                     'bgp_peers' => [],
                     'bgp_complete' => true,
                 ];
@@ -323,6 +328,10 @@ final class Db
                 }
                 $osName = (string) ($r['os'] ?? '');
                 $hardware = (string) ($r['hardware'] ?? '');
+                $defaultPortAssoc = self::globalDefaultPortAssociationMode($this->pdo);
+                $portsEligible = ($defaultPortAssoc === '' || $defaultPortAssoc === '1' || strcasecmp($defaultPortAssoc, 'ifIndex') === 0)
+                    && ! self::requiresPhpPortsFast($osName, $hardware);
+                $osCaps = self::osPollingCapabilities($osName);
                 $devices[$did] = [
                     'device_id' => $did,
                     'hostname' => (string) $r['hostname'],
@@ -331,18 +340,18 @@ final class Db
                     'ip' => $ip,
                     'port' => (int) ($r['port'] ?: 161),
                     'version' => $isV3 ? 3 : ((($r['snmpver'] ?? 'v2c') === 'v1') ? 1 : 2),
-                    'community' => (string) ($r['community'] ?? 'public'),
+                    'community' => $isV3 ? '' : (string) ($r['community'] ?? 'public'),
                     'v3' => $v3Creds,
-                    'ports_eligible' => ! self::requiresPhpPortsFast($osName),
+                    'ports_eligible' => $portsEligible,
                     'ports' => [],
                     'processors' => [],
-                    'processors_complete' => true,
+                    'processors_complete' => ! $osCaps['custom_processors'],
                     'mempools' => [],
                     'mempools_complete' => true,
                     'sensors' => [],
-                    'sensors_complete' => true,
+                    'sensors_complete' => ! $osCaps['custom_sensors'],
                     'storages' => [],
-                    'storage_complete' => true,
+                    'storage_complete' => ! $osCaps['custom_storage'],
                     'bgp_peers' => [],
                     'bgp_complete' => true,
                 ];
@@ -559,8 +568,17 @@ final class Db
             // Optional table; leave storage offload inactive
         }
 
-        // Load IPv4 global-context BGP peers for StorageBgpOffload (IPv6, VRF-context, or CBGP address-family devices stay on PHP)
+        // Load IPv4 global-context BGP peers for StorageBgpOffload (IPv6, VRF-context, CBGP, or ASN-whitelisted devices stay on PHP)
         try {
+            $hasBgpWhitelist = false;
+            if (class_exists(\App\Facades\LibrenmsConfig::class)) {
+                try {
+                    $wl = \App\Facades\LibrenmsConfig::get('alerts.bgp.whitelist', []);
+                    $hasBgpWhitelist = is_array($wl) && $wl !== [];
+                } catch (\Throwable) {
+                    // Ignore when Laravel config not booted
+                }
+            }
             $cbgpDevices = [];
             try {
                 foreach ($this->pdo->query('SELECT DISTINCT device_id FROM bgpPeers_cbgp') ?: [] as $cr) {
@@ -580,7 +598,7 @@ final class Db
                 if (! isset($devices[$did])) {
                     continue;
                 }
-                if (isset($cbgpDevices[$did])) {
+                if ($hasBgpWhitelist || isset($cbgpDevices[$did])) {
                     $devices[$did]['bgp_complete'] = false;
                     continue;
                 }
@@ -602,7 +620,71 @@ final class Db
         return $devices;
     }
 
-    private static function requiresPhpPortsFast(string $os): bool
+    /** @var array<string, array{custom_processors: bool, custom_sensors: bool, custom_storage: bool}> */
+    private static array $osCapCache = [];
+
+    private static function globalDefaultPortAssociationMode(\PDO $pdo): string
+    {
+        if (class_exists(\App\Facades\LibrenmsConfig::class)) {
+            try {
+                return (string) \App\Facades\LibrenmsConfig::get('default_port_association_mode', 'ifIndex');
+            } catch (\Throwable) {
+                // Fall back to direct SQL lookup
+            }
+        }
+        try {
+            $stmt = $pdo->query("SELECT config_value FROM config WHERE config_name = 'default_port_association_mode' LIMIT 1");
+            $val = $stmt !== false ? $stmt->fetchColumn() : false;
+            if (is_string($val) && $val !== '') {
+                $decoded = json_decode($val, true);
+
+                return is_string($decoded) ? $decoded : trim($val, '"');
+            }
+        } catch (\Throwable) {
+            // Optional config table
+        }
+
+        return 'ifIndex';
+    }
+
+    /**
+     * @return array{custom_processors: bool, custom_sensors: bool, custom_storage: bool}
+     */
+    private static function osPollingCapabilities(string $os): array
+    {
+        if ($os === '') {
+            return ['custom_processors' => false, 'custom_sensors' => false, 'custom_storage' => false];
+        }
+        if (isset(self::$osCapCache[$os])) {
+            return self::$osCapCache[$os];
+        }
+
+        $caps = ['custom_processors' => false, 'custom_sensors' => false, 'custom_storage' => false];
+        if (class_exists(\LibreNMS\Util\StringHelpers::class) && class_exists(\LibreNMS\OS::class)) {
+            $class = \LibreNMS\Util\StringHelpers::toClass($os, 'LibreNMS\\OS\\');
+            if (! class_exists($class) && class_exists(\App\Facades\LibrenmsConfig::class)) {
+                try {
+                    $osGroup = (string) \App\Facades\LibrenmsConfig::get("os.{$os}.group", '');
+                    if ($osGroup !== '') {
+                        $class = \LibreNMS\Util\StringHelpers::toClass($osGroup, 'LibreNMS\\OS\\Shared\\');
+                    }
+                } catch (\Throwable) {
+                    // Ignore when Laravel config not booted
+                }
+            }
+            if (class_exists($class) && is_subclass_of($class, \LibreNMS\OS::class)) {
+                $ref = new \ReflectionClass($class);
+                $caps['custom_processors'] = $ref->implementsInterface(\LibreNMS\Interfaces\Polling\ProcessorPolling::class);
+                $caps['custom_storage'] = $ref->implementsInterface(\LibreNMS\Interfaces\Polling\StoragePolling::class);
+                $caps['custom_sensors'] = $ref->hasMethod('pollSensors')
+                    && $ref->getMethod('pollSensors')->getDeclaringClass()->getName() !== \LibreNMS\OS::class;
+            }
+        }
+
+        return self::$osCapCache[$os] = $caps;
+    }
+
+    private static function requiresPhpPortsFast(string $os, string $hardware = ''): bool
     {
         if ($os === 'f5' || $os === 'exalink-fusion') {
             return true;
@@ -611,6 +693,21 @@ final class Db
             $osHandler = dirname(__DIR__, 2) . "/includes/polling/ports/os/{$os}.inc.php";
             if (is_file($osHandler)) {
                 return true;
+            }
+            if ($hardware !== '' && class_exists(\App\Facades\LibrenmsConfig::class)) {
+                try {
+                    $badIfX = \App\Facades\LibrenmsConfig::get("os.{$os}.bad_ifXEntry", []);
+                    if (is_array($badIfX)) {
+                        $hwLower = strtolower($hardware);
+                        foreach ($badIfX as $entry) {
+                            if (is_string($entry) && strtolower($entry) === $hwLower) {
+                                return true;
+                            }
+                        }
+                    }
+                } catch (\Throwable) {
+                    // Ignore when Laravel config not booted
+                }
             }
         }
 
@@ -764,8 +861,12 @@ final class Db
 
                         return $eligibleCount;
                     } catch (\Throwable $throwable) {
-                        if ($this->pdo->inTransaction()) {
-                            $this->pdo->rollBack();
+                        try {
+                            if ($this->pdo->inTransaction()) {
+                                $this->pdo->rollBack();
+                            }
+                        } catch (\Throwable) {
+                            // Never mask the original MySQL 2006/2013 disconnect exception
                         }
                         throw $throwable;
                     }
@@ -917,10 +1018,13 @@ final class Db
                                 $peerIp = (string) ($cur['bgpPeerIdentifier'] ?? '');
                                 $did = (int) $cur['device_id'];
                                 if ($oldState !== '' && $oldState !== $newState) {
-                                    $sev = $newState === 'established' ? 1 : 4;
-                                    $events[] = [$did, "BGP Session {$peerIp}: {$oldState} -> {$newState}", 'bgpPeer', (string) $u['bgpPeer_id'], $sev];
+                                    if ($newState === 'established') {
+                                        $events[] = [$did, "BGP Session {$peerIp}: Up ({$oldState} -> {$newState})", 'bgpPeer', $peerIp, 1];
+                                    } elseif ($oldState === 'established') {
+                                        $events[] = [$did, "BGP Session {$peerIp}: Down ({$oldState} -> {$newState})", 'bgpPeer', $peerIp, 5];
+                                    }
                                 } elseif ($newState === 'established' && $oldEst > 0 && $newEst < $oldEst) {
-                                    $events[] = [$did, "BGP Session {$peerIp} flapped (established time reset {$oldEst}s -> {$newEst}s)", 'bgpPeer', (string) $u['bgpPeer_id'], 4];
+                                    $events[] = [$did, "BGP Session {$peerIp} flapped (established time reset {$oldEst}s -> {$newEst}s)", 'bgpPeer', $peerIp, 4];
                                 }
                             }
                         }
@@ -955,11 +1059,12 @@ final class Db
                         $stmt->execute($params);
 
                         if ($events !== []) {
+                            $nowStr = date('Y-m-d H:i:s');
                             $evStmt = $this->pdo->prepare(
-                                'INSERT INTO eventlog (device_id, datetime, message, type, reference, username, severity) VALUES (?, NOW(), ?, ?, ?, "", ?)'
+                                "INSERT INTO eventlog (device_id, datetime, message, type, reference, username, severity) VALUES (?, ?, ?, ?, ?, '', ?)"
                             );
-                            foreach ($events as $ev) {
-                                $evStmt->execute($ev);
+                            foreach ($events as [$did, $msg, $type, $ref, $sev]) {
+                                $evStmt->execute([$did, $nowStr, $msg, $type, $ref, $sev]);
                             }
                         }
 
@@ -967,8 +1072,12 @@ final class Db
 
                         return count($chunk);
                     } catch (\Throwable $throwable) {
-                        if ($this->pdo->inTransaction()) {
-                            $this->pdo->rollBack();
+                        try {
+                            if ($this->pdo->inTransaction()) {
+                                $this->pdo->rollBack();
+                            }
+                        } catch (\Throwable) {
+                            // Never mask the original MySQL 2006/2013 disconnect exception
                         }
                         throw $throwable;
                     }

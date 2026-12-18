@@ -34,7 +34,7 @@ final class EventParser
         12 => 'ntp',
         13 => 'security',
         14 => 'console',
-        15 => 'solaris-cron',
+        15 => 'clock',
         16 => 'local0',
         17 => 'local1',
         18 => 'local2',
@@ -71,12 +71,12 @@ final class EventParser
 
     public static function facilityName(int $facility): string
     {
-        return self::FACILITY_NAMES[$facility] ?? 'user';
+        return self::utf8ByteCut(self::FACILITY_NAMES[$facility] ?? 'user', 10);
     }
 
     public static function severityName(int $severity): string
     {
-        return self::SEVERITY_NAMES[$severity] ?? 'info';
+        return self::utf8ByteCut(self::SEVERITY_NAMES[$severity] ?? 'info', 10);
     }
 
     /**

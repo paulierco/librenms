@@ -6,6 +6,7 @@ namespace LibreNMS\Util;
 
 use App\Facades\LibrenmsConfig;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 
 /**
  * PromQL-powered fleet-wide analytics backed by VictoriaMetrics.
@@ -16,6 +17,10 @@ use Illuminate\Support\Facades\Http;
  */
 final class VictoriaMetricsAnalytics
 {
+    public const int MAX_WINDOW_SECONDS = 7_776_000; // 90d cap to prevent multi-year PromQL DoS
+
+    private const int HOSTNAME_SELECTOR_CHUNK = 200;
+
     /** @var (callable(string): list<array{metric:array<string, string>, value:float}>)|null */
     private static $queryRunner = null;
 
@@ -24,8 +29,33 @@ final class VictoriaMetricsAnalytics
     public static function sanitizeWindow(string $window): string
     {
         $trimmed = trim($window);
+        $seconds = self::windowToSeconds($trimmed);
+        if ($seconds === null || $seconds <= 0 || $seconds > self::MAX_WINDOW_SECONDS) {
+            return '24h';
+        }
 
-        return preg_match('/^[1-9]\d*[smhdw]$/', $trimmed) === 1 ? $trimmed : '24h';
+        return $trimmed;
+    }
+
+    public static function windowToSeconds(string $window): ?int
+    {
+        $trimmed = trim($window);
+        if (preg_match('/^([1-9]\d*)([smhdw])$/', $trimmed, $m) !== 1) {
+            return null;
+        }
+        $n = (int) $m[1];
+        $mult = match ($m[2]) {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86400,
+            'w' => 604800,
+        };
+        if ($n > intdiv(PHP_INT_MAX, $mult)) {
+            return null;
+        }
+
+        return $n * $mult;
     }
 
     public static function lastError(): ?string
@@ -34,81 +64,198 @@ final class VictoriaMetricsAnalytics
     }
 
     /**
+     * Build chunked PromQL `hostname=~"..."` label selectors for scoped RBAC queries.
+     *
+     * - `null` (unrestricted): returns `['']` (single unfiltered fleet query)
+     * - `[]` (no accessible devices): returns `[]` (caller short-circuits with zero queries)
+     * - non-empty list: returns chunked `hostname=~"..."` selectors
+     *
+     * @param  list<string>|null  $allowedHostnames
+     * @return list<string>
+     */
+    public static function chunkHostnameSelectors(?array $allowedHostnames): array
+    {
+        if ($allowedHostnames === null) {
+            return [''];
+        }
+        $unique = array_values(array_unique(array_filter(array_map(strval(...), $allowedHostnames), static fn (string $h): bool => $h !== '')));
+        if ($unique === []) {
+            return [];
+        }
+
+        $selectors = [];
+        foreach (array_chunk($unique, self::HOSTNAME_SELECTOR_CHUNK) as $chunk) {
+            $escaped = array_map(self::escapePromRegex(...), $chunk);
+            $selectors[] = 'hostname=~"' . implode('|', $escaped) . '"';
+        }
+
+        return $selectors;
+    }
+
+    /**
      * Top busiest interfaces across the fleet by average combined (in + out) bitrate over `$window`.
      *
+     * @param  list<string>|null  $allowedHostnames
      * @return list<array{hostname:string, ifName:string, value:float, unit:string}>
      */
-    public static function topTraffic(string $window = '24h', int $limit = 25): array
+    public static function topTraffic(string $window = '24h', int $limit = 25, ?array $allowedHostnames = null): array
     {
         $w = self::sanitizeWindow($window);
         $k = max(1, min(500, $limit));
-        $promql = sprintf(
-            'topk(%d, max by (hostname, ifName) (((rate(ports_INOCTETS[%s]) + rate(ports_OUTOCTETS[%s])) or (rate(ports_ifInOctets[%s]) + rate(ports_ifOutOctets[%s])) or (avg_over_time(ports_ifInOctets_rate[%s]) + avg_over_time(ports_ifOutOctets_rate[%s]))) * 8))',
-            $k,
-            $w,
-            $w,
-            $w,
-            $w,
-            $w,
-            $w
-        );
+        $selectors = self::chunkHostnameSelectors($allowedHostnames);
+        if ($selectors === []) {
+            self::$lastError = null;
 
-        return self::formatPortResults(self::runInstantQuery($promql), 'bps');
+            return [];
+        }
+
+        $all = [];
+        foreach ($selectors as $sel) {
+            $promql = sprintf(
+                'topk(%d, max by (hostname, ifName) (((rate(%s[%s]) + rate(%s[%s])) or (rate(%s[%s]) + rate(%s[%s])) or (avg_over_time(%s[%s]) + avg_over_time(%s[%s]))) * 8))',
+                $k,
+                self::withSelector('ports_INOCTETS', $sel),
+                $w,
+                self::withSelector('ports_OUTOCTETS', $sel),
+                $w,
+                self::withSelector('ports_ifInOctets', $sel),
+                $w,
+                self::withSelector('ports_ifOutOctets', $sel),
+                $w,
+                self::withSelector('ports_ifInOctets_rate', $sel),
+                $w,
+                self::withSelector('ports_ifOutOctets_rate', $sel),
+                $w
+            );
+            $rows = self::runInstantQuery($promql);
+            if (self::$lastError !== null) {
+                return [];
+            }
+            array_push($all, ...$rows);
+        }
+
+        return array_slice(self::formatPortResults($all, 'bps'), 0, $k);
     }
 
     /**
      * Interfaces with the highest total errors + discards over `$window`.
      *
-     * Uses `sum by (hostname, ifName)` over `or`-unioned metrics instead of `+` so interfaces
-     * missing discard counters are not dropped by PromQL label-join semantics.
+     * Places `> 0` inside each `or` branch so a zero-error `ports_INERRORS` series does not
+     * shadow non-zero `ports_ifInErrors` or RRD-backfilled `ports_ifInErrors_rate` series.
      *
+     * @param  list<string>|null  $allowedHostnames
      * @return list<array{hostname:string, ifName:string, value:float, unit:string}>
      */
-    public static function errorHotspots(string $window = '24h', int $limit = 25): array
+    public static function errorHotspots(string $window = '24h', int $limit = 25, ?array $allowedHostnames = null): array
     {
         $w = self::sanitizeWindow($window);
+        $wSec = self::windowToSeconds($w) ?? 86400;
         $k = max(1, min(500, $limit));
-        $promql = sprintf(
-            'topk(%d, ((sum by (hostname, ifName) (increase({__name__=~"ports_INERRORS|ports_OUTERRORS|ports_INDISCARDS|ports_OUTDISCARDS"}[%s]))) or (sum by (hostname, ifName) (increase({__name__=~"ports_ifInErrors|ports_ifOutErrors|ports_ifInDiscards|ports_ifOutDiscards"}[%s])))) > 0)',
-            $k,
-            $w,
-            $w
-        );
+        $selectors = self::chunkHostnameSelectors($allowedHostnames);
+        if ($selectors === []) {
+            self::$lastError = null;
 
-        return self::formatPortResults(self::runInstantQuery($promql), 'packets');
+            return [];
+        }
+
+        $all = [];
+        foreach ($selectors as $sel) {
+            $extra = $sel !== '' ? ',' . $sel : '';
+            $promql = sprintf(
+                'topk(%d, ((sum by (hostname, ifName) (increase({__name__=~"ports_INERRORS|ports_OUTERRORS|ports_INDISCARDS|ports_OUTDISCARDS"%s}[%s])) > 0) or (sum by (hostname, ifName) (increase({__name__=~"ports_ifInErrors|ports_ifOutErrors|ports_ifInDiscards|ports_ifOutDiscards"%s}[%s])) > 0) or ((sum by (hostname, ifName) (avg_over_time({__name__=~"ports_ifInErrors_rate|ports_ifOutErrors_rate|ports_ifInDiscards_rate|ports_ifOutDiscards_rate"%s}[%s])) * %d) > 0)))',
+                $k,
+                $extra,
+                $w,
+                $extra,
+                $w,
+                $extra,
+                $w,
+                $wSec
+            );
+            $rows = self::runInstantQuery($promql);
+            if (self::$lastError !== null) {
+                return [];
+            }
+            array_push($all, ...$rows);
+        }
+
+        return array_slice(self::formatPortResults($all, 'packets'), 0, $k);
     }
 
     /**
      * Devices with the highest average ICMP RTT over `$window` (supports `icmp_sla` and `icmp-perf`).
+     * Deduplicates per hostname and excludes outage-zero `icmp_sla_rtt_avg` samples via `icmp_sla_up`.
      *
+     * @param  list<string>|null  $allowedHostnames
      * @return list<array{hostname:string, target:string, value:float, unit:string}>
      */
-    public static function worstLatency(string $window = '24h', int $limit = 25): array
+    public static function worstLatency(string $window = '24h', int $limit = 25, ?array $allowedHostnames = null): array
     {
         $w = self::sanitizeWindow($window);
         $k = max(1, min(500, $limit));
-        $promql = sprintf(
-            'topk(%d, (avg_over_time(icmp_sla_rtt_avg[%s]) or avg_over_time({__name__=~"icmp[-_]perf_avg"}[%s])) > 0)',
-            $k,
-            $w,
-            $w
-        );
+        $selectors = self::chunkHostnameSelectors($allowedHostnames);
+        if ($selectors === []) {
+            self::$lastError = null;
 
-        return self::formatDeviceResults(self::runInstantQuery($promql), 'ms');
+            return [];
+        }
+
+        $all = [];
+        foreach ($selectors as $sel) {
+            $extra = $sel !== '' ? ',' . $sel : '';
+            $promql = sprintf(
+                'topk(%d, (max by (hostname) ((sum_over_time(%s[%s]) / (sum_over_time(%s[%s]) > 0)) > 0)) or (max by (hostname) (avg_over_time({__name__=~"icmp[-_]perf_avg"%s}[%s]) > 0)))',
+                $k,
+                self::withSelector('icmp_sla_rtt_avg', $sel),
+                $w,
+                self::withSelector('icmp_sla_up', $sel),
+                $w,
+                $extra,
+                $w
+            );
+            $rows = self::runInstantQuery($promql);
+            if (self::$lastError !== null) {
+                return [];
+            }
+            array_push($all, ...$rows);
+        }
+
+        return array_slice(self::formatDeviceResults($all, 'ms'), 0, $k);
     }
 
     /**
      * Devices with non-zero average ICMP packet loss % over `$window` (requires `icmp_sla` metrics).
      *
+     * @param  list<string>|null  $allowedHostnames
      * @return list<array{hostname:string, target:string, value:float, unit:string}>
      */
-    public static function packetLossHotspots(string $window = '24h', int $limit = 25): array
+    public static function packetLossHotspots(string $window = '24h', int $limit = 25, ?array $allowedHostnames = null): array
     {
         $w = self::sanitizeWindow($window);
         $k = max(1, min(500, $limit));
-        $promql = sprintf('topk(%d, avg_over_time(icmp_sla_loss_pct[%s]) > 0)', $k, $w);
+        $selectors = self::chunkHostnameSelectors($allowedHostnames);
+        if ($selectors === []) {
+            self::$lastError = null;
 
-        return self::formatDeviceResults(self::runInstantQuery($promql), '%');
+            return [];
+        }
+
+        $all = [];
+        foreach ($selectors as $sel) {
+            $promql = sprintf(
+                'topk(%d, max by (hostname) (avg_over_time(%s[%s]) > 0))',
+                $k,
+                self::withSelector('icmp_sla_loss_pct', $sel),
+                $w
+            );
+            $rows = self::runInstantQuery($promql);
+            if (self::$lastError !== null) {
+                return [];
+            }
+            array_push($all, ...$rows);
+        }
+
+        return array_slice(self::formatDeviceResults($all, '%'), 0, $k);
     }
 
     /**
@@ -157,6 +304,7 @@ final class VictoriaMetricsAnalytics
                 'query' => $promql,
             ]);
             if (! $resp->successful()) {
+                Log::warning('VictoriaMetrics instant query HTTP failure', ['status' => $resp->status()]);
                 self::$lastError = 'VictoriaMetrics query failed with HTTP ' . $resp->status();
 
                 return [];
@@ -164,7 +312,8 @@ final class VictoriaMetricsAnalytics
 
             $json = $resp->json();
             if (! is_array($json) || ($json['status'] ?? '') !== 'success') {
-                self::$lastError = (string) ($json['error'] ?? 'VictoriaMetrics returned an error response.');
+                Log::warning('VictoriaMetrics instant query API error', ['error' => $json['error'] ?? 'unknown']);
+                self::$lastError = 'VictoriaMetrics returned an error response.';
 
                 return [];
             }
@@ -195,10 +344,23 @@ final class VictoriaMetricsAnalytics
 
             return $parsed;
         } catch (\Throwable $throwable) {
-            self::$lastError = 'VictoriaMetrics query error: ' . $throwable->getMessage();
+            Log::warning('VictoriaMetrics instant query exception: ' . $throwable->getMessage());
+            self::$lastError = 'VictoriaMetrics query failed (backend unreachable or timed out).';
 
             return [];
         }
+    }
+
+    public static function withSelector(string $metricName, string $selector): string
+    {
+        return $selector === '' ? $metricName : "{$metricName}{{$selector}}";
+    }
+
+    public static function escapePromRegex(string $value): string
+    {
+        $regexEscaped = preg_replace('/([\\\\.^$*+?()\\[\\]{}|])/', '\\\\$1', str_replace(["\r", "\n"], '', $value)) ?? '';
+
+        return str_replace(['\\', '"'], ['\\\\', '\\"'], $regexEscaped);
     }
 
     /**

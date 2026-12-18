@@ -246,4 +246,47 @@ final class FastPollerEngineTest extends TestCase
             1_750_000_000
         ));
     }
+
+    public function testBerLengthCapPeekReqIdSnmpV3NullCredsAndSectionComment(): void
+    {
+        // Reject oversized DoS unsigned integers (>4 sig bytes for 32-bit, >8 sig bytes for Counter64)
+        $oversized64 = str_repeat("\xFF", 16);
+        $this->assertNull(Ber::decUintExact($oversized64, 0, strlen($oversized64), 8));
+        $oversized32 = "\x01\x00\x00\x00\x00"; // 5 significant bytes > 4
+        $this->assertNull(Ber::decUintExact($oversized32, 0, strlen($oversized32), 4));
+        // Valid 9-byte Counter64 with leading 0x00 sign byte (2^64 - 1) succeeds
+        $maxU64 = "\x00" . str_repeat("\xFF", 8);
+        $this->assertSame('18446744073709551615', Ber::decUintExact($maxU64, 0, strlen($maxU64), 8));
+
+        // peekPduReqId extracts request-id without parsing varbinds
+        $pdu = Ber::buildGetPdu(424242, ['.1.3.6.1.2.1.1.3.0']);
+        $this->assertSame(424242, Ber::peekPduReqId($pdu, 0, strlen($pdu)));
+
+        // SnmpV3::parseResponse rejects null credentials on non-Report PDUs and disallowed reports
+        $engine = [
+            'engine_id' => "\x80\x00\x1f\x88\x01\x02\x03\x04",
+            'boots' => 1,
+            'time' => 10,
+            'synced_at' => microtime(true),
+        ];
+        $creds = [
+            'username' => 'monitor',
+            'auth_level' => 'noAuthNoPriv',
+            'auth_algo' => 'SHA',
+            'auth_pass' => '',
+            'priv_algo' => '',
+            'priv_pass' => '',
+            'context_name' => '',
+        ];
+        $v3Pkt = SnmpV3::buildAuthenticated(777, $pdu, $creds, $engine);
+        $top = Ber::decTlv($v3Pkt, 0, strlen($v3Pkt));
+        $this->assertNotNull($top);
+        $ver = Ber::decTlv($v3Pkt, $top[1], $top[1] + $top[2]);
+        $this->assertNotNull($ver);
+        $this->assertNull(SnmpV3::parseResponse($v3Pkt, $ver[3], $top[1] + $top[2], null));
+
+        // Config::parseToml supports inline comments on [section] headers
+        $cfg = Config::parseToml("[poller] # runtime section\ninterval = 60\n");
+        $this->assertSame(60, $cfg['poller']['interval'] ?? null);
+    }
 }

@@ -59,7 +59,7 @@ final class AsyncIcmpPinger
         int $concurrency = 512,
         int $socketBufferBytes = 16_777_216,
     ): array {
-        $count = max(1, $count);
+        $count = max(1, min(255, $count));
         $timeoutSec = max(0.1, $timeoutMs / 1000.0);
         $interRoundUs = max(0, $interRoundDelayMs * 1000);
         // Drain frequently (<= 64 sends) to avoid inflating measured RTT/jitter on fast LAN targets

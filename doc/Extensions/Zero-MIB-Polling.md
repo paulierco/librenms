@@ -6,7 +6,7 @@ By default, every Net-SNMP CLI subprocess (`snmpget` / `snmpbulkwalk`) spawned b
 
 When `snmp.zero_mib_numeric` is enabled:
 
-1. **`SnmpQuery::noMibs()` + `NetSnmpOptions::buildCli()`:** Omits `-M ...` MIB directory scanning and passes `-m ""` so Net-SNMP skips loading text MIBs completely.
+1. **`SnmpQuery::noMibs()` + `NetSnmpOptions::buildCli()` / `NetSnmp::translate()`:** Passes `-M "" -m ""` so Net-SNMP skips scanning MIB directories and loading text MIBs completely.
 2. **Scalar numeric hot paths (`Processors`, `Mempools`, `Sensors`):** `NumericSnmp::optimizeQuery()` automatically attaches `->noMibs()` whenever every OID in the batch is strictly numeric.
 3. **Ports hot path (`includes/polling/ports.inc.php`):** `NumericPortOids` walks and fetches `IF-MIB` (`ifXEntry`, `ifEntry`, individual `ifTable`/`ifXTable` columns), `EtherLike-MIB::dot3StatsDuplexStatus`, and `Q-BRIDGE-MIB::dot1qPvid` using pure numeric OIDs with `-m "" -On`, then decodes column names and standard IANA/IF-MIB/EtherLike enums via static PHP lookup tables.
 

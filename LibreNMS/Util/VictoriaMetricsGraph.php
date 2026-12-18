@@ -40,13 +40,16 @@ class VictoriaMetricsGraph
      * Enforces GraphAccess authorization and only returns SVG when ImageFormat::Svg is requested
      * (never breaks PNG callers such as email/Telegram alert transports).
      */
-    public static function tryRender(GraphParameters $params): ?GraphImage
+    public static function tryRender(GraphParameters $params, ?string $backendOverride = null): ?GraphImage
     {
-        if (! self::isEnabled() || $params->imageFormat !== ImageFormat::Svg) {
+        if (! (bool) LibrenmsConfig::get('victoriametrics.enable', false) || $params->imageFormat !== ImageFormat::Svg) {
             return null;
         }
 
-        $backend = (string) LibrenmsConfig::get('graph.backend', 'rrd');
+        $backend = $backendOverride ?? (string) LibrenmsConfig::get('graph.backend', 'rrd');
+        if ($backend !== 'victoriametrics' && $backend !== 'auto') {
+            return null;
+        }
         $now = time();
         $start = $params->from <= 0 ? $now + ($params->from === 0 ? -86400 : $params->from) : $params->from;
         $end = $params->to <= 0 ? $now + $params->to : $params->to;
@@ -69,7 +72,7 @@ class VictoriaMetricsGraph
             return null;
         }
 
-        $baseUrl = rtrim((string) LibrenmsConfig::get('victoriametrics.url', 'http://127.0.0.1:8428'), '/');
+        $baseUrl = VictoriaMetricsAnalytics::resolveBaseUrl();
         $token = (string) LibrenmsConfig::get('victoriametrics.token', '');
         $timeout = max(1, (int) LibrenmsConfig::get('victoriametrics.timeout', 5));
 
@@ -199,9 +202,31 @@ class VictoriaMetricsGraph
         }
 
         if ($fullType === 'device_bits' && $device instanceof Device && $host !== null) {
+            // Filter to eligible active traffic ports matching LibreNMS Device/BitsGraph (excluding deleted, disabled, loopback/virtual)
+            $asaTypes = $device->os === 'asa' ? ['/virtual/', '/l2vlan/'] : [];
+            $badTypes = (array) LibrenmsConfig::get('device_traffic_iftype', []);
+            $badDescrs = (array) LibrenmsConfig::get('device_traffic_descr', []);
+            $eligiblePorts = $device->ports()->isNotDeleted()->where('disabled', 0)->get(['port_id', 'ifType', 'ifDescr', 'ifName'])
+                ->filter(static function (Port $p) use ($asaTypes, $badTypes, $badDescrs): bool {
+                    foreach ($badTypes as $type) {
+                        if (! in_array($type, $asaTypes, true) && @preg_match($type . 'i', (string) $p->ifType) === 1) {
+                            return false;
+                        }
+                    }
+
+                    return array_all($badDescrs, fn ($descr): bool => ! (@preg_match($descr . 'i', (string) $p->ifDescr) === 1 || @preg_match($descr . 'i', (string) $p->ifName) === 1));
+                });
+
+            $portFilter = '';
+            $eligibleIds = $eligiblePorts->pluck('port_id')->map(static fn ($id): string => (string) (int) $id)->values()->all();
+            if ($eligibleIds !== [] && count($eligibleIds) <= 500) {
+                $portFilter = ',port_id=~"' . implode('|', $eligibleIds) . '"';
+            }
+
             // Apply `or` across scalar sums so differing label sets (W1 vs FastPoller) never double-count total traffic
-            $inExpr = "(sum(rate(ports_INOCTETS{hostname=\"{$host}\"}[{$rateWindow}])) or sum(rate(ports_ifInOctets{hostname=\"{$host}\"}[{$rateWindow}])) or sum(ports_ifInOctets_rate{hostname=\"{$host}\"})) * 8";
-            $outExpr = "(sum(rate(ports_OUTOCTETS{hostname=\"{$host}\"}[{$rateWindow}])) or sum(rate(ports_ifOutOctets{hostname=\"{$host}\"}[{$rateWindow}])) or sum(ports_ifOutOctets_rate{hostname=\"{$host}\"})) * 8";
+            $sel = "hostname=\"{$host}\"{$portFilter}";
+            $inExpr = "(sum(rate(ports_INOCTETS{{$sel}}[{$rateWindow}])) or sum(rate(ports_ifInOctets{{$sel}}[{$rateWindow}])) or sum(ports_ifInOctets_rate{{$sel}})) * 8";
+            $outExpr = "(sum(rate(ports_OUTOCTETS{{$sel}}[{$rateWindow}])) or sum(rate(ports_ifOutOctets{{$sel}}[{$rateWindow}])) or sum(ports_ifOutOctets_rate{{$sel}})) * 8";
 
             return [
                 'title' => 'Total Traffic (VictoriaMetrics)',
@@ -224,7 +249,7 @@ class VictoriaMetricsGraph
                 return [
                     'title' => ($proc->processor_descr ?: 'CPU Usage') . ' (VictoriaMetrics)',
                     'unit' => '%',
-                    'auth_model' => $proc->device,
+                    'auth_model' => $proc,
                     'queries' => [
                         [
                             'label' => 'CPU %',
@@ -260,7 +285,7 @@ class VictoriaMetricsGraph
                 return [
                     'title' => ($mp->mempool_descr ?: 'Memory Usage') . ' (VictoriaMetrics)',
                     'unit' => '%',
-                    'auth_model' => $mp->device,
+                    'auth_model' => $mp,
                     'queries' => [
                         [
                             'label' => 'Mem %',
@@ -298,7 +323,7 @@ class VictoriaMetricsGraph
                 return [
                     'title' => ($st->storage_descr ?: 'Storage Usage') . ' (VictoriaMetrics)',
                     'unit' => '%',
-                    'auth_model' => $st->device,
+                    'auth_model' => $st,
                     'queries' => [
                         [
                             'label' => 'Storage %',
@@ -345,7 +370,7 @@ class VictoriaMetricsGraph
                     [
                         'label' => 'Poll Time',
                         'color' => '#6366f1',
-                        'promql' => "{__name__=~\"poller[-_]perf_poller\",hostname=\"{$host}\",module=\"ALL\"} or {__name__=~\"poller[-_]perf_poller\",hostname=\"{$host}\",module=\"\"} or sum({__name__=~\"poller[-_]perf_poller\",hostname=\"{$host}\",module!=\"ALL\",module!=\"\"})",
+                        'promql' => "max({__name__=~\"poller[-_]perf_poller\",hostname=\"{$host}\",module=\"ALL\"}) or max({__name__=~\"poller[-_]perf_poller\",hostname=\"{$host}\",module=\"\"}) or sum({__name__=~\"poller[-_]perf_poller\",hostname=\"{$host}\",module!=\"ALL\",module!=\"\"})",
                     ],
                 ],
             ];
@@ -368,8 +393,8 @@ class VictoriaMetricsGraph
                 'unit' => 'ms',
                 'auth_model' => $device,
                 'queries' => [
-                    ['label' => 'Avg RTT', 'color' => '#38bdf8', 'promql' => "{__name__=~\"icmp[-_]perf_avg\",hostname=\"{$host}\"} or icmp_sla_rtt_avg{hostname=\"{$host}\"}"],
-                    ['label' => 'Max RTT', 'color' => '#f59e0b', 'promql' => "{__name__=~\"icmp[-_]perf_max\",hostname=\"{$host}\"} or icmp_sla_rtt_max{hostname=\"{$host}\"}"],
+                    ['label' => 'Avg RTT', 'color' => '#38bdf8', 'promql' => "max({__name__=~\"icmp[-_]perf_avg\",hostname=\"{$host}\"}) or max(icmp_sla_rtt_avg{hostname=\"{$host}\"})"],
+                    ['label' => 'Max RTT', 'color' => '#f59e0b', 'promql' => "max({__name__=~\"icmp[-_]perf_max\",hostname=\"{$host}\"}) or max(icmp_sla_rtt_max{hostname=\"{$host}\"})"],
                 ],
             ];
         }
@@ -396,15 +421,30 @@ class VictoriaMetricsGraph
                     : 'Sensor Reading (VictoriaMetrics)';
                 $sType = self::escapePromLabel((string) $sensor->sensor_type);
                 $sIdx = self::escapePromLabel((string) $sensor->sensor_index);
+                $sDescr = self::escapePromLabel((string) $sensor->sensor_descr);
                 $sHost = self::escapePromLabel((string) $sensor->device->hostname);
-                $selCore = "hostname=\"{$sHost}\",sensor_class=\"{$cls}\",sensor_type=\"{$sType}\",sensor_index=\"{$sIdx}\"";
+                $legacyIdxSel = "hostname=\"{$sHost}\",sensor_class=\"{$cls}\",sensor_type=\"{$sType}\",sensor_index=\"{$sIdx}\"";
+                $canonIdxSel = "hostname=\"{$sHost}\",class=\"{$cls}\",type=\"{$sType}\",index=\"{$sIdx}\"";
+                $legacyDescrSel = "hostname=\"{$sHost}\",sensor_class=\"{$cls}\",sensor_type=\"{$sType}\",sensor_descr=\"{$sDescr}\"";
+                $canonDescrSel = "hostname=\"{$sHost}\",class=\"{$cls}\",type=\"{$sType}\",descr=\"{$sDescr}\"";
+                $parts = [
+                    "sensor_sensor{{$legacyIdxSel}}",
+                    "sensor_sensor{{$canonIdxSel}}",
+                    "ipmi_sensor{{$legacyIdxSel}}",
+                    "sensor_sensor{sensor_id=\"{$sensorId}\"}",
+                ];
+                if ($sDescr !== '') {
+                    $parts[] = "ipmi_sensor{{$legacyDescrSel}}";
+                    $parts[] = "sensor_sensor{{$legacyDescrSel}}";
+                    $parts[] = "sensor_sensor{{$canonDescrSel}}";
+                }
 
                 return [
                     'title' => $title,
                     'unit' => $unit,
-                    'auth_model' => $sensor->device,
+                    'auth_model' => $sensor,
                     'queries' => [
-                        ['label' => ucfirst($clsRaw), 'color' => '#10b981', 'promql' => "max(sensor_sensor{{$selCore}} or ipmi_sensor{{$selCore}} or sensor_sensor{sensor_id=\"{$sensorId}\"})"],
+                        ['label' => ucfirst($clsRaw), 'color' => '#10b981', 'promql' => 'max(' . implode(' or ', $parts) . ')'],
                     ],
                 ];
             }

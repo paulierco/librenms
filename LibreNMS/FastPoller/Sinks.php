@@ -50,13 +50,13 @@ LUA;
         if (! $cfg->get('redis', 'enabled', false) || $deviceStates === []) {
             return 0;
         }
-        $u = parse_url((string) $cfg->get('redis', 'url', 'redis://127.0.0.1:6379/0'));
-        $host = trim((string) ($u['host'] ?? '127.0.0.1'), '[]');
-        $port = (int) ($u['port'] ?? 6379);
-        $user = ! empty($u['user']) ? urldecode((string) $u['user']) : null;
-        $pass = ! empty($u['pass']) ? urldecode((string) $u['pass']) : null;
-        $scheme = strtolower((string) ($u['scheme'] ?? 'redis'));
-        $db = isset($u['path']) ? (int) ltrim($u['path'], '/') : 0;
+        $conn = self::parseRedisUrl((string) $cfg->get('redis', 'url', 'redis://127.0.0.1:6379/0'));
+        $host = $conn['host'];
+        $port = $conn['port'];
+        $user = $conn['user'];
+        $pass = $conn['pass'];
+        $scheme = $conn['scheme'];
+        $db = $conn['db'];
         $prefix = rtrim((string) $cfg->get('redis', 'key_prefix', 'librenms:fastpoller'), ':');
         $ttl = max(30, (int) $cfg->get('redis', 'ttl_secs', 120));
         $ttlStr = (string) $ttl;
@@ -66,9 +66,14 @@ LUA;
         }
 
         $redis = new \Redis();
-        $connectHost = ($scheme === 'rediss' || $scheme === 'tls') ? 'tls://' . self::bracketIpv6($host) : self::bracketIpv6($host);
-        if (! $redis->connect($connectHost, $port, 2.0)) {
-            throw new \RuntimeException("Redis connect failed ({$connectHost}:{$port})");
+        if ($scheme === 'unix') {
+            $connected = $redis->connect($host);
+        } else {
+            $connectHost = ($scheme === 'rediss' || $scheme === 'tls') ? 'tls://' . self::bracketIpv6($host) : self::bracketIpv6($host);
+            $connected = $redis->connect($connectHost, $port, 2.0);
+        }
+        if (! $connected) {
+            throw new \RuntimeException("Redis connect failed ({$host}:{$port})");
         }
         if ($pass !== null && $pass !== '') {
             $authArg = ($user !== null && $user !== '') ? [$user, $pass] : $pass;
@@ -107,11 +112,15 @@ LUA;
                     }
                 }
                 $results = $pipe->exec();
-                if (is_array($results)) {
-                    foreach ($results as $idx => $val) {
-                        if (($isSuccessOp[$idx] ?? false) && (int) $val === 1) {
-                            $written++;
-                        }
+                if (! is_array($results) || count($results) !== count($isSuccessOp)) {
+                    throw new \RuntimeException('Redis pipeline execution failed');
+                }
+                foreach ($results as $idx => $val) {
+                    if ($val === false) {
+                        throw new \RuntimeException('Redis pipeline command returned error');
+                    }
+                    if (($isSuccessOp[$idx] ?? false) && (int) $val === 1) {
+                        $written++;
                     }
                 }
             }
@@ -133,13 +142,13 @@ LUA;
         if (! $cfg->get('redis', 'enabled', false) || $deviceStates === []) {
             return 0;
         }
-        $u = parse_url((string) $cfg->get('redis', 'url', 'redis://127.0.0.1:6379/0'));
-        $host = trim((string) ($u['host'] ?? '127.0.0.1'), '[]');
-        $port = (int) ($u['port'] ?? 6379);
-        $user = ! empty($u['user']) ? urldecode((string) $u['user']) : null;
-        $pass = ! empty($u['pass']) ? urldecode((string) $u['pass']) : null;
-        $scheme = strtolower((string) ($u['scheme'] ?? 'redis'));
-        $db = isset($u['path']) ? (int) ltrim($u['path'], '/') : 0;
+        $conn = self::parseRedisUrl((string) $cfg->get('redis', 'url', 'redis://127.0.0.1:6379/0'));
+        $host = $conn['host'];
+        $port = $conn['port'];
+        $user = $conn['user'];
+        $pass = $conn['pass'];
+        $scheme = $conn['scheme'];
+        $db = $conn['db'];
         $prefix = rtrim((string) $cfg->get('redis', 'key_prefix', 'librenms:fastpoller'), ':');
         $ttlStr = (string) max(30, (int) $cfg->get('redis', 'ttl_secs', 120));
 
@@ -161,8 +170,13 @@ LUA;
         try {
             if (class_exists(\Redis::class)) {
                 $redis = new \Redis();
-                $connectHost = ($scheme === 'rediss' || $scheme === 'tls') ? 'tls://' . self::bracketIpv6($host) : self::bracketIpv6($host);
-                if (! $redis->connect($connectHost, $port, 2.0)) {
+                if ($scheme === 'unix') {
+                    $connected = $redis->connect($host);
+                } else {
+                    $connectHost = ($scheme === 'rediss' || $scheme === 'tls') ? 'tls://' . self::bracketIpv6($host) : self::bracketIpv6($host);
+                    $connected = $redis->connect($connectHost, $port, 2.0);
+                }
+                if (! $connected) {
                     return 0;
                 }
                 try {
@@ -202,7 +216,8 @@ LUA;
             $deleted = 0;
             try {
                 $shaDel = self::respScriptLoad($sock, self::LUA_DEL_IF_NOT_NEWER);
-                foreach (array_chunk($entries, 250) as $chunk) {
+                $chunkLimit = $shaDel !== null ? 250 : 32;
+                foreach (array_chunk($entries, $chunkLimit) as $chunk) {
                     $buf = '';
                     foreach ($chunk as [$k, $ts]) {
                         $buf .= $shaDel !== null
@@ -214,7 +229,7 @@ LUA;
                     }
                     for ($i = 0; $i < count($chunk); $i++) {
                         $reply = fgets($sock);
-                        if ($reply === false) {
+                        if ($reply === false || str_starts_with($reply, '-')) {
                             break 2;
                         }
                         if (trim($reply) === ':1') {
@@ -258,8 +273,9 @@ LUA;
         try {
             $shaSet = self::respScriptLoad($sock, self::LUA_SET_IF_NEWER);
             $shaDel = self::respScriptLoad($sock, self::LUA_DEL_IF_NOT_NEWER);
+            $chunkLimit = ($shaSet !== null && $shaDel !== null) ? 250 : 32;
 
-            foreach (array_chunk($deviceStates, 250) as $chunk) {
+            foreach (array_chunk($deviceStates, $chunkLimit) as $chunk) {
                 $buf = '';
                 $isSuccessOp = [];
                 foreach ($chunk as $st) {
@@ -292,6 +308,9 @@ LUA;
                         if ($line === false) {
                             throw new \RuntimeException('Redis RESP read failed');
                         }
+                        if (str_starts_with($line, '-')) {
+                            throw new \RuntimeException('Redis RESP error: ' . trim($line));
+                        }
                         if ($isOk && trim($line) === ':1') {
                             $written++;
                         }
@@ -305,11 +324,50 @@ LUA;
         return $written;
     }
 
+    /**
+     * @return array{scheme: string, host: string, port: int, user: ?string, pass: ?string, db: int}
+     */
+    private static function parseRedisUrl(string $rawUrl): array
+    {
+        $u = parse_url($rawUrl) ?: [];
+        $scheme = strtolower((string) ($u['scheme'] ?? 'redis'));
+        $user = isset($u['user']) && $u['user'] !== '' ? rawurldecode((string) $u['user']) : null;
+        $pass = isset($u['pass']) && $u['pass'] !== '' ? rawurldecode((string) $u['pass']) : null;
+        if ($scheme === 'unix') {
+            $path = (string) ($u['path'] ?? '');
+            $host = trim((string) ($u['host'] ?? ''));
+            $sockPath = str_starts_with($path, '/') ? $path : ('/' . ltrim($host . $path, '/'));
+            $db = 0;
+            if (isset($u['query'])) {
+                $qp = [];
+                parse_str($u['query'], $qp);
+                if (isset($qp['db']) && is_numeric($qp['db'])) {
+                    $db = (int) $qp['db'];
+                }
+            }
+
+            return ['scheme' => 'unix', 'host' => $sockPath, 'port' => 0, 'user' => $user, 'pass' => $pass, 'db' => $db];
+        }
+
+        return [
+            'scheme' => $scheme,
+            'host' => trim((string) ($u['host'] ?? '127.0.0.1'), '[]'),
+            'port' => (int) ($u['port'] ?? 6379),
+            'user' => $user,
+            'pass' => $pass,
+            'db' => isset($u['path']) ? (int) ltrim($u['path'], '/') : 0,
+        ];
+    }
+
     /** @return resource|null */
     private static function openRespSocket(string $host, int $port, string $scheme, ?string $user, ?string $pass, int $db)
     {
-        $proto = ($scheme === 'rediss' || $scheme === 'tls') ? 'tls' : 'tcp';
-        $target = "{$proto}://" . self::bracketIpv6($host) . ":{$port}";
+        if ($scheme === 'unix') {
+            $target = 'unix://' . $host;
+        } else {
+            $proto = ($scheme === 'rediss' || $scheme === 'tls') ? 'tls' : 'tcp';
+            $target = "{$proto}://" . self::bracketIpv6($host) . ":{$port}";
+        }
         $sock = @stream_socket_client($target, $errno, $errstr, 2.0);
         if (! is_resource($sock)) {
             return null;
@@ -361,12 +419,29 @@ LUA;
         if ($len <= 0) {
             return null;
         }
-        $sha = fread($sock, $len + 2);
-        if ($sha === false || strlen($sha) < $len) {
+        $sha = self::readExactStream($sock, $len + 2);
+        if ($sha === null) {
             return null;
         }
 
         return substr($sha, 0, $len);
+    }
+
+    /** @param resource $sock */
+    private static function readExactStream($sock, int $bytes): ?string
+    {
+        $buf = '';
+        $remaining = $bytes;
+        while ($remaining > 0) {
+            $chunk = fread($sock, $remaining);
+            if ($chunk === false || $chunk === '') {
+                return null;
+            }
+            $buf .= $chunk;
+            $remaining -= strlen($chunk);
+        }
+
+        return $buf;
     }
 
     /** @param list<string> $parts */

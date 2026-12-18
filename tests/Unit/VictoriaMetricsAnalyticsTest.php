@@ -98,4 +98,38 @@ final class VictoriaMetricsAnalyticsTest extends TestCase
         LibrenmsConfig::set('victoriametrics.port', 9428);
         $this->assertSame('http://10.0.0.50:9428', VictoriaMetricsAnalytics::resolveBaseUrl());
     }
+
+    public function test_window_cap_scoped_rbac_selector_and_error_hotspot_or_branches(): void
+    {
+        // Windows > 90d are rejected to prevent multi-year PromQL DoS
+        $this->assertSame('90d', VictoriaMetricsAnalytics::sanitizeWindow('90d'));
+        $this->assertSame('24h', VictoriaMetricsAnalytics::sanitizeWindow('91d'));
+        $this->assertSame('24h', VictoriaMetricsAnalytics::sanitizeWindow('100000w'));
+
+        // Empty allowedHostnames short-circuits without invoking VictoriaMetrics
+        $called = false;
+        VictoriaMetricsAnalytics::setQueryRunner(static function () use (&$called): array {
+            $called = true;
+
+            return [];
+        });
+        $this->assertSame([], VictoriaMetricsAnalytics::topTraffic('24h', 10, []));
+        $this->assertFalse($called);
+
+        // Scoped allowedHostnames injects regex-escaped hostname=~"..." into PromQL
+        $capturedErrorPromql = '';
+        VictoriaMetricsAnalytics::setQueryRunner(static function (string $promql) use (&$capturedErrorPromql): array {
+            $capturedErrorPromql = $promql;
+
+            return [
+                ['metric' => ['hostname' => 'core01.dc1', 'ifName' => 'et-0/0/0'], 'value' => 15.0],
+            ];
+        });
+        $rows = VictoriaMetricsAnalytics::errorHotspots('24h', 10, ['core01.dc1']);
+        $this->assertCount(1, $rows);
+        $this->assertStringContainsString('hostname=~"core01\\\\.dc1"', $capturedErrorPromql);
+        $this->assertStringContainsString('ports_ifInErrors_rate', $capturedErrorPromql);
+        // `> 0` must appear inside each `or` branch (at least 3 times)
+        $this->assertGreaterThanOrEqual(3, substr_count($capturedErrorPromql, '> 0'));
+    }
 }

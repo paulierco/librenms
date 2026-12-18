@@ -8,6 +8,7 @@ use App\Console\LnmsCommand;
 use App\Facades\LibrenmsConfig;
 use LibreNMS\FastPoller\Config;
 use LibreNMS\FastPoller\FastPollerRunner;
+use LibreNMS\Util\VictoriaMetricsAnalytics;
 use Symfony\Component\Console\Input\InputOption;
 
 class FastPollerRun extends LnmsCommand
@@ -71,8 +72,8 @@ class FastPollerRun extends LnmsCommand
         bool $dryRun,
         bool $redactSecrets = false,
     ): string {
-        $dbHost = (string) config('database.connections.mysql.host', '127.0.0.1');
-        if ($dbHost === 'localhost' || $dbHost === '') {
+        $dbHost = trim((string) config('database.connections.mysql.host', '127.0.0.1'));
+        if ($dbHost === '') {
             $dbHost = '127.0.0.1';
         }
         $dbHostFmt = str_contains($dbHost, ':') && ! str_starts_with($dbHost, '[') ? "[{$dbHost}]" : $dbHost;
@@ -94,13 +95,14 @@ class FastPollerRun extends LnmsCommand
         $appKey = $redactSecrets ? '***' : (string) config('app.key', '');
 
         $redisUrlCfg = trim((string) config('database.redis.default.url', ''));
+        $redisUnixSocket = '';
         if ($redisUrlCfg !== '') {
             $parsedRedis = parse_url($redisUrlCfg) ?: [];
             $redisScheme = strtolower((string) ($parsedRedis['scheme'] ?? 'redis'));
             $redisHost = trim((string) ($parsedRedis['host'] ?? ''), '[]');
             $redisPort = (int) ($parsedRedis['port'] ?? 6379);
-            $redisUser = isset($parsedRedis['user']) ? urldecode((string) $parsedRedis['user']) : '';
-            $redisPass = isset($parsedRedis['pass']) ? urldecode((string) $parsedRedis['pass']) : '';
+            $redisUser = isset($parsedRedis['user']) ? rawurldecode((string) $parsedRedis['user']) : '';
+            $redisPass = isset($parsedRedis['pass']) ? rawurldecode((string) $parsedRedis['pass']) : '';
             $redisDb = isset($parsedRedis['path']) ? (int) ltrim($parsedRedis['path'], '/') : 0;
         } else {
             $rawScheme = strtolower((string) config('database.redis.default.scheme', 'tcp'));
@@ -110,6 +112,9 @@ class FastPollerRun extends LnmsCommand
             $redisUser = (string) config('database.redis.default.username', '');
             $redisPass = (string) config('database.redis.default.password', '');
             $redisDb = (int) config('database.redis.default.database', 0);
+            if ($rawScheme === 'unix' || str_starts_with($redisHost, '/')) {
+                $redisUnixSocket = $redisHost;
+            }
         }
         $redisEnabled = $redisHost !== '';
         $redisHostFmt = str_contains($redisHost, ':') ? "[{$redisHost}]" : $redisHost;
@@ -118,9 +123,18 @@ class FastPollerRun extends LnmsCommand
         $redisAuth = $hasRedisPass
             ? ($hasRedisUser ? rawurlencode($redisUser) : '') . ':' . ($redactSecrets ? '***' : rawurlencode($redisPass)) . '@'
             : '';
-        $redisUrl = $redisEnabled
-            ? sprintf('%s://%s%s:%d/%d', $redisScheme, $redisAuth, $redisHostFmt, $redisPort, $redisDb)
-            : 'redis://127.0.0.1:6379/0';
+        if ($redisEnabled && $redisUnixSocket !== '') {
+            $redisUrl = sprintf(
+                'unix://%s%s?db=%d',
+                $redisAuth,
+                $redisUnixSocket,
+                $redisDb
+            );
+        } elseif ($redisEnabled) {
+            $redisUrl = sprintf('%s://%s%s:%d/%d', $redisScheme, $redisAuth, $redisHostFmt, $redisPort, $redisDb);
+        } else {
+            $redisUrl = 'redis://127.0.0.1:6379/0';
+        }
 
         $redisPrefix = trim((string) LibrenmsConfig::get('fast_poller.redis_prefix', 'librenms:fastpoller'), ':');
         $staleSeconds = max(30, (int) LibrenmsConfig::get('fast_poller.stale_seconds', 180));
@@ -137,13 +151,13 @@ class FastPollerRun extends LnmsCommand
         $rrdDir = (string) LibrenmsConfig::get('rrd_dir', base_path('rrd'));
 
         $vmEnabled = (bool) LibrenmsConfig::get('victoriametrics.enable', false);
-        $vmUrl = rtrim((string) LibrenmsConfig::get('victoriametrics.url', 'http://127.0.0.1:8428'), '/') . '/api/v2/write?precision=s';
+        $vmUrl = VictoriaMetricsAnalytics::resolveBaseUrl() . '/api/v2/write?precision=s';
         $vmToken = $redactSecrets && (string) LibrenmsConfig::get('victoriametrics.token', '') !== ''
             ? '***'
             : (string) LibrenmsConfig::get('victoriametrics.token', '');
 
-        // Do not publish Redis skip markers when no time-series sink (rrdcached or VictoriaMetrics) is active
-        if (! $rrdcachedEnabled && ! $vmEnabled) {
+        // Do not publish Redis skip markers when no time-series sink is active OR when local RRD is enabled without rrdcached
+        if ((! $rrdcachedEnabled && ! $vmEnabled) || ($rrdEnabled && ! $rrdcachedEnabled)) {
             $redisEnabled = false;
         }
 

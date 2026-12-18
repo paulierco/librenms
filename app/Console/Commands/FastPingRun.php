@@ -14,11 +14,15 @@ use Illuminate\Support\Facades\Redis;
 use LibreNMS\Enum\AddressFamily;
 use LibreNMS\Polling\AsyncIcmpPinger;
 use LibreNMS\Polling\Method\Methods\IcmpPollingMethod;
+use LibreNMS\Util\VictoriaMetricsAnalytics;
 use Symfony\Component\Console\Input\InputOption;
 
 class FastPingRun extends LnmsCommand
 {
     private const int DNS_CACHE_TTL_SEC = 300;
+    private const int DNS_NEGATIVE_CACHE_TTL_SEC = 300;
+    private const int DNS_CACHE_JITTER_SEC = 120;
+    private const int MAX_DNS_LOOKUPS_PER_SWEEP = 50;
     private const int VM_WRITE_CHUNK = 5000;
     private const int REDIS_PIPELINE_CHUNK = 500;
 
@@ -166,20 +170,27 @@ class FastPingRun extends LnmsCommand
             ->canPing()
             ->with('pollingMethods')
             ->when($pollerGroups !== [], static fn (Builder $query): Builder => $query->whereIn('poller_group', $pollerGroups))
-            ->select(['device_id', 'hostname', 'overwrite_ip', 'ip', 'transport'])
+            ->select(['device_id', 'hostname', 'overwrite_ip', 'ip'])
             ->get();
 
         $icmpMethod = new IcmpPollingMethod();
         $now = microtime(true);
+        $dnsLookupsThisSweep = 0;
         $targets = [];
 
         foreach ($devices as $device) {
-            $rawTarget = trim((string) ($device->overwrite_ip ?: $device->ip ?: $device->hostname), " \t\n\r\0\x0B[]");
-            if ($rawTarget === '') {
+            $primaryTarget = trim($device->pollerTarget(), " \t\n\r\0\x0B[]");
+            $fallbackIp = trim((string) ($device->ip ?? ''), " \t\n\r\0\x0B[]");
+            if ($primaryTarget === '' && $fallbackIp === '') {
                 continue;
             }
             $family = $icmpMethod->resolveAddressFamily($device);
-            $ip = self::resolveTargetIp($rawTarget, $family, $now);
+            $ip = $primaryTarget !== ''
+                ? self::resolveTargetIp($primaryTarget, $family, $now, $dnsLookupsThisSweep)
+                : '';
+            if ($ip === '' && $fallbackIp !== '' && $fallbackIp !== $primaryTarget) {
+                $ip = self::resolveTargetIp($fallbackIp, $family, $now, $dnsLookupsThisSweep);
+            }
             if ($ip === '') {
                 continue;
             }
@@ -193,7 +204,7 @@ class FastPingRun extends LnmsCommand
         return $targets;
     }
 
-    private static function resolveTargetIp(string $rawTarget, ?AddressFamily $family, float $now): string
+    private static function resolveTargetIp(string $rawTarget, ?AddressFamily $family, float $now, int &$dnsLookupsThisSweep): string
     {
         if (filter_var($rawTarget, FILTER_VALIDATE_IP) !== false) {
             if ($family === AddressFamily::IPv4 && filter_var($rawTarget, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false) {
@@ -210,6 +221,12 @@ class FastPingRun extends LnmsCommand
         if (isset(self::$dnsCache[$cacheKey]) && self::$dnsCache[$cacheKey]['expires'] > $now) {
             return self::$dnsCache[$cacheKey]['ip'];
         }
+
+        // Bound synchronous DNS refreshes per sweep to prevent sweep stalls on large/unhealthy fleets
+        if ($dnsLookupsThisSweep >= self::MAX_DNS_LOOKUPS_PER_SWEEP) {
+            return self::$dnsCache[$cacheKey]['ip'] ?? '';
+        }
+        $dnsLookupsThisSweep++;
 
         $ip = '';
         if ($family === AddressFamily::IPv6) {
@@ -231,9 +248,10 @@ class FastPingRun extends LnmsCommand
         if (count(self::$dnsCache) > 50_000) {
             self::$dnsCache = [];
         }
+        $baseTtl = $ip !== '' ? self::DNS_CACHE_TTL_SEC : self::DNS_NEGATIVE_CACHE_TTL_SEC;
         self::$dnsCache[$cacheKey] = [
             'ip' => $ip,
-            'expires' => $now + ($ip !== '' ? self::DNS_CACHE_TTL_SEC : 30.0),
+            'expires' => $now + $baseTtl + random_int(0, self::DNS_CACHE_JITTER_SEC),
         ];
 
         return $ip;
@@ -241,31 +259,9 @@ class FastPingRun extends LnmsCommand
 
     public static function resolveVictoriaMetricsWriteUrl(): string
     {
-        $configuredUrl = trim((string) LibrenmsConfig::get('victoriametrics.url', ''));
-        $host = trim((string) LibrenmsConfig::get('victoriametrics.host', ''));
+        $base = VictoriaMetricsAnalytics::resolveBaseUrl();
 
-        if ($configuredUrl !== '' && ($configuredUrl !== 'http://127.0.0.1:8428' || $host === '')) {
-            if (! str_starts_with($configuredUrl, 'http://') && ! str_starts_with($configuredUrl, 'https://')) {
-                $configuredUrl = 'http://' . $configuredUrl;
-            }
-
-            return rtrim($configuredUrl, '/') . '/write?precision=s';
-        }
-
-        if ($host === '') {
-            return '';
-        }
-        $port = (int) LibrenmsConfig::get('victoriametrics.port', 8428);
-        $scheme = str_starts_with($host, 'http://') || str_starts_with($host, 'https://') ? '' : 'http://';
-        if ($scheme !== '' && filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false) {
-            return "http://[{$host}]:{$port}/write?precision=s";
-        }
-        $base = rtrim($scheme . $host, '/');
-        if ($scheme !== '' && ! str_contains($host, ':')) {
-            $base .= ':' . $port;
-        }
-
-        return $base . '/write?precision=s';
+        return $base !== '' ? $base . '/write?precision=s' : '';
     }
 
     /**
@@ -323,18 +319,33 @@ class FastPingRun extends LnmsCommand
 
             foreach (array_chunk($updates, self::REDIS_PIPELINE_CHUNK) as $chunk) {
                 if (is_object($rawClient) && method_exists($rawClient, 'pipeline') && method_exists($rawClient, 'executeRaw')) {
-                    // Predis pipelined raw commands (bypasses Laravel REDIS_PREFIX)
-                    $rawClient->pipeline(static function ($pipe) use ($chunk, $redisTtl): void {
+                    $isPredisCluster = method_exists($rawClient, 'getConnection')
+                        && interface_exists(\Predis\Connection\Cluster\ClusterInterface::class)
+                        && $rawClient->getConnection() instanceof \Predis\Connection\Cluster\ClusterInterface;
+                    if (! $isPredisCluster && class_exists(\Predis\Command\RawCommand::class)) {
+                        // Predis pipelined RawCommand (bypasses Laravel REDIS_PREFIX; Pipeline has no executeRaw())
+                        $rawClient->pipeline(static function ($pipe) use ($chunk, $redisTtl): void {
+                            foreach ($chunk as $item) {
+                                $hsetArgs = [$item['key']];
+                                foreach ($item['fields'] as $f => $v) {
+                                    $hsetArgs[] = $f;
+                                    $hsetArgs[] = $v;
+                                }
+                                $pipe->executeCommand(new \Predis\Command\RawCommand('HSET', $hsetArgs));
+                                $pipe->executeCommand(new \Predis\Command\RawCommand('EXPIRE', [$item['key'], (string) $redisTtl]));
+                            }
+                        });
+                    } else {
                         foreach ($chunk as $item) {
                             $hsetArgs = ['HSET', $item['key']];
                             foreach ($item['fields'] as $f => $v) {
                                 $hsetArgs[] = $f;
                                 $hsetArgs[] = $v;
                             }
-                            $pipe->executeRaw($hsetArgs);
-                            $pipe->executeRaw(['EXPIRE', $item['key'], (string) $redisTtl]);
+                            $rawClient->executeRaw($hsetArgs);
+                            $rawClient->executeRaw(['EXPIRE', $item['key'], (string) $redisTtl]);
                         }
-                    });
+                    }
                 } elseif ($rawClient instanceof \Redis) {
                     // PhpRedis pipelined write with OPT_PREFIX temporarily cleared
                     $origPrefix = $rawClient->getOption(\Redis::OPT_PREFIX);

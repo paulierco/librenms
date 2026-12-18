@@ -131,5 +131,12 @@ final class ModuleThrottleTest extends TestCase
         ModuleThrottle::triggerDeviceRefresh(12, 1000);
         ModuleThrottle::recordPolled(12, 'vlans', 1000);
         $this->assertTrue(ModuleThrottle::shouldSkip(12, 'vlans', false, 1300));
+
+        // Default inventory modules do not register device_graphs rows and must not block stale graph pruning
+        foreach (array_keys(ModuleThrottle::DEFAULT_INTERVALS) as $invMod) {
+            $this->assertFalse(ModuleThrottle::producesGraphs($invMod));
+        }
+        $this->assertTrue(ModuleThrottle::producesGraphs('applications'));
+        $this->assertTrue(ModuleThrottle::producesGraphs('sensors'));
     }
 }

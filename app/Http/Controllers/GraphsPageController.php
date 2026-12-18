@@ -63,7 +63,7 @@ class GraphsPageController extends Controller
             }
         }
 
-        $backendParam = $request->query('backend');
+        $backendParam = $request->input('backend');
         if (is_string($backendParam) && in_array($backendParam, ['auto', 'victoriametrics', 'rrd'], true)) {
             $dataVars['backend'] = $backendParam;
         } else {

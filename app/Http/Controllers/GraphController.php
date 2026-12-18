@@ -9,6 +9,7 @@ use LibreNMS\Exceptions\GraphException;
 use LibreNMS\Util\Debug;
 use LibreNMS\Util\Graph;
 use LibreNMS\Util\Url;
+use LibreNMS\Util\VictoriaMetricsGraph;
 
 class GraphController extends Controller
 {
@@ -23,9 +24,20 @@ class GraphController extends Controller
         }
 
         $graphRequest = app(GraphImageRequest::class);
+        $reqBackend = $graphRequest->input('backend');
+        $backendOverride = is_string($reqBackend) && in_array($reqBackend, ['auto', 'victoriametrics', 'rrd'], true)
+            ? $reqBackend
+            : null;
+        $backendHeader = 'rrd';
 
         try {
-            $image = $graphRequest->graph()->render();
+            $vmImage = VictoriaMetricsGraph::tryRender($graphRequest->graphParams(), $backendOverride);
+            if ($vmImage instanceof \App\Data\Graphing\GraphImage) {
+                $image = $vmImage;
+                $backendHeader = 'victoriametrics';
+            } else {
+                $image = $graphRequest->graph()->render();
+            }
             $status = 200;
         } catch (GraphException $graphException) {
             if (Debug::isEnabled()) {
@@ -42,6 +54,9 @@ class GraphController extends Controller
 
         $data = $graphRequest->input('output') == 'base64' ? $image->base64() : $image->data;
 
-        return response($data, $status, ['Content-type' => $image->mediaType()]);
+        return response($data, $status, [
+            'Content-type' => $image->mediaType(),
+            'X-Graph-Backend' => $backendHeader,
+        ]);
     }
 }
