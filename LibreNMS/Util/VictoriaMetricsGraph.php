@@ -518,6 +518,9 @@ class VictoriaMetricsGraph
             $maxV = 100.0;
         } elseif ($minV >= 0.0) {
             $minV = 0.0;
+            if ($maxV > 0.0) {
+                $maxV *= 1.15;
+            }
         }
         if ($maxV <= $minV) {
             $pad = max(1.0, abs($minV) * 0.1);
@@ -525,6 +528,7 @@ class VictoriaMetricsGraph
         }
         $spanV = $maxV - $minV;
         $spanT = ($maxT > $minT) ? ($maxT - $minT) : 1.0;
+        $fillArea = in_array($unit, ['%', 'bps', 'err/s', 's', 'ms'], true);
 
         $compact = $w < 224 || $h < 90;
         $padL = $compact ? 4 : 58;
@@ -589,10 +593,12 @@ class VictoriaMetricsGraph
                 $svg .= "<circle cx=\"{$coords[0][0]}\" cy=\"{$coords[0][1]}\" r=\"2.5\" fill=\"{$escColor}\"/>";
             } elseif ($coords !== []) {
                 $poly = implode(' ', array_map(static fn (array $p): string => $p[0] . ',' . $p[1], $coords));
-                $firstX = $coords[0][0];
-                $lastX = $coords[count($coords) - 1][0];
-                $areaPoly = "{$firstX},{$baseY} {$poly} {$lastX},{$baseY}";
-                $svg .= "<polygon fill=\"{$escColor}\" fill-opacity=\"0.22\" points=\"{$areaPoly}\"/>";
+                if ($fillArea) {
+                    $firstX = $coords[0][0];
+                    $lastX = $coords[count($coords) - 1][0];
+                    $areaPoly = "{$firstX},{$baseY} {$poly} {$lastX},{$baseY}";
+                    $svg .= "<polygon fill=\"{$escColor}\" fill-opacity=\"0.22\" points=\"{$areaPoly}\"/>";
+                }
                 $svg .= "<polyline fill=\"none\" stroke=\"{$escColor}\" stroke-width=\"" . ($compact ? '1.4' : '1.8') . "\" points=\"{$poly}\"/>";
             }
         }
