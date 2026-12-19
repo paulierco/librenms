@@ -453,7 +453,9 @@ final class PackagesTest extends InMemoryDbTestCase
             LibrenmsConfig::set('poller_module_throttle.enable', true);
             LibrenmsConfig::set('poller_module_throttle.intervals', ['packages' => 3600]);
             ModuleThrottle::setTestHooks(
-                static fn (string $k, string $f): mixed => $store[$k][$f] ?? null,
+                static function (string $k, string $f) use (&$store): mixed {
+                    return $store[$k][$f] ?? null;
+                },
                 static function (string $k, string $f, string $v) use (&$store): void {
                     $store[$k][$f] = $v;
                 },
@@ -551,7 +553,9 @@ final class PackagesTest extends InMemoryDbTestCase
             LibrenmsConfig::set('poller_module_throttle.enable', true);
             LibrenmsConfig::set('poller_module_throttle.intervals', ['packages' => 3600]);
             ModuleThrottle::setTestHooks(
-                static fn (string $k, string $f): mixed => $store[$k][$f] ?? null,
+                static function (string $k, string $f) use (&$store): mixed {
+                    return $store[$k][$f] ?? null;
+                },
                 static function (string $k, string $f, string $v) use (&$store): void {
                     $store[$k][$f] = $v;
                 },
