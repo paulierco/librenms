@@ -167,11 +167,6 @@ class FastPingRun extends LnmsCommand
         return self::SUCCESS;
     }
 
-    private function isRunning(): bool
-    {
-        return $this->running;
-    }
-
     public static function resetDnsState(): void
     {
         self::$dnsCache = [];
