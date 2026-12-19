@@ -74,12 +74,27 @@ readonly class NetSnmp implements SnmpBackendInterface, SnmpTranslatorInterface
             return Str::start($oid, '.');
         }
 
-        $cmd = [
-            $this->binaries->path('snmptranslate'),
-            '-M', implode(':', $options->mibDirs ?: [LibrenmsConfig::get('mib_dir')]),
-            '-m', implode(':', $options->mibs),
-            $options->oidFormat == SnmpOidOutput::Numeric ? '-On' : ($options->oidFormat == SnmpOidOutput::Module ? '-OS' : '-Os'),
-        ];
+        $cmd = [$this->binaries->path('snmptranslate')];
+
+        if ($options->noMibs) {
+            array_push($cmd, '-M', '', '-m', '');
+        } elseif ($options->mibs !== []) {
+            array_push(
+                $cmd,
+                '-M', implode(':', $options->mibDirs ?: [LibrenmsConfig::get('mib_dir')]),
+                '-m', implode(':', $options->mibs),
+            );
+        } elseif ($options->mibDirs !== []) {
+            array_push(
+                $cmd,
+                '-M', implode(':', $options->mibDirs),
+                '-m', '',
+            );
+        } elseif ($oidObj->isNumeric()) {
+            array_push($cmd, '-M', '', '-m', '');
+        }
+
+        $cmd[] = $options->oidFormat == SnmpOidOutput::Numeric ? '-On' : ($options->oidFormat == SnmpOidOutput::Module ? '-OS' : '-Os');
 
         if (! $oidObj->hasMib() && ! $oidObj->hasNumericRoot()) {
             $cmd[] = '-IR';

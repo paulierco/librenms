@@ -29,6 +29,7 @@ use LibreNMS\Enum\ProcessType;
 use LibreNMS\Enum\Severity;
 use LibreNMS\Interfaces\SupportsSubmodules;
 use LibreNMS\OS;
+use LibreNMS\Polling\ModuleThrottle;
 use LibreNMS\Polling\PerDeviceMethodResults;
 use LibreNMS\RRD\RrdDefinition;
 use LibreNMS\RRD\RrdPath;
@@ -113,7 +114,7 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
         // check and save status
         app(CheckDeviceAvailability::class)->execute($methodResults, true);
 
-        $this->pollModules();
+        $anyGraphModuleThrottled = $this->pollModules();
         $methodResults->saveCheckedMethods();
 
         $measurement->end();
@@ -128,7 +129,8 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
                 $this->os->enableGraph('ping_perf');
             }
 
-            $this->os->persistGraphs($this->device->status); // save graphs but don't delete any if device is down
+            // Do not prune existing device graphs when the device is down or a graph-producing module was throttled
+            $this->os->persistGraphs($this->device->status && ! $anyGraphModuleThrottled);
             Log::info(sprintf("Enabled graphs (%s): %s\n\n",
                 $this->device->graphs->count(),
                 $this->device->graphs->pluck('graph')->implode(' ')
@@ -170,8 +172,10 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
         return DispatchPollingWork::downRetryBackoff();
     }
 
-    private function pollModules(): void
+    private function pollModules(): bool
     {
+        $anyThrottled = false;
+
         // update $device array status
         $this->deviceArray['status'] = $this->device->status;
         $this->deviceArray['status_reason'] = $this->device->status_reason;
@@ -193,6 +197,14 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
                 $instance = Module::fromName($module);
                 $should_poll = $module_status->isEnabled() && $instance->shouldPoll($this->os);
 
+                if ($should_poll && ModuleThrottle::shouldSkip($this->device->device_id, $module, $module_status->manual !== null)) {
+                    Log::info("#### Skipping throttled poller module $module (within configured interval) ####\n");
+                    $should_poll = false;
+                    if (ModuleThrottle::producesGraphs($module)) {
+                        $anyThrottled = true;
+                    }
+                }
+
                 if ($should_poll) {
                     PollingModule::dispatch($this->device, $module);
                     Log::info("#### Load poller module $module ####\n");
@@ -202,7 +214,17 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
                         $instance->setSubmodules($module_status->submodules);
                     }
 
+                    $prevUptime = $module === 'core' ? (int) ($this->device->uptime ?? 0) : null;
+                    $moduleStartedAt = microtime(true);
                     $instance->poll($this->os, $datastore);
+                    $refreshCompleted = ! ($instance instanceof \LibreNMS\Modules\Packages) || $instance->lastRefreshCompleted();
+                    if ($this->device->status && $refreshCompleted) {
+                        ModuleThrottle::recordPolled($this->device->device_id, $module, $moduleStartedAt);
+                    }
+
+                    if ($prevUptime !== null && $prevUptime > 0 && (int) ($this->device->uptime ?? 0) > 0 && (int) $this->device->uptime < $prevUptime) {
+                        ModuleThrottle::triggerDeviceRefresh($this->device->device_id);
+                    }
                 }
             } catch (Throwable $e) {
                 // Re-throw exception if we're in running tests
@@ -224,6 +246,8 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
                 ModulePolled::dispatch($this->device, $module);
             }
         }
+
+        return $anyThrottled;
     }
 
     private function initRrdDirectory(): void

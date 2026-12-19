@@ -204,6 +204,7 @@ nav:
       - RRDCached: Extensions/RRDCached.md
       - RRDTune: Extensions/RRDTune.md
       - Scaling LibreNMS: Extensions/Distributed-Poller.md
+      - Zero-MIB Numeric Polling: Extensions/Zero-MIB-Polling.md
       - SNMP Proxy: Extensions/SNMP-Proxy.md
       - SNMP Trap Handler: Extensions/SNMP-Trap-Handler.md
       - Sub-directory Support: Extensions/Sub-Directory.md

@@ -90,6 +90,7 @@ return [
             'snmp' => ['name' => 'SNMP'],
             'dispatcherservice' => ['name' => 'Dispatcher Service'],
             'poller_modules' => ['name' => 'Poller Modules'],
+            'poller_module_throttle' => ['name' => 'Module Throttling'],
             'ports' => ['name' => 'Ports Poller Module'],
         ],
         'system' => [
@@ -1752,6 +1753,25 @@ return [
         'ping' => [
             'description' => 'Path to ping',
         ],
+        'poller_module_throttle' => [
+            'enable' => [
+                'description' => 'Enable tiered per-module poller intervals',
+                'help' => 'Skip slow-changing poller modules (such as vlans, stp, arp-table, entity-physical) until their configured interval elapses, while automatically un-throttling all modules on device reboot.',
+            ],
+            'redis_prefix' => [
+                'description' => 'Module throttle Redis key prefix',
+                'help' => 'Redis key prefix used to store per-device module last-polled timestamps.',
+            ],
+            'intervals' => [
+                'vlans' => ['description' => 'VLANs poll interval'],
+                'stp' => ['description' => 'STP poll interval'],
+                'arp-table' => ['description' => 'ARP table poll interval'],
+                'fdb-table' => ['description' => 'FDB table poll interval'],
+                'entity-physical' => ['description' => 'Entity Physical poll interval', 'help' => 'Discovery-only on stock LibreNMS (EntityPhysical::poll() is a no-op); reserved for installs with custom polling hooks.'],
+                'entity-state' => ['description' => 'Entity State poll interval'],
+                'packages' => ['description' => 'Packages poll interval'],
+            ],
+        ],
         'poller_modules' => [
             'unix-agent' => [
                 'description' => 'Unix Agent',
@@ -2370,6 +2390,10 @@ return [
             'backend' => [
                 'description' => 'SNMP polling backend',
                 'help' => 'Net-Snmp runs external snmp* commands.  Php-Snmp uses the php-snmp module starting from php 8.6 for improved performance.',
+            ],
+            'zero_mib_numeric' => [
+                'description' => 'Zero-MIB numeric OID polling in hot paths',
+                'help' => 'Query ports, processors, mempools, and sensors using static numeric OIDs with -m "" -On to skip Net-SNMP text MIB parsing on every subprocess call.',
             ],
             'transports' => [
                 'description' => 'Transport (priority)',
