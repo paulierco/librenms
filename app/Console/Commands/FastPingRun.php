@@ -148,13 +148,13 @@ class FastPingRun extends LnmsCommand
                 $this->line(sprintf('Swept %d devices (%d up) in %.3fs', count($results), $upCount, $elapsed));
             }
 
-            if ($runOnce || ! $this->isRunning()) {
+            if ($runOnce || ! $this->running) {
                 break;
             }
 
             $sleepUntil = $t0 + $interval;
             // @phpstan-ignore booleanAnd.leftAlwaysTrue (mutated asynchronously by POSIX signal handler)
-            while ($this->isRunning() && microtime(true) < $sleepUntil) {
+            while ($this->running && microtime(true) < $sleepUntil) {
                 $remUs = (int) min(100_000, max(10_000, ($sleepUntil - microtime(true)) * 1_000_000));
                 usleep($remUs);
             }
