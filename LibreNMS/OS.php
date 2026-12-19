@@ -693,6 +693,7 @@ class OS implements
         if (NumericSnmp::shouldUseZeroMib($oids)) {
             $options->mibs = [];
             $options->mibDirs = [];
+            $options->noMibs = true;
         }
 
         $data = \SnmpQuery::options($options)->get($oids)->throwIfConnectionError()->values();

@@ -584,8 +584,7 @@ final class NumericPortOids
                 ? (self::IANA_IF_TYPE_ENUM[(int) $trimmed] ?? $trimmed)
                 : $trimmed,
             'ifPhysAddress' => self::decodePhysAddress($trimmed),
-            'ifDescr', 'ifName' => trim(self::decodeTextString($trimmed, $hexStrings)),
-            'ifAlias' => self::decodeTextString($trimmed, $hexStrings),
+            'ifDescr', 'ifName', 'ifAlias' => trim(self::decodeTextString($trimmed, $hexStrings)),
             default => self::stripOuterQuotes($trimmed),
         };
     }

@@ -74,6 +74,7 @@ class Packages implements Module, RemovesMethodData
                 $packages = $os->dataSource($type, PackagesDiscovery::class)?->discoverPackages() ?? new Collection;
             } catch (DataSourceUnavailable $e) {
                 Log::warning("{$type->value}: {$e->getMessage()}");
+                $incomplete = true;
                 break;
             }
 

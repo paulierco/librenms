@@ -320,6 +320,7 @@ trait HostResources
     public function discoverPackages(): Collection
     {
         $response = SnmpQuery::walk('HOST-RESOURCES-MIB::hrSWInstalledTable');
+        $response->throwIfConnectionError();
 
         if (! $response->isValid()) {
             return new Collection;

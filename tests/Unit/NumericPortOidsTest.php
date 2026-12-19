@@ -4,10 +4,13 @@ declare(strict_types=1);
 
 namespace LibreNMS\Tests\Unit;
 
+use App\Facades\DeviceCache;
 use App\Facades\LibrenmsConfig;
 use App\Models\Device;
 use App\Models\DevicePollingMethod;
+use App\Models\Port;
 use App\Models\Secret;
+use App\Models\Sensor;
 use Illuminate\Database\Eloquent\Collection;
 use LibreNMS\Data\Source\Snmp\NetSnmpOptions;
 use LibreNMS\Data\Source\Snmp\SnmpBackendInterface;
@@ -18,11 +21,13 @@ use LibreNMS\Enum\PollingMethodType;
 use LibreNMS\Enum\SecretType;
 use LibreNMS\Enum\SnmpOidOutput;
 use LibreNMS\Enum\SnmpStringOutput;
+use LibreNMS\OS;
 use LibreNMS\Polling\Method\Config\SnmpConfig;
 use LibreNMS\Polling\Method\Methods\SnmpPollingMethod;
 use LibreNMS\Polling\NumericPortOids;
 use LibreNMS\Polling\NumericSnmp;
 use LibreNMS\Polling\Secrets\Data\SnmpCommunitySecretData;
+use LibreNMS\Ports\PortFilter;
 use LibreNMS\Tests\TestCase;
 use LibreNMS\Util\Mac;
 
@@ -295,5 +300,170 @@ final class NumericPortOidsTest extends TestCase
         $this->assertNotFalse($zIdx);
         $this->assertSame('', $zeroCmd[$zIdx + 1]);
         $this->assertSame('', $zeroCmd[$zIdx + 3]);
+    }
+
+    public function testPaddedHexIfAliasIsTrimmedForWalkAndSelectedGetPortFiltering(): void
+    {
+        $device = $this->makeDeviceWithSnmpConfig();
+        $device->os = 'generic';
+
+        $activePort = new Port([
+            'device_id' => $device->device_id,
+            'ifIndex' => 1,
+            'ifName' => 'Gi1/0/1',
+            'ifDescr' => 'Gi1/0/1',
+            'ifAlias' => 'KEEP',
+            'deleted' => 0,
+        ]);
+        $activePort->port_id = 42;
+
+        try {
+            // Anchored include on ifAlias overrides ifName exclusion across two polls (walk + selected GET)
+            LibrenmsConfig::set('ports.exclude.ifName', ['Gi1/0/1']);
+            LibrenmsConfig::set('ports.include.ifAlias', ['/^KEEP$/']);
+            LibrenmsConfig::set('ports.exclude.ifAlias', []);
+            $includeFilter = new PortFilter($device->os);
+
+            foreach (['4B 45 45 50', '4B 45 45 50 20', '20 4B 45 45 50'] as $aliasHex) {
+                $mockBackend = $this->createStub(SnmpBackendInterface::class);
+                $mockBackend->method('walk')->willReturnCallback(
+                    static fn (string $target, string $oid): SnmpResponse => match ($oid) {
+                        '.1.3.6.1.2.1.2.2.1.2' => new SnmpResponse(['.1.3.6.1.2.1.2.2.1.2.1' => '47 69 31 2F 30 2F 31']),
+                        '.1.3.6.1.2.1.31.1.1.1.1' => new SnmpResponse(['.1.3.6.1.2.1.31.1.1.1.1.1' => '47 69 31 2F 30 2F 31']),
+                        '.1.3.6.1.2.1.31.1.1.1.18' => new SnmpResponse(['.1.3.6.1.2.1.31.1.1.1.18.1' => $aliasHex]),
+                        default => new SnmpResponse([]),
+                    }
+                );
+                $mockBackend->method('get')->willReturn(new SnmpResponse([
+                    '.1.3.6.1.2.1.2.2.1.2.1' => '47 69 31 2F 30 2F 31',
+                    '.1.3.6.1.2.1.31.1.1.1.1.1' => '47 69 31 2F 30 2F 31',
+                    '.1.3.6.1.2.1.31.1.1.1.18.1' => $aliasHex,
+                ]));
+                $this->app->instance(SnmpBackendInterface::class, $mockBackend);
+
+                $walkStats = NumericPortOids::walk($device, 'ifDescr', []);
+                $walkStats = NumericPortOids::walk($device, 'ifName', $walkStats);
+                $walkStats = NumericPortOids::walk($device, 'ifAlias', $walkStats);
+                $this->assertSame('KEEP', $walkStats[1]['ifAlias']);
+
+                $getStats = NumericPortOids::getMulti($device, ['ifDescr', 'ifName', 'ifAlias'], 1, []);
+                $this->assertSame('KEEP', $getStats[1]['ifAlias']);
+
+                $walkAccepted = $includeFilter->accepts($walkStats[1]);
+                $getAccepted = $includeFilter->accepts($getStats[1]);
+
+                // Active port keeps the same port_id and deleted = 0 across repeated polls
+                if (! $walkAccepted || ! $getAccepted) {
+                    $activePort->deleted = 1;
+                }
+
+                $this->assertTrue($walkAccepted);
+                $this->assertTrue($getAccepted);
+                $this->assertSame(42, $activePort->port_id);
+                $this->assertSame(0, $activePort->deleted);
+            }
+
+            // Exclusion-only anchored alias rule rejects padded aliases too
+            LibrenmsConfig::set('ports.exclude.ifName', []);
+            LibrenmsConfig::set('ports.include.ifAlias', []);
+            LibrenmsConfig::set('ports.exclude.ifAlias', ['/^IGNORE$/']);
+            $excludeFilter = new PortFilter($device->os);
+
+            foreach (['49 47 4E 4F 52 45', '49 47 4E 4F 52 45 20', '20 49 47 4E 4F 52 45'] as $aliasHex) {
+                $mockBackend = $this->createStub(SnmpBackendInterface::class);
+                $mockBackend->method('walk')->willReturnCallback(
+                    static fn (string $target, string $oid): SnmpResponse => match ($oid) {
+                        '.1.3.6.1.2.1.2.2.1.2' => new SnmpResponse(['.1.3.6.1.2.1.2.2.1.2.1' => '47 69 31 2F 30 2F 31']),
+                        '.1.3.6.1.2.1.31.1.1.1.1' => new SnmpResponse(['.1.3.6.1.2.1.31.1.1.1.1.1' => '47 69 31 2F 30 2F 31']),
+                        '.1.3.6.1.2.1.31.1.1.1.18' => new SnmpResponse(['.1.3.6.1.2.1.31.1.1.1.18.1' => $aliasHex]),
+                        default => new SnmpResponse([]),
+                    }
+                );
+                $mockBackend->method('get')->willReturn(new SnmpResponse([
+                    '.1.3.6.1.2.1.2.2.1.2.1' => '47 69 31 2F 30 2F 31',
+                    '.1.3.6.1.2.1.31.1.1.1.1.1' => '47 69 31 2F 30 2F 31',
+                    '.1.3.6.1.2.1.31.1.1.1.18.1' => $aliasHex,
+                ]));
+                $this->app->instance(SnmpBackendInterface::class, $mockBackend);
+
+                $walkStats = NumericPortOids::walk($device, 'ifDescr', []);
+                $walkStats = NumericPortOids::walk($device, 'ifName', $walkStats);
+                $walkStats = NumericPortOids::walk($device, 'ifAlias', $walkStats);
+                $this->assertSame('IGNORE', $walkStats[1]['ifAlias']);
+                $this->assertFalse($excludeFilter->accepts($walkStats[1]));
+
+                $getStats = NumericPortOids::getMulti($device, ['ifDescr', 'ifName', 'ifAlias'], 1, []);
+                $this->assertSame('IGNORE', $getStats[1]['ifAlias']);
+                $this->assertFalse($excludeFilter->accepts($getStats[1]));
+            }
+        } finally {
+            LibrenmsConfig::set('ports.exclude.ifName', []);
+            LibrenmsConfig::set('ports.include.ifAlias', []);
+            LibrenmsConfig::set('ports.exclude.ifAlias', []);
+        }
+    }
+
+    public function testPollSensorsSetsNoMibsFlagAndEmitsEmptyMibDirCliArgs(): void
+    {
+        /** @var SnmpQueryOptions|null $capturedOptions */
+        $capturedOptions = null;
+        /** @var string[] $capturedCli */
+        $capturedCli = [];
+
+        $mockBackend = $this->createStub(SnmpBackendInterface::class);
+        $mockBackend->method('get')->willReturnCallback(
+            static function (string $target, array $oids, SnmpConfig $config, SnmpQueryOptions $options) use (&$capturedOptions, &$capturedCli): SnmpResponse {
+                $capturedOptions = clone $options;
+                $capturedCli = new NetSnmpOptions()->buildCli('snmpget', $target, $oids, $config, $options);
+
+                return new SnmpResponse(['.1.3.6.1.4.1.9.9.13.1.3.1.3.1' => '42']);
+            }
+        );
+
+        $device = $this->makeDeviceWithSnmpConfig();
+        $device->os = 'generic';
+        $deviceArray = ['device_id' => $device->device_id, 'os' => 'generic'];
+        $os = OS::make($deviceArray);
+
+        $sensor = new Sensor([
+            'sensor_oid' => '.1.3.6.1.4.1.9.9.13.1.3.1.3.1',
+            'sensor_class' => 'temperature',
+        ]);
+        $sensor->sensor_id = 7;
+        /** @var Collection<int, Sensor> $sensors */
+        $sensors = new Collection([$sensor]);
+
+        try {
+            $this->app->instance(SnmpBackendInterface::class, $mockBackend);
+            DeviceCache::fake($device);
+            DeviceCache::setPrimary($device->device_id);
+            LibrenmsConfig::set('snmp.zero_mib_numeric', true);
+
+            $values = $os->pollSensors($sensors);
+
+            $this->assertSame([7 => '42'], $values);
+            $this->assertInstanceOf(SnmpQueryOptions::class, $capturedOptions);
+            $this->assertTrue($capturedOptions->noMibs);
+            $this->assertSame([], $capturedOptions->mibs);
+            $this->assertSame([], $capturedOptions->mibDirs);
+
+            $dirIdx = array_search('-M', $capturedCli, true);
+            $this->assertIsInt($dirIdx);
+            $this->assertSame('', $capturedCli[$dirIdx + 1]);
+            $mIdx = array_search('-m', $capturedCli, true);
+            $this->assertIsInt($mIdx);
+            $this->assertSame('', $capturedCli[$mIdx + 1]);
+        } finally {
+            DeviceCache::flush();
+            LibrenmsConfig::set('snmp.zero_mib_numeric', false);
+        }
+    }
+
+    public function testSnmpQueryOptionsPositionalAllowBulkParameterPreserved(): void
+    {
+        $options = new SnmpQueryOptions('', [], [], false);
+
+        $this->assertFalse($options->allowBulk);
+        $this->assertFalse($options->noMibs);
     }
 }
