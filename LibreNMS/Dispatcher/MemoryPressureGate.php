@@ -132,7 +132,7 @@ final class MemoryPressureGate
                         break;
                     }
                     $parent = dirname($currentRel);
-                    if ($parent === $currentRel || $parent === '.' || $parent === '\\') {
+                    if (in_array($parent, [$currentRel, '.', '\\'], true)) {
                         break;
                     }
                     $currentRel = $parent;
