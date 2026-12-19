@@ -401,7 +401,7 @@ final class FastPollerRunner
             return false;
         }
 
-        return ! ($writeBack && ! $hasTimeSeriesSink);
+        return ! $writeBack || $hasTimeSeriesSink;
     }
 
     /**
