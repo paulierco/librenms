@@ -9,7 +9,6 @@ use App\Facades\LibrenmsConfig;
 use App\Models\Device;
 use App\Models\PollerCluster;
 use Illuminate\Database\Eloquent\Builder;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Redis;
 use LibreNMS\Enum\AddressFamily;
 use LibreNMS\Polling\AsyncIcmpPinger;
@@ -25,7 +24,6 @@ class FastPingRun extends LnmsCommand
     private const int MAX_DNS_LOOKUPS_PER_SWEEP = 50;
     private const float MAX_DNS_WALL_TIME_SEC = 2.5;
     private const int DNS_CACHE_MAX_ENTRIES = 50_000;
-    private const int VM_WRITE_CHUNK = 5000;
     private const int REDIS_PIPELINE_CHUNK = 500;
 
     /** @var array<string, array{ip: string, expires: float}> */
@@ -57,9 +55,6 @@ class FastPingRun extends LnmsCommand
         $count = max(1, (int) ($this->option('count') ?? LibrenmsConfig::get('fast_ping.count', 3)));
         $timeoutMs = max(100, (int) ($this->option('timeout-ms') ?? LibrenmsConfig::get('fast_ping.timeout_ms', 1000)));
         $interRoundMs = max(0, (int) ($this->option('inter-round-ms') ?? LibrenmsConfig::get('fast_ping.inter_round_delay_ms', 50)));
-        $writeVm = (bool) LibrenmsConfig::get('fast_ping.write_victoriametrics', false) && (bool) LibrenmsConfig::get('victoriametrics.enable', false);
-        $vmWriteUrl = self::resolveVictoriaMetricsWriteUrl();
-        $vmToken = (string) LibrenmsConfig::get('victoriametrics.token', '');
         $runOnce = (bool) $this->option('once');
         $pollerGroups = self::resolvePollerGroups($this->option('poller-group'));
 
@@ -101,7 +96,6 @@ class FastPingRun extends LnmsCommand
                 $results = $pinger->sweep($targets, $count, $timeoutMs, $interRoundMs);
                 $upCount = 0;
                 $nowTs = time();
-                $vmLines = [];
                 /** @var list<array{key: string, fields: array<string, string>}> $redisUpdates */
                 $redisUpdates = [];
 
@@ -125,16 +119,9 @@ class FastPingRun extends LnmsCommand
                             'target' => $r['ip'],
                         ],
                     ];
-                    if ($writeVm) {
-                        $vmLines[] = AsyncIcmpPinger::formatVictoriaMetricsLine($r, $nowTs);
-                    }
                 }
 
                 $this->publishToRedis($redisUpdates, $redisTtl);
-
-                if ($writeVm && $vmLines !== [] && $vmWriteUrl !== '') {
-                    $this->publishToVictoriaMetrics($vmWriteUrl, $vmToken, $vmLines);
-                }
 
                 $elapsed = microtime(true) - $t0;
                 $this->line(sprintf('Swept %d devices (%d up) in %.3fs', count($results), $upCount, $elapsed));
@@ -464,13 +451,6 @@ class FastPingRun extends LnmsCommand
         }
     }
 
-    public static function resolveVictoriaMetricsWriteUrl(): string
-    {
-        $base = rtrim((string) LibrenmsConfig::get('victoriametrics.url', 'http://127.0.0.1:8428'), '/');
-
-        return $base !== '' ? $base . '/write?precision=s' : '';
-    }
-
     /**
      * @return list<int>
      */
@@ -586,38 +566,6 @@ class FastPingRun extends LnmsCommand
             }
         } catch (\Throwable $throwable) {
             $this->warn('Redis publish failed: ' . $throwable->getMessage());
-        }
-    }
-
-    /**
-     * @param  list<string>  $vmLines
-     */
-    private function publishToVictoriaMetrics(string $vmWriteUrl, string $vmToken, array $vmLines): void
-    {
-        $headers = ['Content-Type' => 'text/plain; charset=utf-8'];
-        if ($vmToken !== '') {
-            $headers['Authorization'] = 'Bearer ' . $vmToken;
-        }
-
-        foreach (array_chunk($vmLines, self::VM_WRITE_CHUNK) as $chunk) {
-            $payload = implode("\n", $chunk) . "\n";
-            $reqHeaders = $headers;
-            $gz = function_exists('gzencode') ? gzencode($payload, 1) : false;
-            if ($gz !== false) {
-                $reqHeaders['Content-Encoding'] = 'gzip';
-                $body = $gz;
-            } else {
-                $body = $payload;
-            }
-
-            try {
-                $resp = Http::timeout(5)->withHeaders($reqHeaders)->withBody($body, 'text/plain')->post($vmWriteUrl);
-                if ($resp->failed()) {
-                    $this->warn(sprintf('VictoriaMetrics SLA publish failed (HTTP %d)', $resp->status()));
-                }
-            } catch (\Throwable $throwable) {
-                $this->warn('VictoriaMetrics SLA publish failed: ' . $throwable->getMessage());
-            }
         }
     }
 }

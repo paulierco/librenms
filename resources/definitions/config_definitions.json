@@ -6057,13 +6057,6 @@
             "units": "ms",
             "order": 44
         },
-        "fast_ping.write_victoriametrics": {
-            "group": "poller",
-            "section": "ping",
-            "type": "boolean",
-            "default": false,
-            "order": 45
-        },
         "poller_modules.unix-agent": {
             "order": 420,
             "group": "poller",

@@ -322,33 +322,4 @@ final class AsyncIcmpPinger
 
         return $diffSum / ($n - 1);
     }
-
-    /**
-     * Format a single sweep result as an Influx/VictoriaMetrics line-protocol `icmp_sla` point.
-     *
-     * @param  array{device_id:int, hostname:string, ip:string, xmt:int, rcv:int, up:bool, min_ms:float, avg_ms:float, max_ms:float, jitter_ms:float, loss_pct:float}  $result
-     */
-    public static function formatVictoriaMetricsLine(array $result, int $timestamp): string
-    {
-        $cleanHost = trim(str_replace(["\r", "\n"], ' ', $result['hostname']));
-        $cleanIp = trim(str_replace(["\r", "\n"], ' ', $result['ip']));
-        $host = str_replace(['\\', ',', ' ', '='], ['\\\\', '\\,', '\\ ', '\\='], $cleanHost !== '' ? $cleanHost : '_blank_');
-        $ip = str_replace(['\\', ',', ' ', '='], ['\\\\', '\\,', '\\ ', '\\='], $cleanIp !== '' ? $cleanIp : '_blank_');
-
-        return sprintf(
-            'icmp_sla,hostname=%s,device_id=%d,target=%s up=%di,xmt=%di,rcv=%di,loss_pct=%.3f,rtt_min=%.3f,rtt_avg=%.3f,rtt_max=%.3f,jitter_ms=%.3f %d',
-            $host,
-            $result['device_id'],
-            $ip,
-            $result['up'] ? 1 : 0,
-            $result['xmt'],
-            $result['rcv'],
-            $result['loss_pct'],
-            $result['min_ms'],
-            $result['avg_ms'],
-            $result['max_ms'],
-            $result['jitter_ms'],
-            $timestamp
-        );
-    }
 }

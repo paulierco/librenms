@@ -1785,10 +1785,6 @@ return [
                 'description' => 'Fast Ping inter-probe burst spacing',
                 'help' => 'Delay in milliseconds between consecutive ICMP probes in each burst sweep for jitter and packet-loss measurement.',
             ],
-            'write_victoriametrics' => [
-                'description' => 'Write Fast Ping SLA metrics to VictoriaMetrics',
-                'help' => 'Push per-device RTT min/avg/max, jitter_ms, and loss_pct as icmp_sla series directly to VictoriaMetrics on every sweep.',
-            ],
         ],
         'poller_modules' => [
             'unix-agent' => [
