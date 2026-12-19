@@ -120,7 +120,7 @@ class Ports implements Module
             $portActivityObserved[] = [
                 'port_id' => (int) $port->port_id,
                 'device_id' => (int) $device->device_id,
-                'oper_status' => (string) ($port->ifOperStatus ?? 'unknown'),
+                'oper_status' => $port->ifOperStatus instanceof \BackedEnum ? (string) $port->ifOperStatus->value : (string) ($port->ifOperStatus ?? 'unknown'),
                 'has_traffic' => ((int) ($port->ifInOctets_delta ?? 0) > 0) || ((int) ($port->ifOutOctets_delta ?? 0) > 0),
             ];
         }
