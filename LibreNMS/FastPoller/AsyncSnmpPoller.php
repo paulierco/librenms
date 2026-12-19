@@ -1275,7 +1275,7 @@ final class AsyncSnmpPoller
     private static function safeRrdName(string $name): string
     {
         $sanitized = preg_replace('/[^a-zA-Z0-9,._\-]/', '_', $name);
-        if ($sanitized === null || $sanitized === '' || $sanitized === '.' || $sanitized === '..') {
+        if (in_array($sanitized, [null, '', '.', '..'], true)) {
             return '_';
         }
 
