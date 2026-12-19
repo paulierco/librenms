@@ -51,6 +51,7 @@ use LibreNMS\Ports\PortRecorder;
 use LibreNMS\Ports\PortSample;
 use LibreNMS\RRD\PortRrd;
 use LibreNMS\Traits\RequiresPollingMethod;
+use LibreNMS\Util\PortActivityTracker;
 
 class Ports implements Module
 {
@@ -113,8 +114,18 @@ class Ports implements Module
         foreach ($samples as $index => $sample) {
             $sample->ifSpeed = $this->portSpeed($device, $ports[$index]->ifName ?? '', $sample->ifSpeed);
         }
+        $portActivityObserved = [];
         foreach (new PortRecorder($device, $datastore)->record($ports, $samples, $time) as $port) {
             $this->tunePortRrd($device, $port);
+            $portActivityObserved[] = [
+                'port_id' => (int) $port->port_id,
+                'device_id' => (int) $device->device_id,
+                'oper_status' => $port->ifOperStatus instanceof \BackedEnum ? (string) $port->ifOperStatus->value : (string) ($port->ifOperStatus ?? 'unknown'),
+                'has_traffic' => ((int) ($port->ifInOctets_delta ?? 0) > 0) || ((int) ($port->ifOutOctets_delta ?? 0) > 0),
+            ];
+        }
+        if ($portActivityObserved !== []) {
+            PortActivityTracker::recordPortActivity((int) $device->device_id, $portActivityObserved);
         }
     }
 
