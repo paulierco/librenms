@@ -64,7 +64,9 @@ final class FastPingGateTest extends TestCase
                 'up' => '1',
                 'xmt' => '3',
                 'rcv' => '3',
+                'duplicates' => '2',
                 'loss_pct' => '0',
+                'target' => '192.0.2.51',
                 'min_ms' => '1.1',
                 'avg_ms' => '1.5',
                 'max_ms' => '2.2',
@@ -79,6 +81,7 @@ final class FastPingGateTest extends TestCase
         $this->assertSame(FpingExitCode::Success, $resp->exit_code);
         $this->assertSame(3, $resp->transmitted);
         $this->assertSame(3, $resp->received);
+        $this->assertSame(2, $resp->duplicates);
         $this->assertSame(0, $resp->loss);
         $this->assertSame(1.5, $resp->avg_latency);
         $this->assertFalse(FastPingGate::shouldSkipSnmpProbe($device, $now));
@@ -97,6 +100,7 @@ final class FastPingGateTest extends TestCase
             'xmt' => '3',
             'rcv' => '0',
             'loss_pct' => '100',
+            'target' => '192.0.2.52',
             'min_ms' => '0',
             'avg_ms' => '0',
             'max_ms' => '0',
@@ -114,6 +118,7 @@ final class FastPingGateTest extends TestCase
         $snmpConfig = SnmpConfig::make(new SnmpPollingMethod()->defaults($device), new SnmpCommunitySecretData('public'));
         $snmpResult = new SnmpPollingMethod($mockBackend)->probe($device, $snmpConfig);
         $this->assertFalse($snmpResult->isSuccess());
+        $this->assertTrue((bool) $snmpResult->stat('skipped'));
         $this->assertStringContainsString('fast-ping', (string) $snmpResult->errorMessage());
     }
 
@@ -243,6 +248,27 @@ final class FastPingGateTest extends TestCase
             'ts' => (string) ($now - 5),
         ]);
         $this->assertFalse(FastPingGate::shouldSkipSnmpProbe($device, $now));
+    }
+
+    public function testIncompleteOrInconsistentRedisHashReturnsNull(): void
+    {
+        LibrenmsConfig::set('fast_ping.enable', true);
+        LibrenmsConfig::set('fast_ping.stale_seconds', 45);
+        $now = 1_750_000_000;
+        $device = $this->makeDeviceWithIcmp(58, enabled: true, affectsAvailability: true);
+
+        $invalidHashes = [
+            ['up' => '0', 'ts' => (string) $now],
+            ['up' => '2', 'xmt' => '3', 'rcv' => '0', 'target' => '192.0.2.58', 'ts' => (string) $now],
+            ['up' => '1', 'xmt' => '3', 'rcv' => '0', 'target' => '192.0.2.58', 'ts' => (string) $now],
+            ['up' => '0', 'xmt' => '3', 'rcv' => '1', 'target' => '192.0.2.58', 'ts' => (string) $now],
+            ['up' => '0', 'xmt' => '0', 'rcv' => '0', 'target' => '192.0.2.58', 'ts' => (string) $now],
+            ['up' => '0', 'xmt' => '3', 'rcv' => '0', 'target' => 'not-an-ip', 'ts' => (string) $now],
+        ];
+        foreach ($invalidHashes as $hash) {
+            FastPingGate::setTestHashReader(fn (): array => $hash);
+            $this->assertNull(FastPingGate::readFpingResponse($device, $now));
+        }
     }
 
     private function makeDeviceWithIcmp(int $id, bool $enabled, bool $affectsAvailability): Device

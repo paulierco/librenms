@@ -96,7 +96,7 @@ final class SnmpPollingMethod extends PollingMethod
         assert($config instanceof SnmpConfig);
 
         if (FastPingGate::shouldSkipSnmpProbe($device)) {
-            return new ProbeResult(false, [], 'Skipped SNMP probe: fast-ping reports device DOWN');
+            return new ProbeResult(false, ['skipped' => true, 'skip_reason' => 'fast_ping_down'], 'Skipped SNMP probe: fast-ping reports device DOWN');
         }
 
         $backend = $this->backend ?? resolve(SnmpBackendInterface::class);

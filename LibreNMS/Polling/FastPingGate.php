@@ -54,7 +54,28 @@ final class FastPingGate
 
         $key = "{$prefix}:device:{$device->device_id}:icmp";
         $hash = self::readRawHash($key);
-        if ($hash === null || ! isset($hash['ts'], $hash['up']) || ! is_numeric($hash['ts'])) {
+        if ($hash === null || ! isset($hash['ts'], $hash['up'], $hash['target'], $hash['xmt'], $hash['rcv']) || ! is_numeric($hash['ts'])) {
+            return null;
+        }
+
+        // Reject non-binary status or invalid/incomplete counts so missing evidence never becomes a DOWN result
+        if (($hash['up'] !== '0' && $hash['up'] !== '1') || ! ctype_digit($hash['xmt']) || ! ctype_digit($hash['rcv'])) {
+            return null;
+        }
+
+        $targetIp = trim($hash['target'], " \t\n\r\0\x0B[]");
+        if ($targetIp === '' || filter_var($targetIp, FILTER_VALIDATE_IP) === false) {
+            return null;
+        }
+
+        $xmt = (int) $hash['xmt'];
+        $rcv = (int) $hash['rcv'];
+        if ($xmt < 1 || $rcv > $xmt) {
+            return null;
+        }
+
+        $isUp = $hash['up'] === '1';
+        if (($isUp && $rcv === 0) || (! $isUp && $rcv > 0)) {
             return null;
         }
 
@@ -63,21 +84,17 @@ final class FastPingGate
             return null;
         }
 
-        if (! self::matchesTargetAndFamily($device, $hash['target'] ?? null, $addressFamily)) {
+        if (! self::matchesTargetAndFamily($device, $targetIp, $addressFamily)) {
             return null;
         }
 
-        $isUp = $hash['up'] === '1';
-        $xmt = max(1, (int) ($hash['xmt'] ?? 1));
-        $rcv = max(0, min($xmt, (int) ($hash['rcv'] ?? ($isUp ? $xmt : 0))));
-        $loss = isset($hash['loss_pct']) && is_numeric($hash['loss_pct'])
-            ? max(0, min(100, (int) round((float) $hash['loss_pct'])))
-            : ($isUp ? 0 : 100);
-        // Never allow rounding (e.g. 1/201 replies = 99.5% -> 100) to mark a live host dead
+        // Derive loss deterministically from packet counts, preserving the high-loss live-host guard
+        $loss = (int) round((($xmt - $rcv) / $xmt) * 100.0);
         if ($isUp && $loss >= 100) {
             $loss = 99;
         }
 
+        $duplicates = isset($hash['duplicates']) && ctype_digit($hash['duplicates']) ? (int) $hash['duplicates'] : 0;
         $minMs = isset($hash['min_ms']) && is_numeric($hash['min_ms']) ? max(0.0, (float) $hash['min_ms']) : 0.0;
         $avgMs = isset($hash['avg_ms']) && is_numeric($hash['avg_ms']) ? max(0.0, (float) $hash['avg_ms']) : 0.0;
         $maxMs = isset($hash['max_ms']) && is_numeric($hash['max_ms']) ? max(0.0, (float) $hash['max_ms']) : 0.0;
@@ -89,7 +106,7 @@ final class FastPingGate
             min_latency: $minMs,
             max_latency: $maxMs,
             avg_latency: $avgMs,
-            duplicates: 0,
+            duplicates: $duplicates,
             exit_code: $isUp ? FpingExitCode::Success : FpingExitCode::Unreachable,
             host: $device->pollerTarget(),
         );

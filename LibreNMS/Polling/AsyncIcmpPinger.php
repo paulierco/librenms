@@ -138,14 +138,26 @@ final class AsyncIcmpPinger
         $sweepNonce = random_int(1, 0x7FFFFFFF);
         /** @var array<string, float> $sentAt */
         $sentAt = [];
+        /** @var array<string, true> $completedRounds */
+        $completedRounds = [];
+        /** @var array<int, int> $duplicates */
+        $duplicates = [];
+        /** @var array{v4: bool, v6: bool} $recvFailed */
+        $recvFailed = ['v4' => false, 'v6' => false];
         /** @var array<int, int> $sentPerDevice */
         $sentPerDevice = [];
-        /** @var array<int, list<float>> $rtts */
+        /** @var array<int, array<int, float>> $rtts */
         $rtts = [];
 
-        $drain = static function () use ($sock4, $isRaw4, $sock6, $isRaw6, $icmpId, $sweepNonce, &$sentAt, &$rtts): int {
+        $wouldBlockErrnos = array_values(array_filter([
+            defined('SOCKET_EAGAIN') ? SOCKET_EAGAIN : null,
+            defined('SOCKET_EWOULDBLOCK') ? SOCKET_EWOULDBLOCK : null,
+        ], static fn (?int $v): bool => $v !== null));
+        $eintrErrno = defined('SOCKET_EINTR') ? SOCKET_EINTR : null;
+
+        $drain = static function () use ($sock4, $isRaw4, $sock6, $isRaw6, $icmpId, $sweepNonce, $wouldBlockErrnos, $eintrErrno, &$sentAt, &$completedRounds, &$duplicates, &$recvFailed, &$rtts): int {
             $drained = 0;
-            foreach ([[$sock4, 0, $isRaw4, true], [$sock6, 129, $isRaw6, false]] as [$sock, $replyType, $isRaw, $hasIpHdr]) {
+            foreach ([['v4', $sock4, 0, $isRaw4, true], ['v6', $sock6, 129, $isRaw6, false]] as [$fam, $sock, $replyType, $isRaw, $hasIpHdr]) {
                 if (! $sock instanceof \Socket) {
                     continue;
                 }
@@ -154,7 +166,18 @@ final class AsyncIcmpPinger
                     $fromIp = '';
                     $fromPort = 0;
                     $n = @socket_recvfrom($sock, $buf, 2048, MSG_DONTWAIT, $fromIp, $fromPort);
-                    if ($n === false || $n <= 0) {
+                    if ($n === false) {
+                        $err = socket_last_error($sock);
+                        socket_clear_error($sock);
+                        if ($eintrErrno !== null && $err === $eintrErrno) {
+                            continue;
+                        }
+                        if ($err !== 0 && ! in_array($err, $wouldBlockErrnos, true)) {
+                            $recvFailed[$fam] = true;
+                        }
+                        break;
+                    }
+                    if ($n <= 0) {
                         break;
                     }
                     $drained++;
@@ -186,11 +209,15 @@ final class AsyncIcmpPinger
                         continue;
                     }
                     $did = (int) $unp['did'];
-                    $key = $did . ':' . $unp['round'];
+                    $rnd = (int) $unp['round'];
+                    $key = $did . ':' . $rnd;
                     if (isset($sentAt[$key])) {
                         $rttMs = (microtime(true) - $sentAt[$key]) * 1000.0;
                         unset($sentAt[$key]);
-                        $rtts[$did][] = max(0.01, $rttMs);
+                        $completedRounds[$key] = true;
+                        $rtts[$did][$rnd] = max(0.01, $rttMs);
+                    } elseif (isset($completedRounds[$key])) {
+                        $duplicates[$did] = ($duplicates[$did] ?? 0) + 1;
                     }
                 }
             }
@@ -248,7 +275,20 @@ final class AsyncIcmpPinger
                         $r = $activeSocks;
                         $w = null;
                         $e = null;
-                        if (@socket_select($r, $w, $e, 0, min(5000, $remUs)) > 0) {
+                        $sel = @socket_select($r, $w, $e, 0, min(5000, $remUs));
+                        if ($sel === false) {
+                            $err = socket_last_error();
+                            socket_clear_error();
+                            if ($eintrErrno === null || $err !== $eintrErrno) {
+                                if ($sock4 instanceof \Socket) {
+                                    $recvFailed['v4'] = true;
+                                }
+                                if ($sock6 instanceof \Socket) {
+                                    $recvFailed['v6'] = true;
+                                }
+                                usleep(min(5000, $remUs));
+                            }
+                        } elseif ($sel > 0) {
                             $drain();
                         }
                     } else {
@@ -264,7 +304,20 @@ final class AsyncIcmpPinger
             $w = null;
             $e = null;
             $remUs = (int) max(0, ($deadline - microtime(true)) * 1_000_000);
-            if (@socket_select($r, $w, $e, 0, min(5000, $remUs)) > 0) {
+            $sel = @socket_select($r, $w, $e, 0, min(5000, $remUs));
+            if ($sel === false) {
+                $err = socket_last_error();
+                socket_clear_error();
+                if ($eintrErrno === null || $err !== $eintrErrno) {
+                    if ($sock4 instanceof \Socket) {
+                        $recvFailed['v4'] = true;
+                    }
+                    if ($sock6 instanceof \Socket) {
+                        $recvFailed['v6'] = true;
+                    }
+                    break;
+                }
+            } elseif ($sel > 0) {
                 $drain();
             }
         }
@@ -281,8 +334,15 @@ final class AsyncIcmpPinger
             if ($xmt <= 0) {
                 continue;
             }
-            $samples = $rtts[$did] ?? [];
+            $byRound = $rtts[$did] ?? [];
+            ksort($byRound, SORT_NUMERIC);
+            $samples = array_values($byRound);
             $rcv = min($xmt, count($samples));
+            $isV6 = filter_var($t['ip'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
+            // Receive-path failure makes zero-reply outcomes unknown — never publish false DOWN
+            if ($rcv === 0 && ($isV6 ? $recvFailed['v6'] : $recvFailed['v4'])) {
+                continue;
+            }
             $up = $rcv > 0;
             $lossPct = (($xmt - $rcv) / $xmt) * 100.0;
             $results[] = [
@@ -291,6 +351,7 @@ final class AsyncIcmpPinger
                 'ip' => $t['ip'],
                 'xmt' => $xmt,
                 'rcv' => $rcv,
+                'duplicates' => $duplicates[$did] ?? 0,
                 'up' => $up,
                 'min_ms' => $up ? min($samples) : 0.0,
                 'avg_ms' => $up ? array_sum($samples) / count($samples) : 0.0,

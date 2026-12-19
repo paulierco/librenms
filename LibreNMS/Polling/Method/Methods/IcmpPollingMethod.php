@@ -75,8 +75,9 @@ final class IcmpPollingMethod extends PollingMethod
     {
         assert($config instanceof IcmpConfig);
 
-        $status = FastPingGate::readFpingResponse($device)
-            ?? app(Fping::class)->ping($device->pollerTarget(), $this->resolveAddressFamily($device, $config));
+        $family = $this->resolveAddressFamily($device, $config);
+        $status = FastPingGate::readFpingResponse($device, addressFamily: $family)
+            ?? app(Fping::class)->ping($device->pollerTarget(), $family);
         $hasDuplicates = $status->duplicates > 0;
 
         if ($hasDuplicates) {
