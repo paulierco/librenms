@@ -10,6 +10,7 @@ use App\Models\DevicePollingMethod;
 use App\Models\Secret;
 use Illuminate\Database\Eloquent\Collection;
 use LibreNMS\Data\Source\Snmp\NetSnmpOptions;
+use LibreNMS\Data\Source\Snmp\NetSnmpOptions;
 use LibreNMS\Data\Source\Snmp\SnmpBackendInterface;
 use LibreNMS\Data\Source\Snmp\SnmpQueryBuilder;
 use LibreNMS\Data\Source\Snmp\SnmpQueryOptions;
@@ -279,7 +280,7 @@ final class NumericPortOidsTest extends TestCase
 
     public function testEmptyMibsListPreservesCustomMibDirWhenNoMibsFlagIsFalse(): void
     {
-        $parser = new \LibreNMS\Data\Source\Snmp\NetSnmpOptions;
+        $parser = new NetSnmpOptions;
         $config = SnmpConfig::make(new SnmpPollingMethod()->defaults(), new SnmpCommunitySecretData('public'));
 
         $customOpts = new SnmpQueryOptions(mibs: [], mibDirs: ['/tmp/custom-mibs'], noMibs: false);
