@@ -279,7 +279,7 @@ final class NumericPortOidsTest extends TestCase
 
     public function testEmptyMibsListPreservesCustomMibDirWhenNoMibsFlagIsFalse(): void
     {
-        $parser = new \LibreNMS\Data\Source\Snmp\NetSnmpOptions;
+        $parser = new NetSnmpOptions;
         $config = SnmpConfig::make(new SnmpPollingMethod()->defaults(), new SnmpCommunitySecretData('public'));
 
         $customOpts = new SnmpQueryOptions(mibs: [], mibDirs: ['/tmp/custom-mibs'], noMibs: false);
