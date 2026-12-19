@@ -37,7 +37,7 @@ final class PersistentWorkerPool
      * Workers sent SIGTERM that are being reaped non-blockingly with a bounded SIGKILL grace period.
      * Any execution-lock release callback is held here until the child process actually exits.
      *
-     * @var list<array{proc: resource, killed_at: float, on_complete: ?callable}>
+     * @var list<array{proc: resource, killed_at: float, on_complete: ?callable, device_id: ?int}>
      */
     private array $terminating = [];
 
@@ -112,13 +112,29 @@ final class PersistentWorkerPool
         return count($this->workers);
     }
 
+    public function isDeviceInFlight(int $deviceId): bool
+    {
+        foreach ($this->workers as $worker) {
+            if ($worker['busy'] && $worker['device_id'] === $deviceId) {
+                return true;
+            }
+        }
+        foreach ($this->terminating as $entry) {
+            if ($entry['device_id'] === $deviceId) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public function dispatch(
         string $jobId,
         int $deviceId,
         float $timeout,
         ?callable $onComplete = null,
     ): bool {
-        if (($this->activeCount() + count($this->terminating)) >= $this->maxWorkers) {
+        if (($this->activeCount() + count($this->terminating)) >= $this->maxWorkers || $this->isDeviceInFlight($deviceId)) {
             return false;
         }
 
@@ -154,7 +170,7 @@ final class PersistentWorkerPool
     /**
      * Poll all workers non-blockingly for completed jobs, timeouts, and recycled/exited processes.
      *
-     * @return list<array{id: string, exit_code: int, duration: float, timed_out: bool}>
+     * @return list<array{id: string, exit_code: int, duration: float, timed_out: bool, missing_ack: bool, error: ?string}>
      */
     public function poll(): array
     {
@@ -187,11 +203,14 @@ final class PersistentWorkerPool
                     if ($cb !== null) {
                         $cb();
                     }
+                    $exitCode = (int) $status['exitcode'];
                     $finished[] = [
                         'id' => $jobId,
-                        'exit_code' => $status['exitcode'] !== -1 ? $status['exitcode'] : 1,
+                        'exit_code' => $exitCode > 0 ? $exitCode : 1,
                         'duration' => $duration,
                         'timed_out' => false,
+                        'missing_ack' => true,
+                        'error' => 'worker exited before completion frame',
                     ];
                 }
                 if (isset($this->workers[$slotId])) {
@@ -209,17 +228,20 @@ final class PersistentWorkerPool
 
             if ($this->workers[$slotId]['busy'] && ($now - $this->workers[$slotId]['started_at']) > $this->workers[$slotId]['timeout']) {
                 $jobId = $this->workers[$slotId]['job_id'] ?? 'poll:unknown';
+                $deviceId = $this->workers[$slotId]['device_id'];
                 $duration = $now - $this->workers[$slotId]['started_at'];
                 $cb = $this->workers[$slotId]['on_complete'];
                 $this->timedOut++;
                 $this->failed++;
-                // Retain execution-lock callback until the timed-out child has actually exited
-                $this->destroyWorker($slotId, forceKill: true, onComplete: $cb);
+                // Retain execution-lock callback & device_id until the timed-out child has actually exited
+                $this->destroyWorker($slotId, forceKill: true, onComplete: $cb, deviceId: $deviceId);
                 $finished[] = [
                     'id' => $jobId,
                     'exit_code' => 124,
                     'duration' => $duration,
                     'timed_out' => true,
+                    'missing_ack' => false,
+                    'error' => 'worker exceeded poll timeout',
                 ];
             }
         }
@@ -228,7 +250,7 @@ final class PersistentWorkerPool
     }
 
     /**
-     * @param  list<array{id: string, exit_code: int, duration: float, timed_out: bool}>  $finished
+     * @param  list<array{id: string, exit_code: int, duration: float, timed_out: bool, missing_ack: bool, error: ?string}>  $finished
      */
     private function drainAndParseStdout(int $slotId, float $now, array &$finished, int $maxReads): void
     {
@@ -261,6 +283,9 @@ final class PersistentWorkerPool
                 }
                 $ok = (bool) ($decoded['ok'] ?? false);
                 $recycling = ! empty($decoded['recycling']);
+                $rawError = isset($decoded['error']) && is_string($decoded['error']) ? trim($decoded['error']) : '';
+                $error = $rawError !== '' ? mb_substr($rawError, 0, 200) : null;
+                $exitCode = $ok ? 0 : (isset($decoded['exit_code']) && (int) $decoded['exit_code'] > 0 ? (int) $decoded['exit_code'] : 1);
                 $duration = isset($decoded['duration'])
                     ? (float) $decoded['duration']
                     : ($now - $this->workers[$slotId]['started_at']);
@@ -285,9 +310,11 @@ final class PersistentWorkerPool
 
                 $finished[] = [
                     'id' => $jobId,
-                    'exit_code' => $ok ? 0 : 1,
+                    'exit_code' => $exitCode,
                     'duration' => $duration,
                     'timed_out' => false,
+                    'missing_ack' => false,
+                    'error' => $error,
                 ];
 
                 // Retire recycling or surplus workers immediately before another job can be written to their stdin
@@ -305,9 +332,11 @@ final class PersistentWorkerPool
     public function terminateAll(): void
     {
         foreach (array_keys($this->workers) as $slotId) {
-            $cb = $this->workers[$slotId]['busy'] ? $this->workers[$slotId]['on_complete'] : null;
+            $isBusy = $this->workers[$slotId]['busy'];
+            $cb = $isBusy ? $this->workers[$slotId]['on_complete'] : null;
+            $deviceId = $isBusy ? $this->workers[$slotId]['device_id'] : null;
             @fwrite($this->workers[$slotId]['stdin'], "quit\n");
-            $this->destroyWorker($slotId, forceKill: true, onComplete: $cb);
+            $this->destroyWorker($slotId, forceKill: true, onComplete: $cb, deviceId: $deviceId);
         }
 
         // Wait briefly for terminating workers, then SIGKILL and fire release callbacks
@@ -416,7 +445,7 @@ final class PersistentWorkerPool
         return $slotId;
     }
 
-    private function destroyWorker(int $slotId, bool $forceKill, ?callable $onComplete = null): void
+    private function destroyWorker(int $slotId, bool $forceKill, ?callable $onComplete = null, ?int $deviceId = null): void
     {
         if (! isset($this->workers[$slotId])) {
             return;
@@ -439,6 +468,7 @@ final class PersistentWorkerPool
                     'proc' => $worker['proc'],
                     'killed_at' => microtime(true),
                     'on_complete' => $onComplete,
+                    'device_id' => $deviceId,
                 ];
 
                 return;

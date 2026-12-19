@@ -95,7 +95,7 @@ final class WorkerPool
     /**
      * Reap finished workers and enforce timeouts.
      *
-     * @return list<array{id: string, exit_code: int, timed_out: bool, duration: float}>
+     * @return list<array{id: string, exit_code: int, timed_out: bool, missing_ack: bool, error: ?string, duration: float}>
      */
     public function poll(): array
     {
@@ -138,6 +138,8 @@ final class WorkerPool
                 'id' => $jobId,
                 'exit_code' => $exitCode,
                 'timed_out' => $timedOut,
+                'missing_ack' => false,
+                'error' => $timedOut ? 'worker exceeded timeout' : ($exitCode !== 0 ? "worker exited with code {$exitCode}" : null),
                 'duration' => round($elapsed, 3),
             ];
             $finished[] = $result;

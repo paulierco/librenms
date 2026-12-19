@@ -75,8 +75,99 @@ final class DispatcherPhpTest extends TestCase
 
     public function testParsePollerGroups(): void
     {
-        $this->assertSame([0, 2, 5], DispatcherRun::parsePollerGroups(' 5, 2 , foo, 0, 2, 5 '));
+        $this->assertSame([0, 2, 5], DispatcherRun::parsePollerGroups(' 5, 2 , 0, 2, 5 '));
+        $this->assertSame([0], DispatcherRun::parsePollerGroups('0'));
         $this->assertSame([], DispatcherRun::parsePollerGroups(''));
+        $this->assertSame([], DispatcherRun::parsePollerGroups('   '));
+
+        foreach (['bad', '1,bad', '2,1,', '-1', '1.5'] as $invalid) {
+            try {
+                DispatcherRun::parsePollerGroups($invalid);
+                $this->fail("Expected InvalidArgumentException for '{$invalid}'");
+            } catch (\InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
+
+    public function testRedisLockUniqueLeaseTokensPreventStaleRelease(): void
+    {
+        $lock = new RedisLock('test:', 'node-a');
+        $lease1 = $lock->acquireLease('poll:exec:device:17', 1);
+        $this->assertSame(RedisLock::STATUS_ACQUIRED, $lease1['status']);
+        $this->assertNotNull($lease1['token']);
+
+        // Simulate lease expiry via reflection on local lock timestamp
+        $ref = new \ReflectionProperty($lock, 'localLocks');
+        $locks = $ref->getValue($lock);
+        $locks['test:poll:exec:device:17']['expires_at'] = microtime(true) - 1.0;
+        $ref->setValue($lock, $locks);
+
+        // Replacement acquisition on the SAME dispatcher gets a distinct token
+        $lease2 = $lock->acquireLease('poll:exec:device:17', 60);
+        $this->assertSame(RedisLock::STATUS_ACQUIRED, $lease2['status']);
+        $this->assertNotNull($lease2['token']);
+        $this->assertNotSame($lease1['token'], $lease2['token']);
+
+        // Delayed release/renew from lease #1 must NOT touch lease #2
+        $this->assertFalse($lock->renew('poll:exec:device:17', 120, $lease1['token']));
+        $this->assertFalse($lock->release('poll:exec:device:17', $lease1['token']));
+        $this->assertTrue($lock->isHeldByUs('poll:exec:device:17', $lease2['token']));
+        $this->assertTrue($lock->release('poll:exec:device:17', $lease2['token']));
+        $this->assertFalse($lock->isHeldByUs('poll:exec:device:17', $lease2['token']));
+    }
+
+    public function testWorkerPoolResultContractIncludesFailureDiagnostic(): void
+    {
+        $pool = new WorkerPool(1);
+        $this->assertTrue($pool->spawn('fail-7', [PHP_BINARY, '-r', 'exit(7);'], 10.0));
+
+        $results = [];
+        $deadline = microtime(true) + 5.0;
+        while ($pool->activeCount() > 0 && microtime(true) < $deadline) {
+            foreach ($pool->poll() as $r) {
+                $results[] = $r;
+            }
+            usleep(10_000);
+        }
+
+        $this->assertCount(1, $results);
+        $this->assertSame(7, $results[0]['exit_code']);
+        $this->assertFalse($results[0]['timed_out']);
+        $this->assertFalse($results[0]['missing_ack']);
+        $this->assertNotNull($results[0]['error']);
+    }
+
+    public function testPersistentWorkerPoolRejectsDuplicateInFlightDeviceAndFlagsMissingAck(): void
+    {
+        $tmpScript = tempnam(sys_get_temp_dir(), 'lnms_pw_test_');
+        // Fake lnms worker: ignores stdin device ID and exits cleanly without DONE_PREFIX
+        file_put_contents($tmpScript, "<?php\n\$line = fgets(STDIN);\nusleep(50000);\nexit(0);\n");
+        try {
+            $gate = new MemoryPressureGate(99.0, '/nonexistent', '/nonexistent', '/nonexistent');
+            $pool = new \LibreNMS\Dispatcher\PersistentWorkerPool(2, $gate, $tmpScript, sys_get_temp_dir());
+            $this->assertTrue($pool->dispatch('poll:17', 17, 5.0));
+            $this->assertTrue($pool->isDeviceInFlight(17));
+            // Must reject dispatching the same device while it is still in flight
+            $this->assertFalse($pool->dispatch('poll:17', 17, 5.0));
+
+            $results = [];
+            $deadline = microtime(true) + 5.0;
+            while ($pool->activeCount() > 0 && microtime(true) < $deadline) {
+                foreach ($pool->poll() as $r) {
+                    $results[] = $r;
+                }
+                usleep(10_000);
+            }
+
+            $this->assertCount(1, $results);
+            $this->assertTrue($results[0]['missing_ack']);
+            $this->assertSame(1, $results[0]['exit_code']);
+            $this->assertNotNull($results[0]['error']);
+            $this->assertFalse($pool->isDeviceInFlight(17));
+        } finally {
+            @unlink($tmpScript);
+        }
     }
 
     public function testRedisLockDropsConnectionWithoutLocalFallbackAndRequestsReconnect(): void
