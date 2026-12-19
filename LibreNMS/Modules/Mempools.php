@@ -41,6 +41,7 @@ use LibreNMS\Interfaces\Polling\MempoolsPolling;
 use LibreNMS\Interfaces\RemovesMethodData;
 use LibreNMS\OS;
 use LibreNMS\RRD\RrdDefinition;
+use LibreNMS\Util\FastPoller;
 use LibreNMS\Util\Number;
 
 class Mempools implements Module, RemovesMethodData
@@ -116,6 +117,12 @@ class Mempools implements Module, RemovesMethodData
      */
     public function poll(OS $os, WriteInterface $datastore): void
     {
+        if (FastPoller::shouldSkipPhpMempools((int) $os->getDevice()->device_id)) {
+            Log::info('Mempools module skipped: polled by fast-poller sidecar.');
+
+            return;
+        }
+
         $polled = new EloquentCollection;
 
         foreach ($os->getDevice()->mempools->groupBy(fn (Mempool $mempool): string => $mempool->polling_method->value) as $type => $mempools) {

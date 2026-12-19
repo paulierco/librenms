@@ -48,6 +48,7 @@ use LibreNMS\OS;
 use LibreNMS\RRD\RrdDefinition;
 use LibreNMS\Traits\RequiresPollingMethod;
 use LibreNMS\Util\AutonomousSystem;
+use LibreNMS\Util\FastPoller;
 use LibreNMS\Util\IP;
 use LibreNMS\Util\Rewrite;
 
@@ -130,6 +131,13 @@ class BgpPeers implements Module
     public function poll(OS $os, DataStorageInterface $datastore): void
     {
         $device = $os->getDevice();
+
+        if (FastPoller::shouldSkipPhpBgpPeers((int) $device->device_id)) {
+            Log::info('BGP peers module skipped: polled by fast-poller sidecar.');
+
+            return;
+        }
+
         $peers = $device->bgppeers()->whereIn('context_name', $device->getVrfContexts())->get();
 
         if ($peers->isEmpty()) {

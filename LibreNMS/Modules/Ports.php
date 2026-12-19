@@ -51,6 +51,7 @@ use LibreNMS\Ports\PortRecorder;
 use LibreNMS\Ports\PortSample;
 use LibreNMS\RRD\PortRrd;
 use LibreNMS\Traits\RequiresPollingMethod;
+use LibreNMS\Util\FastPoller;
 
 class Ports implements Module
 {
@@ -90,6 +91,11 @@ class Ports implements Module
     public function poll(OS $os, DataStorageInterface $datastore): void
     {
         $device = $os->getDevice();
+        if (FastPoller::shouldSkipPhpPorts((int) $device->device_id, null, $device->toArray())) {
+            Log::info('Ports module skipped: polled by fast-poller sidecar.');
+
+            return;
+        }
         $ports = $device->ports()->isValid()->with('statistics')->get()->keyBy('ifIndex');
         if ($ports->isEmpty()) {
             return;
@@ -116,6 +122,7 @@ class Ports implements Module
         foreach (new PortRecorder($device, $datastore)->record($ports, $samples, $time) as $port) {
             $this->tunePortRrd($device, $port);
         }
+        FastPoller::markPhpPortsSynced((int) $device->device_id);
     }
 
     public function dataExists(Device $device): bool
