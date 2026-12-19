@@ -541,7 +541,7 @@ final class Db
                 $devices[$did]['mempools_complete'] = false;
                 continue;
             }
-            if ($tOid === '' && $staticTotal <= 0 && ! ($uOid !== '' && $fOid !== '')) {
+            if ($tOid === '' && $staticTotal <= 0 && ($uOid === '' || $fOid === '')) {
                 $devices[$did]['mempools_complete'] = false;
                 continue;
             }
@@ -878,12 +878,10 @@ final class Db
                         (array) \App\Facades\LibrenmsConfig::get("os.{$os}.ports.ifXTable.broken_hardware", []),
                         (array) \App\Facades\LibrenmsConfig::get("os.{$os}.bad_ifXEntry", []),
                     );
-                    if (is_array($badIfX)) {
-                        $hwLower = strtolower($hardware);
-                        foreach ($badIfX as $entry) {
-                            if (is_string($entry) && strtolower($entry) === $hwLower) {
-                                return true;
-                            }
+                    $hwLower = strtolower($hardware);
+                    foreach ($badIfX as $entry) {
+                        if (is_string($entry) && strtolower($entry) === $hwLower) {
+                            return true;
                         }
                     }
                 } catch (\Throwable) {
