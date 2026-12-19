@@ -92,11 +92,23 @@ class DispatcherRun extends LnmsCommand
         $dryRun = (bool) $this->option('dry-run');
 
         $cliGroupOverride = $this->option('poller-group') !== null;
-        $nodeGroupVal = ($nodeConfig !== null && trim((string) $nodeConfig->poller_groups) !== '')
-            ? (string) $nodeConfig->poller_groups
-            : null;
-        $pollerGroupRaw = (string) ($this->option('poller-group') ?? $nodeGroupVal ?? LibrenmsConfig::get('distributed_poller_group', ''));
-        $pollerGroups = self::parsePollerGroups($pollerGroupRaw);
+        if ($cliGroupOverride) {
+            $groupSource = '--poller-group';
+            $pollerGroupRaw = (string) $this->option('poller-group');
+        } elseif ($nodeConfig !== null && trim((string) $nodeConfig->poller_groups) !== '') {
+            $groupSource = 'poller_cluster.poller_groups';
+            $pollerGroupRaw = (string) $nodeConfig->poller_groups;
+        } else {
+            $groupSource = 'distributed_poller_group';
+            $pollerGroupRaw = (string) LibrenmsConfig::get('distributed_poller_group', '');
+        }
+        try {
+            $pollerGroups = self::parsePollerGroups($pollerGroupRaw);
+        } catch (\InvalidArgumentException $e) {
+            $this->error("Invalid poller group selector from {$groupSource} ('{$pollerGroupRaw}'): {$e->getMessage()}");
+
+            return self::FAILURE;
+        }
 
         $baseDir = base_path();
         $lnmsBin = base_path('lnms');
@@ -104,6 +116,7 @@ class DispatcherRun extends LnmsCommand
         $requireDistributed = (bool) LibrenmsConfig::get('distributed_poller', false);
 
         $lock = RedisLock::fromLaravel(requireDistributed: $requireDistributed);
+        $localDailyLock = new RedisLock('librenms:dispatcher:local:');
         $memGate = new MemoryPressureGate($memLimitPct);
         $pollerPool = $usePersistent
             ? new PersistentWorkerPool($pollerWorkers, $memGate, $lnmsBin, $baseDir)
@@ -145,17 +158,20 @@ class DispatcherRun extends LnmsCommand
         $lastHealthBucket = -1;
         $lastPollFetchErr = 0.0;
         $onceFetchFailed = false;
+        $onceInfraFailures = 0;
+        $reloadAfterDaily = false;
         $lastDiscoverStart = 0.0;
-        $lastServicesStart = 0.0;
-        $lastAlertStart = 0.0;
-        $lastBillingPoll = 0.0;
-        $lastBillingCalc = 0.0;
-        $lastPingStart = 0.0;
+        $lastServicesBucket = -1;
+        $lastAlertBucket = -1;
+        $lastBillingPollBucket = -1;
+        $lastBillingCalcBucket = -1;
+        $lastPingBucket = -1;
         $lastUpdateStart = microtime(true);
         $lastClusterCheckin = 0.0;
         $lastClusterConfigReload = microtime(true);
         $lastRedisReconnect = 0.0;
         $wasMaster = false;
+        $masterToken = null;
         $cliWorkersOverride = $this->option('workers') !== null;
         $cliIntervalOverride = $this->option('interval') !== null;
         $intervalDevices = ['poller' => 0, 'discovery' => 0, 'services' => 0, 'alerting' => 0, 'billing' => 0, 'ping' => 0];
@@ -167,10 +183,17 @@ class DispatcherRun extends LnmsCommand
         $discoverQueue = [];
         /** @var list<int> $servicesQueue */
         $servicesQueue = [];
+        /** @var list<array{device_id: int, retry_at: float}> $pollDeferred */
+        $pollDeferred = [];
+        /** @var list<array{device_id: int, retry_at: float}> $discoverDeferred */
+        $discoverDeferred = [];
+        /** @var list<array{device_id: int, retry_at: float}> $servicesDeferred */
+        $servicesDeferred = [];
 
         $emitClusterHealth = static function (float $ts, bool $flushStats = true) use (
             &$lastClusterCheckin,
             &$wasMaster,
+            &$masterToken,
             &$pollQueue,
             &$discoverQueue,
             &$servicesQueue,
@@ -206,7 +229,7 @@ class DispatcherRun extends LnmsCommand
                 'billing' => ['depth' => 0, 'devices' => $intervalDevices['billing'], 'worker_seconds' => $intervalSeconds['billing'], 'workers' => $billingEnabled ? 2 : 0, 'frequency' => $billingPollFreq],
                 'ping' => ['depth' => 0, 'devices' => $intervalDevices['ping'], 'worker_seconds' => $intervalSeconds['ping'], 'workers' => $pingEnabled ? 1 : 0, 'frequency' => $pingFreq],
             ] : [];
-            $wasMaster = self::reportClusterHealth(
+            $masterResult = self::reportClusterHealth(
                 nodeId: $nodeId,
                 pollerName: $pollerName,
                 pollerGroups: $pollerGroups,
@@ -214,7 +237,10 @@ class DispatcherRun extends LnmsCommand
                 lock: $lock,
                 stats: $statsPayload,
                 wasMaster: $wasMaster,
+                masterToken: $masterToken,
             );
+            $wasMaster = $masterResult['is_master'];
+            $masterToken = $masterResult['token'];
             if ($flushStats) {
                 foreach (array_keys($intervalDevices) as $k) {
                     $intervalDevices[$k] = 0;
@@ -223,11 +249,88 @@ class DispatcherRun extends LnmsCommand
             }
         };
 
+        $recordResult = function (string $bucket, array $res) use (&$intervalDevices, &$intervalSeconds, &$onceInfraFailures, $runOnce): void {
+            $exitCode = (int) ($res['exit_code'] ?? 1);
+            $timedOut = (bool) ($res['timed_out'] ?? false);
+            $missingAck = (bool) ($res['missing_ack'] ?? false);
+            $error = isset($res['error']) && is_string($res['error']) ? $res['error'] : null;
+            $duration = (float) ($res['duration'] ?? 0.0);
+            $intervalSeconds[$bucket] += $duration;
+
+            // Exit code 6 is LibreNMS's standard unreachable-device result, not an infrastructure failure
+            $isSuccessOrDown = ! $timedOut && ! $missingAck && ($exitCode === 0 || ($bucket === 'poller' && $exitCode === 6));
+            if ($isSuccessOrDown) {
+                $intervalDevices[$bucket]++;
+
+                return;
+            }
+
+            if ($runOnce && $bucket === 'poller') {
+                $onceInfraFailures++;
+            }
+            $this->warn(sprintf(
+                'Worker job %s failed (exit=%d, timed_out=%s, missing_ack=%s, duration=%.2fs%s)',
+                (string) ($res['id'] ?? 'unknown'),
+                $exitCode,
+                $timedOut ? 'yes' : 'no',
+                $missingAck ? 'yes' : 'no',
+                $duration,
+                $error !== null ? ", error={$error}" : '',
+            ));
+        };
+
         while ($running) {
             $now = microtime(true);
 
+            // Reap finished jobs FIRST so completed workers release execution locks before dispatch checks them
+            foreach ($pollerPool->poll() as $res) {
+                $recordResult('poller', $res);
+            }
+            foreach ($discoveryPool->poll() as $res) {
+                $recordResult('discovery', $res);
+            }
+            foreach ($servicesPool->poll() as $res) {
+                $recordResult('services', $res);
+            }
+            foreach ($schedPool->poll() as $res) {
+                $jobId = (string) ($res['id'] ?? '');
+                if (str_starts_with($jobId, 'daily:local:')) {
+                    if ((bool) ($res['timed_out'] ?? false) || (int) ($res['exit_code'] ?? 1) !== 0) {
+                        $this->warn(sprintf(
+                            'Daily update job %s failed (exit=%d, timed_out=%s)',
+                            $jobId,
+                            (int) ($res['exit_code'] ?? 1),
+                            (bool) ($res['timed_out'] ?? false) ? 'yes' : 'no',
+                        ));
+                    } elseif (! $dryRun) {
+                        $this->info('Daily update completed cleanly; restarting dispatcher to load updated code.');
+                        $reloadAfterDaily = true;
+                        $running = false;
+                    }
+                    continue;
+                }
+                $jobType = match (true) {
+                    str_starts_with($jobId, 'alerts:') => 'alerting',
+                    str_starts_with($jobId, 'billing:') => 'billing',
+                    str_starts_with($jobId, 'ping:') => 'ping',
+                    default => null,
+                };
+                if ($jobType !== null) {
+                    $recordResult($jobType, $res);
+                }
+            }
+
+            if (! $running) {
+                break;
+            }
+
+            // Re-queue deferred busy devices whose retry delay has elapsed
+            self::promoteDeferred($pollDeferred, $pollQueue, $now);
+            self::promoteDeferred($discoverDeferred, $discoverQueue, $now);
+            self::promoteDeferred($servicesDeferred, $servicesQueue, $now);
+
             // Reconnect Redis with bounded backoff so alert-only / billing-only nodes also recover after a Redis outage
-            if ($lock->shouldReconnect() && ($now - $lastRedisReconnect) >= 10.0) {
+            if (! $dryRun && $lock->shouldReconnect() && ($now - $lastRedisReconnect) >= 10.0) {
                 $lastRedisReconnect = $now;
                 if ($lock->reconnect()) {
                     $this->info('Reconnected to Redis distributed lock backend');
@@ -276,13 +379,14 @@ class DispatcherRun extends LnmsCommand
             if ($pollerEnabled && ($runOnce ? $lastPollBucket === -1 : $currentBucket !== $lastPollBucket)) {
                 // Report end-of-cycle cluster health once per bucket boundary (:00)
                 // before queuing the next cycle so Devices Pending reflects real overruns.
-                if (! $runOnce && $lastPollBucket !== -1 && $lastHealthBucket !== $currentBucket) {
+                if (! $runOnce && ! $dryRun && $lastPollBucket !== -1 && $lastHealthBucket !== $currentBucket) {
                     $emitClusterHealth($now, flushStats: true);
                     $lastHealthBucket = $currentBucket;
                 }
                 if (($now - $lastPollFetchErr) >= 5.0) {
                     try {
                         $pollQueue = self::fetchDueDeviceIds($pollerGroups, 0, orderLongestFirst: ! $runOnce, overdueSeconds: (int) ceil($pollerFreq * 1.5));
+                        $pollDeferred = [];
                         $lastPollBucket = $currentBucket;
                         $lastPollFetchErr = 0.0;
                         if ($pollQueue !== []) {
@@ -301,6 +405,7 @@ class DispatcherRun extends LnmsCommand
 
             $this->drainDeviceQueue(
                 queue: $pollQueue,
+                deferred: $pollDeferred,
                 pool: $pollerPool,
                 lock: $lock,
                 lockPrefix: $runOnce ? 'poll:device:' : "poll:cycle:{$lastPollBucket}:device:",
@@ -317,7 +422,7 @@ class DispatcherRun extends LnmsCommand
             if (! $runOnce) {
                 // 2. Discovery queue: check every 60s for due devices (with per-device cooldown to avoid retry storms)
                 $discoverCheckInterval = min(60, $discoveryFreq);
-                if ($discoveryEnabled && $discoveryWorkers > 0 && $discoverQueue === [] && ($now - $lastDiscoverStart) >= $discoverCheckInterval) {
+                if ($discoveryEnabled && $discoveryWorkers > 0 && $discoverQueue === [] && $discoverDeferred === [] && ($now - $lastDiscoverStart) >= $discoverCheckInterval) {
                     $lastDiscoverStart = $now;
                     try {
                         $discoverQueue = self::fetchDueDiscoveryDeviceIds($pollerGroups, $discoveryFreq);
@@ -331,6 +436,7 @@ class DispatcherRun extends LnmsCommand
                 if ($discoveryEnabled && $discoveryWorkers > 0) {
                     $this->drainDeviceQueue(
                         queue: $discoverQueue,
+                        deferred: $discoverDeferred,
                         pool: $discoveryPool,
                         lock: $lock,
                         lockPrefix: 'discover:cooldown:device:',
@@ -345,9 +451,11 @@ class DispatcherRun extends LnmsCommand
                     );
                 }
 
-                // 3. Services checks queue
-                if ($servicesEnabled && $servicesWorkers > 0 && $servicesQueue === [] && ($now - $lastServicesStart) >= $servicesFreq) {
-                    $lastServicesStart = $now;
+                // 3. Services checks queue: wall-clock interval claims prevent staggered nodes from double-running
+                $servicesBucket = intdiv((int) $now, $servicesFreq) * $servicesFreq;
+                if ($servicesEnabled && $servicesWorkers > 0 && $servicesBucket !== $lastServicesBucket) {
+                    $lastServicesBucket = $servicesBucket;
+                    $servicesDeferred = [];
                     try {
                         $servicesQueue = self::fetchServiceDeviceIds($pollerGroups);
                     } catch (\Throwable $e) {
@@ -357,83 +465,90 @@ class DispatcherRun extends LnmsCommand
                 if ($servicesEnabled && $servicesWorkers > 0) {
                     $this->drainDeviceQueue(
                         queue: $servicesQueue,
+                        deferred: $servicesDeferred,
                         pool: $servicesPool,
                         lock: $lock,
-                        lockPrefix: 'services:device:',
+                        lockPrefix: "services:cycle:{$lastServicesBucket}:device:",
                         jobPrefix: 'services:',
                         timeout: (float) max(60, $servicesFreq - 10),
                         dryRun: $dryRun,
                         baseDir: $baseDir,
                         buildCmd: static fn (int $id): array => [PHP_BINARY, base_path('check-services.php'), '-h', (string) $id],
+                        lockTtl: $servicesFreq + 15,
+                        releaseOnComplete: false,
+                        execLockPrefix: 'services:exec:device:',
                     );
                 }
 
-                // 4. Cluster-singleton periodic tasks (pass -f so schedule_type.*=dispatcher executes them)
-                if ($alertingEnabled && ($now - $lastAlertStart) >= $alertingFreq) {
-                    if ($this->dispatchSingleton($schedPool, $lock, 'alerts:run', max(30, $alertingFreq - 5), [PHP_BINARY, base_path('alerts.php'), '-f'], $dryRun, $baseDir)) {
-                        $lastAlertStart = $now;
+                // 4. Cluster-singleton periodic tasks keyed by wall-clock bucket (one run per interval across all nodes)
+                if ($alertingEnabled) {
+                    $alertBucket = intdiv((int) $now, $alertingFreq) * $alertingFreq;
+                    if ($alertBucket !== $lastAlertBucket) {
+                        if ($this->dispatchIntervalSingleton($schedPool, $lock, "alerts:cycle:{$alertBucket}", 'alerts:exec', $alertingFreq + 15, max(30, $alertingFreq - 5), [PHP_BINARY, base_path('alerts.php'), '-f'], $dryRun, $baseDir)) {
+                            $lastAlertBucket = $alertBucket;
+                        }
                     }
                 }
-                if ($billingEnabled && ($now - $lastBillingPoll) >= $billingPollFreq) {
-                    if ($this->dispatchSingleton($schedPool, $lock, 'billing:poll', max(60, $billingPollFreq - 10), [PHP_BINARY, base_path('poll-billing.php'), '-f'], $dryRun, $baseDir)) {
-                        $lastBillingPoll = $now;
+                if ($billingEnabled) {
+                    $billingPollBucket = intdiv((int) $now, $billingPollFreq) * $billingPollFreq;
+                    if ($billingPollBucket !== $lastBillingPollBucket) {
+                        if ($this->dispatchIntervalSingleton($schedPool, $lock, "billing:poll:cycle:{$billingPollBucket}", 'billing:poll:exec', $billingPollFreq + 15, max(60, $billingPollFreq - 10), [PHP_BINARY, base_path('poll-billing.php'), '-f'], $dryRun, $baseDir)) {
+                            $lastBillingPollBucket = $billingPollBucket;
+                        }
+                    }
+                    $billingCalcBucket = intdiv((int) $now, $billingCalcFreq) * $billingCalcFreq;
+                    if ($billingCalcBucket !== $lastBillingCalcBucket) {
+                        if ($this->dispatchIntervalSingleton($schedPool, $lock, "billing:calc:cycle:{$billingCalcBucket}", 'billing:calc:exec', $billingCalcFreq + 15, max(60, $billingCalcFreq - 10), [PHP_BINARY, base_path('billing-calculate.php'), '-f'], $dryRun, $baseDir)) {
+                            $lastBillingCalcBucket = $billingCalcBucket;
+                        }
                     }
                 }
-                if ($billingEnabled && ($now - $lastBillingCalc) >= $billingCalcFreq) {
-                    if ($this->dispatchSingleton($schedPool, $lock, 'billing:calc', max(60, $billingCalcFreq - 10), [PHP_BINARY, base_path('billing-calculate.php'), '-f'], $dryRun, $baseDir)) {
-                        $lastBillingCalc = $now;
+                if ($pingEnabled) {
+                    $pingBucket = intdiv((int) $now, $pingFreq) * $pingFreq;
+                    if ($pingBucket !== $lastPingBucket) {
+                        try {
+                            $pingGroups = $pollerGroups !== [] ? $pollerGroups : self::fetchActivePollerGroups();
+                            $allHandled = true;
+                            foreach ($pingGroups as $groupId) {
+                                $ok = $this->dispatchIntervalSingleton(
+                                    $schedPool,
+                                    $lock,
+                                    "ping:cycle:{$pingBucket}:group:{$groupId}",
+                                    "ping:exec:group:{$groupId}",
+                                    $pingFreq + 15,
+                                    max(20, $pingFreq - 5),
+                                    [PHP_BINARY, base_path('ping.php'), '-f', '-g', (string) $groupId],
+                                    $dryRun,
+                                    $baseDir,
+                                );
+                                if (! $ok) {
+                                    $allHandled = false;
+                                }
+                            }
+                            if ($allHandled) {
+                                $lastPingBucket = $pingBucket;
+                            }
+                        } catch (\Throwable $e) {
+                            $this->warn('Failed to resolve active poller groups for ping: ' . $e->getMessage());
+                        }
                     }
                 }
-                if ($pingEnabled && ($now - $lastPingStart) >= $pingFreq) {
-                    $pingCmd = [PHP_BINARY, base_path('ping.php'), '-f'];
-                    $pingLock = 'ping:run:' . ($pollerGroups === [] ? 'all' : implode(',', $pollerGroups));
-                    if ($pollerGroups !== []) {
-                        $pingCmd[] = '-g';
-                        $pingCmd[] = implode(',', $pollerGroups);
-                    }
-                    if ($this->dispatchSingleton($schedPool, $lock, $pingLock, max(20, $pingFreq - 5), $pingCmd, $dryRun, $baseDir)) {
-                        $lastPingStart = $now;
-                    }
-                }
+                // Installation-local daily update: every node with separate checkout updates independently
                 if ($updateEnabled && ($now - $lastUpdateStart) >= $updateFreq) {
-                    if ($this->dispatchSingleton($schedPool, $lock, 'daily:run', 1800, ['/bin/bash', base_path('daily.sh')], $dryRun, $baseDir)) {
+                    $dailyKey = 'daily:local:' . sha1($nodeId . ':' . $baseDir);
+                    if ($this->dispatchIntervalSingleton($schedPool, $localDailyLock, $dailyKey, $dailyKey . ':exec', 1800, 1800, ['/bin/bash', base_path('daily.sh')], $dryRun, $baseDir)) {
                         $lastUpdateStart = $now;
                     }
                 }
             }
 
-            foreach ($pollerPool->poll() as $res) {
-                $intervalDevices['poller']++;
-                $intervalSeconds['poller'] += $res['duration'];
-            }
-            foreach ($discoveryPool->poll() as $res) {
-                $intervalDevices['discovery']++;
-                $intervalSeconds['discovery'] += $res['duration'];
-            }
-            foreach ($servicesPool->poll() as $res) {
-                $intervalDevices['services']++;
-                $intervalSeconds['services'] += $res['duration'];
-            }
-            foreach ($schedPool->poll() as $res) {
-                $jobType = match (true) {
-                    str_starts_with($res['id'], 'alerts:') => 'alerting',
-                    str_starts_with($res['id'], 'billing:') => 'billing',
-                    str_starts_with($res['id'], 'ping:') => 'ping',
-                    default => null,
-                };
-                if ($jobType !== null) {
-                    $intervalDevices[$jobType]++;
-                    $intervalSeconds[$jobType] += $res['duration'];
-                }
-            }
-
-            // Heartbeat < 60s keeps PollerController green; only reset cycle counters on cycle boundaries or non-poller nodes
+            // Heartbeat < 60s keeps PollerController green; skip completely in dry-run mode
             $fallbackCheckinSecs = 50.0;
-            if (! $runOnce && ($lastClusterCheckin === 0.0 || ($now - $lastClusterCheckin) >= $fallbackCheckinSecs)) {
+            if (! $runOnce && ! $dryRun && ($lastClusterCheckin === 0.0 || ($now - $lastClusterCheckin) >= $fallbackCheckinSecs)) {
                 $emitClusterHealth($now, flushStats: ! $pollerEnabled || $lastClusterCheckin === 0.0);
             }
 
-            if ($runOnce && $pollQueue === [] && $pollerPool->activeCount() === 0) {
+            if ($runOnce && $pollQueue === [] && $pollDeferred === [] && $pollerPool->activeCount() === 0) {
                 break;
             }
 
@@ -442,6 +557,8 @@ class DispatcherRun extends LnmsCommand
 
         if ($shutdownRequested) {
             $this->warn('Shutdown signal received, draining workers...');
+        } elseif ($reloadAfterDaily) {
+            $this->info('Draining workers before post-update reload...');
         }
         $pollerPool->terminateAll();
         $discoveryPool->terminateAll();
@@ -469,24 +586,51 @@ class DispatcherRun extends LnmsCommand
         $dStats = $discoveryPool->stats();
         $sStats = $schedPool->stats();
         $this->info(sprintf(
-            'Pure-PHP dispatcher stopped (poll=%d/%d, discover=%d/%d, sched=%d/%d)',
+            'Pure-PHP dispatcher stopped (poll=%d/%d/to=%d, discover=%d/%d/to=%d, sched=%d/%d/to=%d)',
             $pStats['completed'],
             $pStats['failed'],
+            $pStats['timed_out'],
             $dStats['completed'],
             $dStats['failed'],
+            $dStats['timed_out'],
             $sStats['completed'],
             $sStats['failed'],
+            $sStats['timed_out'],
         ));
 
-        return $onceFetchFailed ? self::FAILURE : self::SUCCESS;
+        return ($onceFetchFailed || ($runOnce && $onceInfraFailures > 0)) ? self::FAILURE : self::SUCCESS;
+    }
+
+    /**
+     * Move deferred busy devices whose retry delay has elapsed back to the active queue.
+     *
+     * @param  list<array{device_id: int, retry_at: float}>  $deferred
+     * @param  list<int>  $queue
+     */
+    private static function promoteDeferred(array &$deferred, array &$queue, float $now): void
+    {
+        if ($deferred === []) {
+            return;
+        }
+        $remaining = [];
+        foreach ($deferred as $entry) {
+            if ($entry['retry_at'] <= $now) {
+                $queue[] = $entry['device_id'];
+            } else {
+                $remaining[] = $entry;
+            }
+        }
+        $deferred = $remaining;
     }
 
     /**
      * @param  list<int>  $queue
+     * @param  list<array{device_id: int, retry_at: float}>  $deferred
      * @param  callable(int): list<string>  $buildCmd
      */
     private function drainDeviceQueue(
         array &$queue,
+        array &$deferred,
         WorkerPool|PersistentWorkerPool $pool,
         RedisLock $lock,
         string $lockPrefix,
@@ -503,49 +647,56 @@ class DispatcherRun extends LnmsCommand
         $execTtl = (int) ceil($timeout) + 15;
         while ($queue !== [] && $pool->hasCapacity()) {
             $deviceId = array_shift($queue);
+
+            // Never acquire production locks during dry-run
+            if ($dryRun) {
+                $this->line("DRY-RUN {$jobPrefix}{$deviceId}");
+                continue;
+            }
+
+            if ($pool instanceof PersistentWorkerPool && $pool->isDeviceInFlight($deviceId)) {
+                $deferred[] = ['device_id' => $deviceId, 'retry_at' => microtime(true) + 1.0];
+                continue;
+            }
+
             $lockName = $lockPrefix . $deviceId;
             $execLockName = $execLockPrefix !== null ? $execLockPrefix . $deviceId : null;
 
-            $status = $lock->acquireStatus($lockName, $effectiveTtl);
-            if ($status === RedisLock::STATUS_UNAVAILABLE) {
+            $claim = $lock->acquireLease($lockName, $effectiveTtl);
+            if ($claim['status'] === RedisLock::STATUS_UNAVAILABLE) {
                 array_unshift($queue, $deviceId);
                 $lock->reconnect();
                 break;
             }
-            if ($status !== RedisLock::STATUS_ACQUIRED) {
+            if ($claim['status'] !== RedisLock::STATUS_ACQUIRED) {
                 continue;
             }
+            $claimToken = $claim['token'];
 
+            $execToken = null;
             if ($execLockName !== null) {
-                $execStatus = $lock->acquireStatus($execLockName, $execTtl);
-                if ($execStatus === RedisLock::STATUS_UNAVAILABLE) {
-                    $lock->release($lockName);
+                $exec = $lock->acquireLease($execLockName, $execTtl);
+                if ($exec['status'] === RedisLock::STATUS_UNAVAILABLE) {
+                    $lock->release($lockName, $claimToken);
                     array_unshift($queue, $deviceId);
                     $lock->reconnect();
                     break;
                 }
-                if ($execStatus !== RedisLock::STATUS_ACQUIRED) {
-                    // Previous cycle's poll is still running for this device; release cycle claim so it isn't overlapped
-                    $lock->release($lockName);
+                if ($exec['status'] !== RedisLock::STATUS_ACQUIRED) {
+                    // Previous cycle's poll is still running: release the new cycle claim and retry shortly within this bucket
+                    $lock->release($lockName, $claimToken);
+                    $deferred[] = ['device_id' => $deviceId, 'retry_at' => microtime(true) + 1.0];
                     continue;
                 }
+                $execToken = $exec['token'];
             }
 
-            if ($dryRun) {
-                $this->line("DRY-RUN {$jobPrefix}{$deviceId}");
+            $onComplete = static function () use ($lock, $lockName, $claimToken, $releaseOnComplete, $execLockName, $execToken): void {
                 if ($execLockName !== null) {
-                    $lock->release($execLockName);
-                }
-                $lock->release($lockName);
-                continue;
-            }
-
-            $onComplete = static function () use ($lock, $lockName, $releaseOnComplete, $execLockName): void {
-                if ($execLockName !== null) {
-                    $lock->release($execLockName);
+                    $lock->release($execLockName, $execToken);
                 }
                 if ($releaseOnComplete) {
-                    $lock->release($lockName);
+                    $lock->release($lockName, $claimToken);
                 }
             };
 
@@ -561,9 +712,9 @@ class DispatcherRun extends LnmsCommand
 
             if (! $spawned) {
                 if ($execLockName !== null) {
-                    $lock->release($execLockName);
+                    $lock->release($execLockName, $execToken);
                 }
-                $lock->release($lockName);
+                $lock->release($lockName, $claimToken);
                 array_unshift($queue, $deviceId);
                 break;
             }
@@ -571,56 +722,100 @@ class DispatcherRun extends LnmsCommand
     }
 
     /**
+     * Dispatch a scheduled task at most once per wall-clock interval using a persistent claim
+     * key plus a separate execution lock for overruns.
+     *
      * @param  list<string>  $cmd
-     * @return bool True when the singleton was spawned (or is already held by a peer); false on local capacity/Redis unavailability so the caller retries next tick.
+     * @return bool True when handled for this interval (spawned, dry-run, or already claimed); false to retry next tick.
      */
-    private function dispatchSingleton(
+    private function dispatchIntervalSingleton(
         WorkerPool $pool,
         RedisLock $lock,
-        string $lockName,
-        int $ttlSeconds,
+        string $claimName,
+        string $execName,
+        int $claimTtlSeconds,
+        int $execTimeoutSeconds,
         array $cmd,
         bool $dryRun,
         string $baseDir,
     ): bool {
+        if ($dryRun) {
+            $this->line("DRY-RUN {$claimName}");
+
+            return true;
+        }
+
         if (! $pool->hasCapacity()) {
             return false;
         }
-        // Add +15s grace buffer so the 5s SIGTERM->SIGKILL timeout window never outlives the Redis lock
-        $lockStatus = $lock->acquireStatus($lockName, $ttlSeconds + 15);
-        if ($lockStatus === RedisLock::STATUS_UNAVAILABLE) {
+
+        $claim = $lock->acquireLease($claimName, $claimTtlSeconds);
+        if ($claim['status'] === RedisLock::STATUS_UNAVAILABLE) {
             $lock->reconnect();
 
             return false;
         }
-        if ($lockStatus !== RedisLock::STATUS_ACQUIRED) {
+        if ($claim['status'] !== RedisLock::STATUS_ACQUIRED) {
             return true;
         }
+        $claimToken = $claim['token'];
 
-        if ($dryRun) {
-            $this->line("DRY-RUN {$lockName}");
-            $lock->release($lockName);
+        // Separate execution lock prevents overlapping overruns across interval boundaries
+        $exec = $lock->acquireLease($execName, $execTimeoutSeconds + 15);
+        if ($exec['status'] === RedisLock::STATUS_UNAVAILABLE) {
+            $lock->release($claimName, $claimToken);
+            $lock->reconnect();
 
+            return false;
+        }
+        if ($exec['status'] !== RedisLock::STATUS_ACQUIRED) {
+            // Prior interval's run is still executing; do not overlap it
             return true;
         }
+        $execToken = $exec['token'];
 
         $spawned = $pool->spawn(
-            $lockName,
+            $claimName,
             $cmd,
-            (float) $ttlSeconds,
-            static function () use ($lock, $lockName): void {
-                $lock->release($lockName);
+            (float) $execTimeoutSeconds,
+            static function () use ($lock, $execName, $execToken): void {
+                $lock->release($execName, $execToken);
             },
             $baseDir
         );
 
         if (! $spawned) {
-            $lock->release($lockName);
+            $lock->release($execName, $execToken);
+            $lock->release($claimName, $claimToken);
 
             return false;
         }
 
         return true;
+    }
+
+    /**
+     * Fetch distinct active poller groups for per-group ping scheduling when unrestricted.
+     *
+     * @return list<int>
+     */
+    public static function fetchActivePollerGroups(): array
+    {
+        /** @var array<int, int|string|null> $groups */
+        $groups = Device::query()
+            ->where('disabled', 0)
+            ->distinct()
+            ->pluck('poller_group')
+            ->all();
+
+        $parsed = [];
+        foreach ($groups as $g) {
+            $parsed[] = $g === null ? 0 : (int) $g;
+        }
+        $parsed = array_values(array_unique($parsed, SORT_NUMERIC));
+        sort($parsed, SORT_NUMERIC);
+
+        return $parsed !== [] ? $parsed : [0];
     }
 
     /**
@@ -714,6 +909,7 @@ class DispatcherRun extends LnmsCommand
      *
      * @param  list<int>  $pollerGroups
      * @param  array<string, array{depth:int, devices:int, worker_seconds:float, workers:int, frequency:int}>  $stats
+     * @return array{is_master: bool, token: ?string}
      */
     private static function reportClusterHealth(
         string $nodeId,
@@ -723,16 +919,28 @@ class DispatcherRun extends LnmsCommand
         RedisLock $lock,
         array $stats,
         bool $wasMaster = false,
-    ): bool {
+        ?string $masterToken = null,
+    ): array {
+        static $lastErrorLog = 0.0;
         $isMaster = false;
+        $nextToken = null;
         try {
-            $isMaster = $wasMaster
-                ? ($lock->renew('cluster:master', 120) || $lock->acquire('cluster:master', 120))
-                : $lock->acquire('cluster:master', 120);
+            if ($wasMaster && $lock->renew('cluster:master', 120, $masterToken)) {
+                $isMaster = true;
+                $nextToken = $masterToken;
+            } else {
+                $lease = $lock->acquireLease('cluster:master', 120);
+                if ($lease['status'] === RedisLock::STATUS_ACQUIRED) {
+                    $isMaster = true;
+                    $nextToken = $lease['token'];
+                }
+            }
 
-            $cluster = PollerCluster::query()->firstOrNew(['node_id' => $nodeId]);
+            $cluster = PollerCluster::query()->where('node_id', $nodeId)->first() ?? new PollerCluster();
             $cluster->node_id = $nodeId;
-            $cluster->poller_name = $pollerName;
+            if (! $cluster->exists || trim((string) $cluster->poller_name) === '') {
+                $cluster->poller_name = $pollerName;
+            }
             $cluster->poller_version = 'dispatcher-php';
             // Preserve all-groups ('') vs explicit group 0 ('0') and never persist one-off CLI overrides
             if (! $cluster->exists && $persistPollerGroups) {
@@ -742,11 +950,12 @@ class DispatcherRun extends LnmsCommand
             $cluster->master = $isMaster;
             $cluster->save();
 
+            // PollerClusterStat has no active $fillable; avoid firstOrNew([...]) mass-assignment guard failure
             foreach ($stats as $type => $row) {
-                $stat = PollerClusterStat::query()->firstOrNew([
-                    'parent_poller' => $cluster->id,
-                    'poller_type' => $type,
-                ]);
+                $stat = PollerClusterStat::query()
+                    ->where('parent_poller', $cluster->id)
+                    ->where('poller_type', $type)
+                    ->first() ?? new PollerClusterStat();
                 $stat->parent_poller = $cluster->id;
                 $stat->poller_type = $type;
                 $stat->depth = $row['depth'];
@@ -756,26 +965,40 @@ class DispatcherRun extends LnmsCommand
                 $stat->frequency = $row['frequency'];
                 $stat->save();
             }
-        } catch (\Throwable) {
-            // Best-effort UI heartbeat; never interrupt active polling
+        } catch (\Throwable $e) {
+            $now = microtime(true);
+            if (($now - $lastErrorLog) >= 60.0) {
+                $lastErrorLog = $now;
+                \Illuminate\Support\Facades\Log::warning('Dispatcher cluster health update failed: ' . $e->getMessage());
+            }
         }
 
-        return $isMaster;
+        return ['is_master' => $isMaster, 'token' => $nextToken];
     }
 
     /**
+     * Parse a comma-separated list of non-negative poller group IDs.
+     * Blank input returns [] (unrestricted). Any malformed token throws InvalidArgumentException
+     * so restricted nodes never silently widen to the entire fleet.
+     *
      * @return list<int>
      */
     public static function parsePollerGroups(string $raw): array
     {
-        $groups = [];
-        foreach (explode(',', trim($raw)) as $item) {
-            $item = trim($item);
-            if ($item !== '' && ctype_digit($item)) {
-                $groups[] = (int) $item;
-            }
+        $trimmed = trim($raw);
+        if ($trimmed === '') {
+            return [];
         }
-        $groups = array_unique($groups, SORT_NUMERIC);
+
+        $groups = [];
+        foreach (explode(',', $trimmed) as $item) {
+            $item = trim($item);
+            if ($item === '' || ! ctype_digit($item)) {
+                throw new \InvalidArgumentException("Invalid poller group ID '{$item}': expected a non-negative integer");
+            }
+            $groups[] = (int) $item;
+        }
+        $groups = array_values(array_unique($groups, SORT_NUMERIC));
         sort($groups, SORT_NUMERIC);
 
         return $groups;

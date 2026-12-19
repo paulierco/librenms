@@ -36,6 +36,9 @@ LUA;
     /** @var array<string, array{owner: string, expires_at: float}> */
     private array $localLocks = [];
 
+    /** @var array<string, string> Last acquired token per lock name (fallback when caller omits explicit token). */
+    private array $lastTokens = [];
+
     private float $lastLocalPrune = 0.0;
 
     private float $lastReconnectAttempt = 0.0;
@@ -158,27 +161,45 @@ LUA;
      */
     public function acquireStatus(string $name, int $ttlSeconds = 300): string
     {
+        return $this->acquireLease($name, $ttlSeconds)['status'];
+    }
+
+    /**
+     * Tri-state lock acquisition returning a unique per-acquisition lease token.
+     * Callers should pass the returned token to renew(), release(), and isHeldByUs()
+     * so a delayed callback from an earlier lease can never delete a replacement lease.
+     *
+     * @return array{status: string, token: ?string}
+     */
+    public function acquireLease(string $name, int $ttlSeconds = 300): array
+    {
         $ttl = max(1, $ttlSeconds);
         $key = $this->prefix . $name;
+        $token = $this->ownerId() . ':' . bin2hex(random_bytes(8));
 
         if ($this->redis instanceof Connection) {
             try {
                 /** @phpstan-ignore arguments.count, argument.type */
-                $res = $this->redis->set($key, $this->ownerId(), 'EX', $ttl, 'NX');
+                $res = $this->redis->set($key, $token, 'EX', $ttl, 'NX');
                 $ok = $res === true || ((is_string($res) || $res instanceof \Stringable) && (string) $res === 'OK');
+                if ($ok) {
+                    $this->lastTokens[$key] = $token;
 
-                return $ok ? self::STATUS_ACQUIRED : self::STATUS_BUSY;
+                    return ['status' => self::STATUS_ACQUIRED, 'token' => $token];
+                }
+
+                return ['status' => self::STATUS_BUSY, 'token' => null];
             } catch (\Throwable) {
                 if ($this->preferDistributed) {
                     $this->redis = null;
                 }
 
-                return self::STATUS_UNAVAILABLE;
+                return ['status' => self::STATUS_UNAVAILABLE, 'token' => null];
             }
         }
 
         if ($this->preferDistributed) {
-            return self::STATUS_UNAVAILABLE;
+            return ['status' => self::STATUS_UNAVAILABLE, 'token' => null];
         }
 
         $now = microtime(true);
@@ -186,15 +207,16 @@ LUA;
 
         $existing = $this->localLocks[$key] ?? null;
         if ($existing !== null && $existing['expires_at'] > $now) {
-            return self::STATUS_BUSY;
+            return ['status' => self::STATUS_BUSY, 'token' => null];
         }
 
         $this->localLocks[$key] = [
-            'owner' => $this->ownerId(),
+            'owner' => $token,
             'expires_at' => $now + $ttl,
         ];
+        $this->lastTokens[$key] = $token;
 
-        return self::STATUS_ACQUIRED;
+        return ['status' => self::STATUS_ACQUIRED, 'token' => $token];
     }
 
     /**
@@ -209,20 +231,21 @@ LUA;
         $this->lastLocalPrune = $ts;
         foreach ($this->localLocks as $k => $entry) {
             if ($entry['expires_at'] <= $ts) {
-                unset($this->localLocks[$k]);
+                unset($this->localLocks[$k], $this->lastTokens[$k]);
             }
         }
     }
 
-    public function renew(string $name, int $ttlSeconds = 300): bool
+    public function renew(string $name, int $ttlSeconds = 300, ?string $token = null): bool
     {
         $ttl = max(1, $ttlSeconds);
         $key = $this->prefix . $name;
+        $expectedToken = $token ?? ($this->lastTokens[$key] ?? $this->ownerId());
 
         if ($this->redis instanceof Connection) {
             try {
                 /** @phpstan-ignore arguments.count, argument.type, argument.type */
-                $res = $this->redis->eval(self::LUA_RENEW, 1, $key, $this->ownerId(), (string) $ttl);
+                $res = $this->redis->eval(self::LUA_RENEW, 1, $key, $expectedToken, (string) $ttl);
 
                 return (int) $res === 1;
             } catch (\Throwable) {
@@ -240,7 +263,7 @@ LUA;
 
         $now = microtime(true);
         $existing = $this->localLocks[$key] ?? null;
-        if ($existing === null || $existing['expires_at'] <= $now || $existing['owner'] !== $this->ownerId()) {
+        if ($existing === null || $existing['expires_at'] <= $now || $existing['owner'] !== $expectedToken) {
             return false;
         }
 
@@ -249,16 +272,21 @@ LUA;
         return true;
     }
 
-    public function release(string $name): bool
+    public function release(string $name, ?string $token = null): bool
     {
         $key = $this->prefix . $name;
+        $expectedToken = $token ?? ($this->lastTokens[$key] ?? $this->ownerId());
 
         if ($this->redis instanceof Connection) {
             try {
                 /** @phpstan-ignore arguments.count, argument.type, argument.type */
-                $res = $this->redis->eval(self::LUA_UNLOCK, 1, $key, $this->ownerId());
+                $res = $this->redis->eval(self::LUA_UNLOCK, 1, $key, $expectedToken);
+                $ok = (int) $res === 1;
+                if ($ok && ($this->lastTokens[$key] ?? null) === $expectedToken) {
+                    unset($this->lastTokens[$key]);
+                }
 
-                return (int) $res === 1;
+                return $ok;
             } catch (\Throwable) {
                 if ($this->preferDistributed) {
                     $this->redis = null;
@@ -273,24 +301,28 @@ LUA;
         }
 
         $existing = $this->localLocks[$key] ?? null;
-        if ($existing === null || $existing['owner'] !== $this->ownerId()) {
+        if ($existing === null || $existing['owner'] !== $expectedToken) {
             return false;
         }
 
         unset($this->localLocks[$key]);
+        if (($this->lastTokens[$key] ?? null) === $expectedToken) {
+            unset($this->lastTokens[$key]);
+        }
 
         return true;
     }
 
-    public function isHeldByUs(string $name): bool
+    public function isHeldByUs(string $name, ?string $token = null): bool
     {
         $key = $this->prefix . $name;
+        $expectedToken = $token ?? ($this->lastTokens[$key] ?? $this->ownerId());
 
         if ($this->redis instanceof Connection) {
             try {
                 $val = $this->redis->get($key);
 
-                return is_string($val) && $val === $this->ownerId();
+                return is_string($val) && $val === $expectedToken;
             } catch (\Throwable) {
                 if ($this->preferDistributed) {
                     $this->redis = null;
@@ -308,6 +340,6 @@ LUA;
 
         return $existing !== null
             && $existing['expires_at'] > microtime(true)
-            && $existing['owner'] === $this->ownerId();
+            && $existing['owner'] === $expectedToken;
     }
 }
