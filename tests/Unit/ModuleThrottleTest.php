@@ -101,6 +101,22 @@ final class ModuleThrottleTest extends TestCase
         $this->assertFalse(ModuleThrottle::shouldSkip(5, 'vlans', false, 1000));
     }
 
+    public function test_force_read_failure_does_not_skip(): void
+    {
+        LibrenmsConfig::set('poller_module_throttle.enable', true);
+        LibrenmsConfig::set('poller_module_throttle.intervals', ['stp' => 1800]);
+
+        ModuleThrottle::setTestHooks(static function (string $key, string $field): string {
+            if (str_ends_with($key, ':force')) {
+                throw new \RuntimeException('Force read failed');
+            }
+
+            return '1000';
+        });
+
+        $this->assertFalse(ModuleThrottle::shouldSkip(5, 'stp', false, 1100));
+    }
+
     public function test_default_intervals_exclude_graph_and_rrd_modules_and_disabled_trigger_is_noop(): void
     {
         $this->assertArrayNotHasKey('os', ModuleThrottle::DEFAULT_INTERVALS);

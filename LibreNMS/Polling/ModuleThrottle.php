@@ -106,14 +106,20 @@ final class ModuleThrottle
         $nowTs = $now !== null ? (float) $now : microtime(true);
         $prefix = self::redisPrefix();
 
-        $lastTs = self::readTimestamp("{$prefix}:device:{$deviceId}:{$module}", 'ts');
-        if ($lastTs === null || $lastTs <= 0.0) {
-            return false;
-        }
+        try {
+            $lastTs = self::readTimestampOrThrow("{$prefix}:device:{$deviceId}:{$module}", 'ts');
+            if ($lastTs === null || $lastTs <= 0.0) {
+                return false;
+            }
 
-        // Event-driven refresh trigger (e.g. device reboot, syslog/trap)
-        $forceTs = self::readTimestamp("{$prefix}:device:{$deviceId}:force", 'ts');
-        if ($forceTs !== null && $forceTs > $lastTs) {
+            // Event-driven refresh trigger (e.g. device reboot, syslog/trap)
+            $forceTs = self::readTimestampOrThrow("{$prefix}:device:{$deviceId}:force", 'ts');
+            if ($forceTs !== null && $forceTs > $lastTs) {
+                return false;
+            }
+        } catch (\Throwable $throwable) {
+            Log::debug('ModuleThrottle Redis read failed (failing open): ' . $throwable->getMessage());
+
             return false;
         }
 
@@ -178,22 +184,18 @@ final class ModuleThrottle
         return rtrim($prefix !== '' ? $prefix : 'librenms:module_throttle', ':');
     }
 
-    private static function readTimestamp(string $key, string $field): ?float
+    private static function readTimestampOrThrow(string $key, string $field): ?float
     {
-        try {
-            $raw = self::$redisHashReader !== null
-                ? (self::$redisHashReader)($key, $field)
-                : Redis::connection()->hGet($key, $field);
+        $raw = self::$redisHashReader !== null
+            ? (self::$redisHashReader)($key, $field)
+            : Redis::connection()->hGet($key, $field);
 
-            if ($raw === null || $raw === false || $raw === '') {
-                return null;
-            }
+        if ($raw === null || $raw === false || $raw === '') {
+            return null;
+        }
 
-            if (is_numeric($raw)) {
-                return (float) $raw;
-            }
-        } catch (\Throwable $throwable) {
-            Log::debug('ModuleThrottle Redis read failed (failing open): ' . $throwable->getMessage());
+        if (is_numeric($raw)) {
+            return (float) $raw;
         }
 
         return null;

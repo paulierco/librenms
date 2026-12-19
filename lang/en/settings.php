@@ -1767,7 +1767,7 @@ return [
                 'stp' => ['description' => 'STP poll interval'],
                 'arp-table' => ['description' => 'ARP table poll interval'],
                 'fdb-table' => ['description' => 'FDB table poll interval'],
-                'entity-physical' => ['description' => 'Entity Physical poll interval'],
+                'entity-physical' => ['description' => 'Entity Physical poll interval', 'help' => 'Discovery-only on stock LibreNMS (EntityPhysical::poll() is a no-op); reserved for installs with custom polling hooks.'],
                 'entity-state' => ['description' => 'Entity State poll interval'],
                 'packages' => ['description' => 'Packages poll interval'],
             ],

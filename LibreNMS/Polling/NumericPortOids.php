@@ -584,7 +584,8 @@ final class NumericPortOids
                 ? (self::IANA_IF_TYPE_ENUM[(int) $trimmed] ?? $trimmed)
                 : $trimmed,
             'ifPhysAddress' => self::decodePhysAddress($trimmed),
-            'ifDescr', 'ifName', 'ifAlias' => self::decodeTextString($trimmed, $hexStrings),
+            'ifDescr', 'ifName' => trim(self::decodeTextString($trimmed, $hexStrings)),
+            'ifAlias' => self::decodeTextString($trimmed, $hexStrings),
             default => self::stripOuterQuotes($trimmed),
         };
     }
@@ -639,6 +640,7 @@ final class NumericPortOids
         return new SnmpQueryOptions(
             mibs: [],
             mibDirs: [],
+            noMibs: true,
             tolerateUnorderedIndexes: $allowUnordered,
             oidFormat: SnmpOidOutput::Numeric,
             numericEnums: true,

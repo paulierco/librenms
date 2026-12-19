@@ -36,11 +36,19 @@ class NetSnmpOptions
             resolve(Binaries::class)->path($command),
         ];
 
-        if ($options->mibs !== []) {
+        if ($options->noMibs) {
+            array_push($cmd, '-M', '', '-m', '');
+        } elseif ($options->mibs !== []) {
             array_push(
                 $cmd,
                 '-M', implode(':', $options->mibDirs ?: [LibrenmsConfig::get('mib_dir')]),
                 '-m', implode(':', $options->mibs),
+            );
+        } elseif ($options->mibDirs !== []) {
+            array_push(
+                $cmd,
+                '-M', implode(':', $options->mibDirs),
+                '-m', '',
             );
         } else {
             array_push($cmd, '-M', '', '-m', '');
