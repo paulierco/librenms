@@ -76,11 +76,19 @@ readonly class NetSnmp implements SnmpBackendInterface, SnmpTranslatorInterface
 
         $cmd = [$this->binaries->path('snmptranslate')];
 
-        if ($options->mibs !== []) {
+        if ($options->noMibs) {
+            array_push($cmd, '-M', '', '-m', '');
+        } elseif ($options->mibs !== []) {
             array_push(
                 $cmd,
                 '-M', implode(':', $options->mibDirs ?: [LibrenmsConfig::get('mib_dir')]),
                 '-m', implode(':', $options->mibs),
+            );
+        } elseif ($options->mibDirs !== []) {
+            array_push(
+                $cmd,
+                '-M', implode(':', $options->mibDirs),
+                '-m', '',
             );
         } elseif ($oidObj->isNumeric()) {
             array_push($cmd, '-M', '', '-m', '');

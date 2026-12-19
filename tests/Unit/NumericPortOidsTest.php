@@ -252,6 +252,48 @@ final class NumericPortOidsTest extends TestCase
         $this->assertSame(SnmpStringOutput::Hex, $capturedOptions->stringFormat);
         $this->assertTrue($capturedOptions->tolerateUnorderedIndexes);
         $this->assertFalse($capturedOptions->allowBulk);
+        $this->assertTrue($capturedOptions->noMibs);
         $this->assertSame('Gi0/1', $stats[1]['ifDescr']);
+    }
+
+    public function testPaddedHexIfNameAndIfDescrAreTrimmedBeforePortLookup(): void
+    {
+        $stats = NumericPortOids::mergeNumericValues(
+            [
+                '.1.3.6.1.2.1.31.1.1.1.1.1' => '47 69 31 2F 30 2F 31',
+                '.1.3.6.1.2.1.31.1.1.1.1.2' => '47 69 31 2F 30 2F 31 20',
+                '.1.3.6.1.2.1.31.1.1.1.1.3' => '20 47 69 31 2F 30 2F 31',
+                '.1.3.6.1.2.1.2.2.1.2.2' => '47 69 31 2F 30 2F 31 20',
+                '.1.3.6.1.2.1.2.2.1.2.3' => '20 47 69 31 2F 30 2F 31',
+            ],
+            [],
+            hexStrings: true,
+        );
+
+        $this->assertSame('Gi1/0/1', $stats[1]['ifName']);
+        $this->assertSame('Gi1/0/1', $stats[2]['ifName']);
+        $this->assertSame('Gi1/0/1', $stats[3]['ifName']);
+        $this->assertSame('Gi1/0/1', $stats[2]['ifDescr']);
+        $this->assertSame('Gi1/0/1', $stats[3]['ifDescr']);
+    }
+
+    public function testEmptyMibsListPreservesCustomMibDirWhenNoMibsFlagIsFalse(): void
+    {
+        $parser = new \LibreNMS\Data\Source\Snmp\NetSnmpOptions;
+        $config = SnmpConfig::make(new SnmpPollingMethod()->defaults(), new SnmpCommunitySecretData('public'));
+
+        $customOpts = new SnmpQueryOptions(mibs: [], mibDirs: ['/tmp/custom-mibs'], noMibs: false);
+        $customCmd = $parser->buildCli('snmpget', '127.0.0.1', ['REVIEW-MIB::reviewValue.0'], $config, $customOpts);
+        $mIdx = array_search('-M', $customCmd, true);
+        $this->assertNotFalse($mIdx);
+        $this->assertSame('/tmp/custom-mibs', $customCmd[$mIdx + 1]);
+        $this->assertSame('', $customCmd[$mIdx + 3]);
+
+        $zeroOpts = new SnmpQueryOptions(mibs: [], mibDirs: ['/tmp/custom-mibs'], noMibs: true);
+        $zeroCmd = $parser->buildCli('snmpget', '127.0.0.1', ['.1.3.6.1.2.1.1.1.0'], $config, $zeroOpts);
+        $zIdx = array_search('-M', $zeroCmd, true);
+        $this->assertNotFalse($zIdx);
+        $this->assertSame('', $zeroCmd[$zIdx + 1]);
+        $this->assertSame('', $zeroCmd[$zIdx + 3]);
     }
 }

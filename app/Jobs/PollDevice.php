@@ -225,7 +225,8 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
                     $prevUptime = $module === 'core' ? (int) ($this->device->uptime ?? 0) : null;
                     $moduleStartedAt = microtime(true);
                     $instance->poll($this->os, $datastore);
-                    if ($this->device->status) {
+                    $refreshCompleted = ! ($instance instanceof \LibreNMS\Modules\Packages) || $instance->lastRefreshCompleted();
+                    if ($this->device->status && $refreshCompleted) {
                         ModuleThrottle::recordPolled($this->device->device_id, $module, $moduleStartedAt);
                     }
 

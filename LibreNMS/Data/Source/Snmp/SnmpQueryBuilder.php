@@ -137,12 +137,16 @@ class SnmpQueryBuilder implements SnmpQueryInterface
     public function mibs(array $mibs, bool $append = true): SnmpQueryInterface
     {
         $this->options->mibs = $append ? array_merge($this->options->mibs, $mibs) : $mibs;
+        if (! $append && $mibs !== []) {
+            $this->options->noMibs = false;
+        }
 
         return $this;
     }
 
     public function noMibs(): SnmpQueryInterface
     {
+        $this->options->noMibs = true;
         $this->options->mibs = [];
         $this->options->mibDirs = [];
         $this->options->oidFormat = SnmpOidOutput::Numeric;
@@ -379,7 +383,7 @@ class SnmpQueryBuilder implements SnmpQueryInterface
 
     private function prepareMibDirs(): void
     {
-        if ($this->options->mibs === []) {
+        if ($this->options->noMibs) {
             $this->options->mibDirs = [];
 
             return;
