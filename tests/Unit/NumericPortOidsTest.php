@@ -313,7 +313,7 @@ final class NumericPortOidsTest extends TestCase
             'ifName' => 'Gi1/0/1',
             'ifDescr' => 'Gi1/0/1',
             'ifAlias' => 'KEEP',
-            'deleted' => 0,
+            'deleted' => false,
         ]);
         $activePort->port_id = 42;
 
@@ -352,15 +352,15 @@ final class NumericPortOidsTest extends TestCase
                 $walkAccepted = $includeFilter->accepts($walkStats[1]);
                 $getAccepted = $includeFilter->accepts($getStats[1]);
 
-                // Active port keeps the same port_id and deleted = 0 across repeated polls
+                // Active port keeps the same port_id and deleted = false across repeated polls
                 if (! $walkAccepted || ! $getAccepted) {
-                    $activePort->deleted = 1;
+                    $activePort->deleted = true;
                 }
 
                 $this->assertTrue($walkAccepted);
                 $this->assertTrue($getAccepted);
                 $this->assertSame(42, $activePort->port_id);
-                $this->assertSame(0, $activePort->deleted);
+                $this->assertFalse($activePort->deleted);
             }
 
             // Exclusion-only anchored alias rule rejects padded aliases too
