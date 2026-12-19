@@ -193,7 +193,7 @@ final class FastPollerTest extends TestCase
         $this->assertFalse(FastPoller::shouldSkipPhpPorts(42, $now + 60, ['device_id' => 42, 'os' => 'exalink-fusion']));
         $this->assertFalse(FastPoller::shouldSkipPhpPorts(42, $now + 60, ['device_id' => 42, 'os' => 'ciscosb']));
 
-        LibrenmsConfig::set('os.generic.bad_ifXEntry', ['BadSwitch1000']);
+        LibrenmsConfig::set('os.generic.ports.ifXTable.broken_hardware', ['BadSwitch1000']);
         $this->assertFalse(FastPoller::shouldSkipPhpPorts(42, $now + 60, ['device_id' => 42, 'os' => 'generic', 'hardware' => 'badswitch1000']));
     }
 

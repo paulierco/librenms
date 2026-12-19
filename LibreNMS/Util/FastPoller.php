@@ -147,12 +147,13 @@ final class FastPoller
 
             $hardware = strtolower((string) ($device['hardware'] ?? ''));
             if ($hardware !== '') {
-                $badIfX = LibrenmsConfig::get("os.{$os}.bad_ifXEntry", []);
-                if (is_array($badIfX)) {
-                    foreach ($badIfX as $entry) {
-                        if (is_string($entry) && strtolower($entry) === $hardware) {
-                            return true;
-                        }
+                $badIfX = array_merge(
+                    (array) LibrenmsConfig::get("os.{$os}.ports.ifXTable.broken_hardware", []),
+                    (array) LibrenmsConfig::get("os.{$os}.bad_ifXEntry", []),
+                );
+                foreach ($badIfX as $entry) {
+                    if (is_string($entry) && strtolower($entry) === $hardware) {
+                        return true;
                     }
                 }
             }

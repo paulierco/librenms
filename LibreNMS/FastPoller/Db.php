@@ -874,7 +874,10 @@ final class Db
             }
             if ($hardware !== '' && class_exists(\App\Facades\LibrenmsConfig::class)) {
                 try {
-                    $badIfX = \App\Facades\LibrenmsConfig::get("os.{$os}.bad_ifXEntry", []);
+                    $badIfX = array_merge(
+                        (array) \App\Facades\LibrenmsConfig::get("os.{$os}.ports.ifXTable.broken_hardware", []),
+                        (array) \App\Facades\LibrenmsConfig::get("os.{$os}.bad_ifXEntry", []),
+                    );
                     if (is_array($badIfX)) {
                         $hwLower = strtolower($hardware);
                         foreach ($badIfX as $entry) {
