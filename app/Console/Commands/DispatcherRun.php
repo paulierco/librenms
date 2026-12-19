@@ -104,8 +104,8 @@ class DispatcherRun extends LnmsCommand
         }
         try {
             $pollerGroups = self::parsePollerGroups($pollerGroupRaw);
-        } catch (\InvalidArgumentException $e) {
-            $this->error("Invalid poller group selector from {$groupSource} ('{$pollerGroupRaw}'): {$e->getMessage()}");
+        } catch (\InvalidArgumentException $invalidArgumentException) {
+            $this->error("Invalid poller group selector from {$groupSource} ('{$pollerGroupRaw}'): {$invalidArgumentException->getMessage()}");
 
             return self::FAILURE;
         }
@@ -965,11 +965,11 @@ class DispatcherRun extends LnmsCommand
                 $stat->frequency = $row['frequency'];
                 $stat->save();
             }
-        } catch (\Throwable $e) {
+        } catch (\Throwable $throwable) {
             $now = microtime(true);
             if (($now - $lastErrorLog) >= 60.0) {
                 $lastErrorLog = $now;
-                \Illuminate\Support\Facades\Log::warning('Dispatcher cluster health update failed: ' . $e->getMessage());
+                \Illuminate\Support\Facades\Log::warning('Dispatcher cluster health update failed: ' . $throwable->getMessage());
             }
         }
 
