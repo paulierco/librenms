@@ -119,6 +119,7 @@ final class PersistentWorkerPool
                 return true;
             }
         }
+
         return array_any($this->terminating, static fn ($entry): bool => $entry['device_id'] === $deviceId);
     }
 
