@@ -55,10 +55,10 @@ final class ModuleThrottle
     }
 
     /** @var (callable(string, string): mixed)|null */
-    private static $redisHashReader = null;
+    private static $redisHashReader;
 
     /** @var (callable(string, string, string, int): void)|null */
-    private static $redisHashWriter = null;
+    private static $redisHashWriter;
 
     public static function isEnabled(): bool
     {
@@ -190,7 +190,7 @@ final class ModuleThrottle
             ? (self::$redisHashReader)($key, $field)
             : Redis::connection()->hGet($key, $field);
 
-        if ($raw === null || $raw === false || $raw === '') {
+        if (in_array($raw, [null, false, ''], true)) {
             return null;
         }
 
