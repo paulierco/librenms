@@ -19,10 +19,10 @@ use Illuminate\Support\Facades\Redis;
 final class FastPoller
 {
     /** @var (callable(string, string): mixed)|null */
-    private static $redisHashReader = null;
+    private static $redisHashReader;
 
     /** @var (callable(string, string, string, int): void)|null */
-    private static $redisHashWriter = null;
+    private static $redisHashWriter;
 
     public static function isEnabled(): bool
     {
