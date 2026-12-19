@@ -38,6 +38,7 @@ use LibreNMS\Interfaces\Module;
 use LibreNMS\Interfaces\Polling\StoragePolling;
 use LibreNMS\OS;
 use LibreNMS\RRD\RrdDefinition;
+use LibreNMS\Util\FastPoller;
 use LibreNMS\Traits\RequiresPollingMethod;
 use LibreNMS\Util\Number;
 
@@ -78,6 +79,12 @@ class Storage implements Module
      */
     public function poll(OS $os, WriteInterface $datastore): void
     {
+        if (FastPoller::shouldSkipPhpStorage((int) $os->getDevice()->device_id)) {
+            Log::info('Storage module skipped: polled by fast-poller sidecar.');
+
+            return;
+        }
+
         $storages = $os->getDevice()->storage;
 
         if ($storages->isEmpty()) {

@@ -15,6 +15,7 @@ use LibreNMS\Interfaces\Polling\ProcessorPolling;
 use LibreNMS\OS;
 use LibreNMS\RRD\RrdDefinition;
 use LibreNMS\Traits\RequiresPollingMethod;
+use LibreNMS\Util\FastPoller;
 use SnmpQuery;
 
 class Processors implements Module
@@ -63,6 +64,12 @@ class Processors implements Module
      */
     public function poll(OS $os, WriteInterface $datastore): void
     {
+        if (FastPoller::shouldSkipPhpProcessors((int) $os->getDevice()->device_id)) {
+            Log::info('Processors module skipped: polled by fast-poller sidecar.');
+
+            return;
+        }
+
         $processors = $os->getDevice()->processors;
 
         if ($processors->isEmpty()) {

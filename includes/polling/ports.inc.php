@@ -3,12 +3,20 @@
 use App\Facades\DeviceCache;
 use App\Facades\LibrenmsConfig;
 use App\Models\Eventlog;
+use Illuminate\Support\Facades\Log;
 use LibreNMS\Enum\Severity;
 use LibreNMS\Ports\PortFilter;
 use LibreNMS\RRD\RrdDefinition;
 use LibreNMS\Util\Debug;
+use LibreNMS\Util\FastPoller;
 use LibreNMS\Util\Mac;
 use LibreNMS\Util\Number;
+
+if (FastPoller::shouldSkipPhpPorts((int) ($device['device_id'] ?? 0), null, $device)) {
+    Log::info('Ports module skipped: polled by fast-poller sidecar.');
+
+    return;
+}
 
 // Build SNMP Cache Array
 $data_oids = [
@@ -877,6 +885,8 @@ foreach ($ports as $port) {
 $updated = DB::table('ports')->whereIntegerInRaw('port_id', $globally_updated_port_ids)->update($device_global_ports);
 
 d_echo("$updated updated\n");
+
+FastPoller::markPhpPortsSynced((int) ($device['device_id'] ?? 0));
 
 // Clear Variables Here
 unset($port_stats, $ports_found, $data_oids, $stat_oids, $stat_oids_db, $stat_oids_db_extended, $cisco_oids, $pagp_oids, $ifmib_oids, $hc_test, $ports_mapped, $ports, $_stat_oids, $rrd_def);
