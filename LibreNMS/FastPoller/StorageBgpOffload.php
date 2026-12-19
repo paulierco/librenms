@@ -178,7 +178,7 @@ final class StorageBgpOffload
             return null;
         }
         $rounded = round($val);
-        if (! is_finite($rounded) || $rounded < 0.0 || $rounded >= self::INT64_OVERFLOW_BOUND) {
+        if ($rounded >= self::INT64_OVERFLOW_BOUND) {
             return null;
         }
 
