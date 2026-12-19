@@ -10,7 +10,6 @@ use App\Models\DevicePollingMethod;
 use App\Models\Secret;
 use Illuminate\Database\Eloquent\Collection;
 use LibreNMS\Data\Source\Snmp\NetSnmpOptions;
-use LibreNMS\Data\Source\Snmp\NetSnmpOptions;
 use LibreNMS\Data\Source\Snmp\SnmpBackendInterface;
 use LibreNMS\Data\Source\Snmp\SnmpQueryBuilder;
 use LibreNMS\Data\Source\Snmp\SnmpQueryOptions;
