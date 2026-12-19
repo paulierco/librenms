@@ -944,7 +944,7 @@ class DispatcherRun extends LnmsCommand
             $cluster->poller_version = 'dispatcher-php';
             // Preserve all-groups ('') vs explicit group 0 ('0') and never persist one-off CLI overrides
             if (! $cluster->exists && $persistPollerGroups) {
-                $cluster->poller_groups = $pollerGroups === [] ? '' : implode(',', $pollerGroups);
+                $cluster->poller_groups = implode(',', $pollerGroups);
             }
             $cluster->last_report = now();
             $cluster->master = $isMaster;
