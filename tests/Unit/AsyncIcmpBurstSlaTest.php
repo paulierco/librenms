@@ -74,6 +74,16 @@ final class AsyncIcmpBurstSlaTest extends TestCase
         $this->assertStringNotContainsString("\n", $sanitized);
     }
 
+    public function test_parse_poller_groups_rejects_malformed_tokens(): void
+    {
+        $this->assertSame([], FastPingRun::parsePollerGroups(''));
+        $this->assertSame([0], FastPingRun::parsePollerGroups('0'));
+        $this->assertSame([1, 3], FastPingRun::parsePollerGroups('3, 1, 3'));
+
+        $this->expectException(\InvalidArgumentException::class);
+        FastPingRun::parsePollerGroups('2,abc');
+    }
+
     public function test_fair_dns_budget_converges_large_hostname_fleet_without_tail_starvation(): void
     {
         FastPingRun::resetDnsState();

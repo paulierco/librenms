@@ -23,8 +23,8 @@ class FastPingRun extends LnmsCommand
     private const int DNS_NEGATIVE_CACHE_TTL_SEC = 300;
     private const int DNS_CACHE_JITTER_SEC = 120;
     private const int MAX_STALE_DNS_AGE_SEC = 1800;
-    private const int MAX_DNS_LOOKUPS_PER_SWEEP = 50;
-    private const float MAX_DNS_WALL_TIME_SEC = 2.5;
+    private const int MAX_DNS_LOOKUPS_PER_SWEEP = 250;
+    private const float MAX_DNS_WALL_TIME_SEC = 4.0;
     private const int DNS_CACHE_MAX_ENTRIES = 50_000;
     private const int VM_WRITE_CHUNK = 5000;
     private const int REDIS_PIPELINE_CHUNK = 500;
@@ -62,7 +62,14 @@ class FastPingRun extends LnmsCommand
         $vmWriteUrl = self::resolveVictoriaMetricsWriteUrl();
         $vmToken = (string) LibrenmsConfig::get('victoriametrics.token', '');
         $runOnce = (bool) $this->option('once');
-        $pollerGroups = self::resolvePollerGroups($this->option('poller-group'));
+        $cliPollerGroup = $this->option('poller-group');
+        try {
+            $pollerGroups = self::resolvePollerGroups($cliPollerGroup);
+        } catch (\InvalidArgumentException $invalidArgumentException) {
+            $this->error($invalidArgumentException->getMessage());
+
+            return self::INVALID;
+        }
 
         $redisPrefix = trim((string) LibrenmsConfig::get('fast_ping.redis_prefix', 'librenms:fastping'), ':');
         if ($redisPrefix === '') {
@@ -88,6 +95,19 @@ class FastPingRun extends LnmsCommand
 
         while ($this->running) {
             $t0 = microtime(true);
+            // Refresh DB-derived poller group assignments each cycle unless overridden on CLI
+            if ($cliPollerGroup === null) {
+                try {
+                    $pollerGroups = self::resolvePollerGroups(null);
+                } catch (\InvalidArgumentException $invalidArgumentException) {
+                    $this->warn('Invalid stored poller group assignment (skipping sweep): ' . $invalidArgumentException->getMessage());
+                    if ($runOnce) {
+                        return self::FAILURE;
+                    }
+                    usleep(1_000_000);
+                    continue;
+                }
+            }
             try {
                 $targets = self::loadPingTargets($pollerGroups);
                 if (self::$lastDeferredDnsCount > 0) {
@@ -118,6 +138,7 @@ class FastPingRun extends LnmsCommand
                             'ts' => (string) $nowTs,
                             'xmt' => (string) $r['xmt'],
                             'rcv' => (string) $r['rcv'],
+                            'duplicates' => (string) ($r['duplicates'] ?? 0),
                             'loss_pct' => $lossStr,
                             'min_ms' => sprintf('%.3f', $r['min_ms']),
                             'avg_ms' => sprintf('%.3f', $r['avg_ms']),
@@ -473,17 +494,29 @@ class FastPingRun extends LnmsCommand
     }
 
     /**
+     * Parse a comma-separated list of non-negative poller group IDs.
+     * Blank input returns [] (unrestricted). Malformed tokens throw InvalidArgumentException
+     * so restricted nodes never silently widen to all devices.
+     *
      * @return list<int>
      */
     public static function parsePollerGroups(string $raw): array
     {
-        $groups = [];
-        foreach (explode(',', trim($raw)) as $item) {
-            $item = trim($item);
-            if ($item !== '' && ctype_digit($item)) {
-                $groups[] = (int) $item;
-            }
+        $trimmed = trim($raw);
+        if ($trimmed === '') {
+            return [];
         }
+
+        $groups = [];
+        foreach (explode(',', $trimmed) as $item) {
+            $item = trim($item);
+            if ($item === '' || ! ctype_digit($item)) {
+                throw new \InvalidArgumentException("Invalid poller group ID '{$item}': expected a non-negative integer");
+            }
+            $groups[] = (int) $item;
+        }
+        $groups = array_values(array_unique($groups, SORT_NUMERIC));
+        sort($groups, SORT_NUMERIC);
 
         return $groups;
     }
