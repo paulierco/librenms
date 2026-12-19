@@ -440,12 +440,12 @@ final class SnmpV3
             : null;
 
         // Never accept unauthenticated/uncredentialed non-Report SNMPv3 packets
-        if ($creds === null && ! ($isReport && $allowUnauthReport)) {
+        if ($creds === null && (! $isReport || ! $allowUnauthReport)) {
             return null;
         }
 
         // Enforce required security level, username, and contextName on all non-report responses (and reports unless explicitly allowed)
-        if ($creds !== null && ! ($isReport && $allowUnauthReport)) {
+        if ($creds !== null && (! $isReport || ! $allowUnauthReport)) {
             $level = strtolower($creds['auth_level']);
             $reqAuth = $level === 'authnopriv' || $level === 'authpriv';
             $reqPriv = $level === 'authpriv';
@@ -465,7 +465,7 @@ final class SnmpV3
         }
 
         // RFC 3414 §3.2.7a timeliness check against expected engine state
-        if ($expectedEngine !== null && ! ($isReport && $allowUnauthReport)) {
+        if ($expectedEngine !== null && (! $isReport || ! $allowUnauthReport)) {
             if ($expectedEngine['engine_id'] !== '' && $engineId !== $expectedEngine['engine_id']) {
                 return null;
             }
