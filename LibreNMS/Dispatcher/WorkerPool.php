@@ -51,7 +51,7 @@ final class WorkerPool
             return false;
         }
 
-        return ! ($this->memoryGate instanceof MemoryPressureGate && $this->memoryGate->isUnderPressure());
+        return ! $this->memoryGate instanceof MemoryPressureGate || ! $this->memoryGate->isUnderPressure();
     }
 
     /**
