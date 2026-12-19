@@ -394,12 +394,13 @@ final class Db
             ? ' INNER JOIN devices d ON d.device_id = t.device_id WHERE d.disabled = 0 AND d.poller_group IN (' . implode(',', array_fill(0, count($pollerGroups), '?')) . ')'
             : ' INNER JOIN devices d ON d.device_id = t.device_id WHERE d.disabled = 0';
 
-        // Load per-port alias (`ifName:<ifName>`) and speed (`ifSpeed:<ifName>`) overrides from devices_attribs
+        // Load per-port overrides (`ifName:<ifName>`, `ifSpeed:<ifName>`) and per-device module overrides (`poll_<module>`) from devices_attribs
         $portOverrides = [];
+        $moduleOverrides = [];
         if ($this->hasDevicesAttribsTable) {
             try {
                 $attrSql = 'SELECT t.device_id, t.attrib_type, t.attrib_value FROM devices_attribs t' . $filterSql
-                    . " AND (t.attrib_type LIKE 'ifName:%' OR t.attrib_type LIKE 'ifSpeed:%')";
+                    . " AND (t.attrib_type LIKE 'ifName:%' OR t.attrib_type LIKE 'ifSpeed:%' OR t.attrib_type LIKE 'poll_%')";
                 $aStmt = $this->pdo->prepare($attrSql);
                 $aStmt->execute($params);
                 while ($ar = $aStmt->fetch()) {
@@ -410,6 +411,8 @@ final class Db
                         $portOverrides[$adid]['alias'][substr($atype, 7)] = $aval;
                     } elseif (str_starts_with($atype, 'ifSpeed:') && is_numeric($aval)) {
                         $portOverrides[$adid]['speed'][substr($atype, 8)] = (int) $aval;
+                    } elseif (str_starts_with($atype, 'poll_')) {
+                        $moduleOverrides[$adid][substr($atype, 5)] = $aval === '1' || strtolower($aval) === 'true';
                     }
                 }
             } catch (\PDOException $e) {
@@ -423,6 +426,24 @@ final class Db
                 unset($dev);
             }
         }
+
+        // Enforce effective per-device / per-OS / global poller_modules policy before loading or polling any module
+        $moduleFlagMap = [
+            'ports' => 'ports_eligible',
+            'processors' => 'processors_complete',
+            'mempools' => 'mempools_complete',
+            'sensors' => 'sensors_complete',
+            'storage' => 'storage_complete',
+            'bgp-peers' => 'bgp_complete',
+        ];
+        foreach ($devices as $did => &$dev) {
+            foreach ($moduleFlagMap as $modName => $flagKey) {
+                if (! self::resolveModuleEnabled($did, (string) $dev['os'], $modName, $moduleOverrides[$did] ?? [])) {
+                    $dev[$flagKey] = false;
+                }
+            }
+        }
+        unset($dev);
 
         $pStmt = $this->pdo->prepare(
             'SELECT t.port_id, t.device_id, t.ifIndex, t.ifName, t.ifDescr, t.ifAlias, t.ifOperStatus, t.ifAdminStatus, t.ifSpeed '
@@ -542,7 +563,7 @@ final class Db
         $sensorDescrByOs = [];
         $osGroupByOs = [];
         $sStmt = $this->pdo->prepare(
-            'SELECT t.sensor_id, t.device_id, t.sensor_class, t.sensor_type, t.sensor_index, t.sensor_descr, t.sensor_oid, t.poller_type, t.sensor_divisor, t.sensor_multiplier, t.user_func '
+            'SELECT t.sensor_id, t.device_id, t.sensor_class, t.sensor_type, t.sensor_index, t.sensor_descr, t.sensor_oid, t.poller_type, t.sensor_divisor, t.sensor_multiplier, t.user_func, t.sensor_alert '
             . 'FROM sensors t' . $filterSql . ' AND t.sensor_deleted = 0'
         );
         $sStmt->execute($params);
@@ -579,8 +600,9 @@ final class Db
                 $sensorDescrByOs[$devOs] = $useDescr;
             }
             $hasLegacySensorInclude = self::hasLegacySensorInclude($sensorClass, $devOs, $osGroupByOs[$devOs]);
-            if ($pollerType !== 'snmp' || $userFunc !== '' || $sensorClass === 'state' || $hasLegacySensorInclude || ! self::isValidNumericOid($oid)) {
-                // Device has IPMI / state / custom user_func / legacy include / non-numeric sensor; keep PHP Sensors active for it
+            $hasAlertEnabled = (int) ($r['sensor_alert'] ?? 0) === 1;
+            if ($pollerType !== 'snmp' || $userFunc !== '' || $sensorClass === 'state' || $hasLegacySensorInclude || $hasAlertEnabled || ! self::isValidNumericOid($oid)) {
+                // Device has IPMI / state / custom user_func / legacy include / threshold-alerted / non-numeric sensor; keep PHP Sensors active
                 $devices[$did]['sensors_complete'] = false;
                 continue;
             }
@@ -756,6 +778,38 @@ final class Db
         }
 
         return 'ifIndex';
+    }
+
+    /**
+     * Resolve effective poller module enablement matching ModuleStatus precedence:
+     * device override (`poll_<module>`) -> OS setting -> global `poller_modules.<module>`.
+     * Defaults to `true` when Laravel config is not booted (standalone unit tests).
+     *
+     * @param  array<string, bool>  $deviceOverrides
+     */
+    public static function resolveModuleEnabled(int $deviceId, string $os, string $module, array $deviceOverrides = []): bool
+    {
+        if (array_key_exists($module, $deviceOverrides)) {
+            return $deviceOverrides[$module];
+        }
+
+        if (! class_exists(\App\Facades\LibrenmsConfig::class)) {
+            return true;
+        }
+
+        try {
+            if ($os !== '') {
+                $osVal = \App\Facades\LibrenmsConfig::get("os.{$os}.poller_modules.{$module}");
+                if ($osVal !== null) {
+                    return (bool) $osVal;
+                }
+            }
+            $globalVal = \App\Facades\LibrenmsConfig::get("poller_modules.{$module}");
+
+            return $globalVal === null ? true : (bool) $globalVal;
+        } catch (\Throwable) {
+            return true;
+        }
     }
 
     private static function hasLegacySensorInclude(string $sensorClass, string $os, string $osGroup): bool

@@ -9,6 +9,7 @@ use App\Facades\LibrenmsConfig;
 use LibreNMS\FastPoller\Config;
 use LibreNMS\FastPoller\FastPollerRunner;
 use LibreNMS\FastPoller\Sinks;
+use LibreNMS\Util\FastPoller;
 use Symfony\Component\Console\Input\InputOption;
 
 class FastPollerRun extends LnmsCommand
@@ -70,7 +71,19 @@ class FastPollerRun extends LnmsCommand
         $pdoOptions = is_array($dbCfg['options'] ?? null) ? $dbCfg['options'] : [];
 
         $cfg = Config::fromToml($toml);
-        $exitCode = FastPollerRunner::run($cfg, once: $once, pdoOptions: $pdoOptions);
+        $canWrite = static function (): bool {
+            try {
+                LibrenmsConfig::reload();
+            } catch (\Throwable) {
+                // Keep existing config snapshot if reload fails
+            }
+
+            return FastPoller::isEnabled();
+        };
+        if (! $dryRun && ! FastPoller::isEnabled()) {
+            $this->warn('fast_poller integration is disabled or coordination is unavailable; running observe-only (no writes).');
+        }
+        $exitCode = FastPollerRunner::run($cfg, once: $once, pdoOptions: $pdoOptions, canWriteCallback: $canWrite);
 
         return $exitCode === 0 ? self::SUCCESS : self::FAILURE;
     }
@@ -227,10 +240,14 @@ class FastPollerRun extends LnmsCommand
         || LibrenmsConfig::get('opentsdb.enable', false)
         || LibrenmsConfig::get('prometheus.enable', false)
         || LibrenmsConfig::get('kafka.enable', false);
-        // Do not publish Redis skip markers when rrdcached is not active
+        // Do not write to RRD, SQL, or Redis when FastPoller integration is disabled, rrdcached is inactive,
         // or an alternate datastore (matching FastPoller::isEnabled()) is enabled.
-        if (! $rrdcachedEnabled || $hasAltDatastore) {
+        $integrationEnabled = (bool) LibrenmsConfig::get('fast_poller.enable', false);
+        $canWrite = $integrationEnabled && $rrdcachedEnabled && ! $hasAltDatastore;
+        if (! $canWrite) {
             $redisEnabled = false;
+            $rrdcachedEnabled = false;
+            $writeBack = false;
         }
 
         $pgToml = '[' . implode(', ', $pollerGroups) . ']';

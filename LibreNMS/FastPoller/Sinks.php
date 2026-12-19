@@ -741,4 +741,154 @@ LUA;
 
         return str_replace(['\\', ',', ' ', '='], ['\\\\', '\\,', '\\ ', '\\='], $clean);
     }
+
+    /**
+     * Acquire or renew an exclusive writer lease for the configured poller groups.
+     * Prevents two fast-poller daemons from writing overlapping SQL/RRD updates to the same group.
+     *
+     * @param  list<int>  $pollerGroups
+     */
+    public static function acquireGroupLease(Config $cfg, array $pollerGroups, string $token, int $ttlSeconds = 120): bool
+    {
+        if (! $cfg->get('redis', 'enabled', false)) {
+            return true;
+        }
+        $conn = self::parseRedisUrl((string) $cfg->get('redis', 'url', 'redis://127.0.0.1:6379/0'));
+        $prefix = trim((string) $cfg->get('redis', 'key_prefix', 'librenms:fastpoller'), ':');
+        if ($prefix === '') {
+            $prefix = 'librenms:fastpoller';
+        }
+        $sorted = $pollerGroups;
+        sort($sorted, SORT_NUMERIC);
+        $leaseKey = $sorted === [] ? "{$prefix}:lease:group:all" : "{$prefix}:lease:group:" . implode(',', $sorted);
+        $ttl = max(30, $ttlSeconds);
+
+        $luaAcquire = <<<'LUA'
+local cur = redis.call("GET", KEYS[1])
+if (not cur) or (cur == ARGV[1]) then
+    redis.call("SET", KEYS[1], ARGV[1], "EX", tonumber(ARGV[2]))
+    return 1
+end
+return 0
+LUA;
+
+        try {
+            if (class_exists(\Redis::class)) {
+                $redis = new \Redis();
+                if ($conn['scheme'] === 'unix') {
+                    $connected = $redis->connect($conn['host']);
+                } else {
+                    $connectHost = ($conn['scheme'] === 'rediss' || $conn['scheme'] === 'tls')
+                        ? 'tls://' . self::bracketIpv6($conn['host'])
+                        : self::bracketIpv6($conn['host']);
+                    $connected = $redis->connect($connectHost, $conn['port'], 2.0);
+                }
+                if (! $connected) {
+                    return false;
+                }
+                if (($conn['pass'] !== null && $conn['pass'] !== '') || ($conn['user'] !== null && $conn['user'] !== '')) {
+                    $authArg = ($conn['user'] !== null && $conn['user'] !== '') ? [$conn['user'], $conn['pass'] ?? ''] : $conn['pass'];
+                    if (! $redis->auth($authArg)) {
+                        $redis->close();
+
+                        return false;
+                    }
+                }
+                if ($conn['db'] > 0 && ! $redis->select($conn['db'])) {
+                    $redis->close();
+
+                    return false;
+                }
+                try {
+                    return (int) $redis->eval($luaAcquire, [$leaseKey, $token, (string) $ttl], 1) === 1;
+                } finally {
+                    $redis->close();
+                }
+            }
+
+            if (class_exists(\Illuminate\Support\Facades\Redis::class)) {
+                $client = \Illuminate\Support\Facades\Redis::connection()->client();
+                if (is_object($client) && method_exists($client, 'executeRaw')) {
+                    return (int) $client->executeRaw(['EVAL', $luaAcquire, '1', $leaseKey, $token, (string) $ttl]) === 1;
+                }
+            }
+        } catch (\Throwable) {
+            return false;
+        }
+
+        return false;
+    }
+
+    /**
+     * Release the writer lease only if still owned by `$token`.
+     *
+     * @param  list<int>  $pollerGroups
+     */
+    public static function releaseGroupLease(Config $cfg, array $pollerGroups, string $token): void
+    {
+        if (! $cfg->get('redis', 'enabled', false)) {
+            return;
+        }
+        $conn = self::parseRedisUrl((string) $cfg->get('redis', 'url', 'redis://127.0.0.1:6379/0'));
+        $prefix = trim((string) $cfg->get('redis', 'key_prefix', 'librenms:fastpoller'), ':');
+        if ($prefix === '') {
+            $prefix = 'librenms:fastpoller';
+        }
+        $sorted = $pollerGroups;
+        sort($sorted, SORT_NUMERIC);
+        $leaseKey = $sorted === [] ? "{$prefix}:lease:group:all" : "{$prefix}:lease:group:" . implode(',', $sorted);
+
+        $luaUnlock = <<<'LUA'
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+    return redis.call("DEL", KEYS[1])
+end
+return 0
+LUA;
+
+        try {
+            if (class_exists(\Redis::class)) {
+                $redis = new \Redis();
+                if ($conn['scheme'] === 'unix') {
+                    $connected = $redis->connect($conn['host']);
+                } else {
+                    $connectHost = ($conn['scheme'] === 'rediss' || $conn['scheme'] === 'tls')
+                        ? 'tls://' . self::bracketIpv6($conn['host'])
+                        : self::bracketIpv6($conn['host']);
+                    $connected = $redis->connect($connectHost, $conn['port'], 2.0);
+                }
+                if (! $connected) {
+                    return;
+                }
+                if (($conn['pass'] !== null && $conn['pass'] !== '') || ($conn['user'] !== null && $conn['user'] !== '')) {
+                    $authArg = ($conn['user'] !== null && $conn['user'] !== '') ? [$conn['user'], $conn['pass'] ?? ''] : $conn['pass'];
+                    if (! $redis->auth($authArg)) {
+                        $redis->close();
+
+                        return;
+                    }
+                }
+                if ($conn['db'] > 0 && ! $redis->select($conn['db'])) {
+                    $redis->close();
+
+                    return;
+                }
+                try {
+                    $redis->eval($luaUnlock, [$leaseKey, $token], 1);
+                } finally {
+                    $redis->close();
+                }
+
+                return;
+            }
+
+            if (class_exists(\Illuminate\Support\Facades\Redis::class)) {
+                $client = \Illuminate\Support\Facades\Redis::connection()->client();
+                if (is_object($client) && method_exists($client, 'executeRaw')) {
+                    $client->executeRaw(['EVAL', $luaUnlock, '1', $leaseKey, $token]);
+                }
+            }
+        } catch (\Throwable) {
+            // Best-effort lease release on shutdown
+        }
+    }
 }

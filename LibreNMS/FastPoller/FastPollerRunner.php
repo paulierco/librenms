@@ -19,8 +19,9 @@ final class FastPollerRunner
 
     /**
      * @param  array<int, mixed>  $pdoOptions
+     * @param  (callable(): bool)|null  $canWriteCallback
      */
-    public static function run(Config $cfg, bool $once = false, array $pdoOptions = []): int
+    public static function run(Config $cfg, bool $once = false, array $pdoOptions = [], ?callable $canWriteCallback = null): int
     {
         $db = new Db((string) $cfg->get('database', 'url', ''), (string) $cfg->get('database', 'app_key', ''), $pdoOptions);
         $pollerGroups = array_map(intval(...), (array) $cfg->get('general', 'poller_groups', []));
@@ -30,6 +31,8 @@ final class FastPollerRunner
         $rateFlushInterval = max(0, (int) $cfg->get('database', 'rate_flush_interval_secs', 300));
         $emitEventlog = (bool) $cfg->get('database', 'emit_eventlog', true);
         $intervalSecs = max(5, (int) $cfg->get('polling', 'snmp_interval_secs', 60));
+        $leaseToken = (gethostname() ?: 'node') . ':' . getmypid() . ':' . bin2hex(random_bytes(6));
+        $leaseTtl = max(90, $intervalSecs * 2);
 
         $poller = new AsyncSnmpPoller();
         $hotPath = new HotPathEngine();
@@ -58,8 +61,22 @@ final class FastPollerRunner
             $batchSize,
             $rateFlushInterval,
             $emitEventlog,
+            $canWriteCallback,
+            $leaseToken,
+            $leaseTtl,
         ): bool {
             $t0 = microtime(true);
+            $effectiveDryRun = $dryRun;
+            if (! $effectiveDryRun && $canWriteCallback !== null && ! $canWriteCallback()) {
+                fwrite(STDERR, "INFO fast-poller integration disabled or coordination unavailable; running cycle observe-only\n");
+                $effectiveDryRun = true;
+            }
+            if (! $effectiveDryRun && (bool) $cfg->get('redis', 'enabled', false)) {
+                if (! Sinks::acquireGroupLease($cfg, $pollerGroups, $leaseToken, $leaseTtl)) {
+                    fwrite(STDERR, "WARN another fast-poller instance owns the lease for these poller groups; running cycle observe-only\n");
+                    $effectiveDryRun = true;
+                }
+            }
             try {
                 $devices = $db->loadInventory($pollerGroups);
             } catch (\Throwable $throwable) {
@@ -109,7 +126,7 @@ final class FastPollerRunner
             $tsdbEnabled = (bool) $cfg->get('tsdb', 'enabled', false);
             $hasTimeSeriesSink = $rrdEnabled || $tsdbEnabled;
 
-            if (! $dryRun) {
+            if (! $effectiveDryRun) {
                 // 1. Write time-series sinks FIRST so Redis skip markers never hide failed storage writes
                 if ($rrdEnabled) {
                     try {
@@ -323,7 +340,12 @@ final class FastPollerRunner
         };
 
         if ($once) {
-            return $runCycle() ? 0 : 1;
+            $ok = $runCycle();
+            if (! $dryRun && (bool) $cfg->get('redis', 'enabled', false)) {
+                Sinks::releaseGroupLease($cfg, $pollerGroups, $leaseToken);
+            }
+
+            return $ok ? 0 : 1;
         }
 
         while (self::$running) {
@@ -335,6 +357,9 @@ final class FastPollerRunner
                 usleep((int) ($chunk * 1_000_000));
                 $sleep = $intervalSecs - (microtime(true) - $start);
             }
+        }
+        if (! $dryRun && (bool) $cfg->get('redis', 'enabled', false)) {
+            Sinks::releaseGroupLease($cfg, $pollerGroups, $leaseToken);
         }
 
         return 0;

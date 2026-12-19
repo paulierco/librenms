@@ -50,6 +50,13 @@ final class FastPoller
      * `fast_poller.full_php_ports_interval` seconds (default 3600s) so port discovery, RRD
      * tuning, VLAN/PAgP, and `ports_statistics` stay in sync.
      *
+     * Note on SQL freshness between full PHP syncs: the sidecar refreshes all 15 RRD datasets
+     * every cycle and updates the 6 core `ports` rate columns (`ifInOctets_rate`, `ifOutOctets_rate`,
+     * `ifInUcastPkts_rate`, `ifOutUcastPkts_rate`, `ifInErrors_rate`, `ifOutErrors_rate`). Raw counters,
+     * deltas, `ports_statistics.*` (including discards), and `ifLastChange` update on the periodic
+     * full PHP sync; keep `fast_poller.full_php_ports_interval > 0` (or exclude devices) if alerting
+     * rules depend on those columns between syncs.
+     *
      * @param  array<string, mixed>|null  $device
      */
     public static function shouldSkipPhpPorts(int $deviceId, ?int $now = null, ?array $device = null): bool

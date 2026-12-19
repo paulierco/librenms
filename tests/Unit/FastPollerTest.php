@@ -296,6 +296,7 @@ final class FastPollerTest extends TestCase
         config()->set('database.connections.mysql_cluster.username', 'poller');
         config()->set('database.connections.mysql_cluster.password', 'pw');
         config()->set('database.redis.default.url', 'unix://acluser:@/run/redis/redis.sock?db=2');
+        LibrenmsConfig::set('fast_poller.enable', true);
         LibrenmsConfig::set('rrd.enable', true);
         LibrenmsConfig::set('rrdcached', 'unix:/run/rrdcached/rrdcached.sock');
         LibrenmsConfig::set('fast_poller.stale_seconds', 180);
@@ -305,13 +306,35 @@ final class FastPollerTest extends TestCase
         $this->assertSame('mysql://poller:pw@10.20.30.40:3306/libre%20nms', $cfg->get('database', 'url'));
         $this->assertSame('unix://acluser:@/run/redis/redis.sock?db=2', $cfg->get('redis', 'url'));
         $this->assertTrue($cfg->get('redis', 'enabled'));
+        $this->assertTrue($cfg->get('rrdcached', 'enabled'));
         $this->assertSame(330, $cfg->get('redis', 'ttl_secs'));
 
-        // Alternate datastore disables Redis skip marker publishing (matching FastPoller::isEnabled())
+        // Alternate datastore disables ALL production sinks (Redis, rrdcached, SQL write-back)
         LibrenmsConfig::set('prometheus.enable', true);
         $cfgAlt = Config::fromToml(FastPollerRun::renderRuntimeToml([0], 60, 64, false, false));
         $this->assertFalse($cfgAlt->get('redis', 'enabled'));
+        $this->assertFalse($cfgAlt->get('rrdcached', 'enabled'));
+        $this->assertFalse($cfgAlt->get('database', 'write_back_enabled'));
         LibrenmsConfig::set('prometheus.enable', false);
+
+        // Disabling fast_poller.enable stops ALL production sinks even when skip_php_ports=true
+        LibrenmsConfig::set('fast_poller.enable', false);
+        LibrenmsConfig::set('fast_poller.skip_php_ports', true);
+        $cfgOff = Config::fromToml(FastPollerRun::renderRuntimeToml([0], 60, 64, false, false));
+        $this->assertFalse($cfgOff->get('redis', 'enabled'));
+        $this->assertFalse($cfgOff->get('rrdcached', 'enabled'));
+        $this->assertFalse($cfgOff->get('database', 'write_back_enabled'));
+    }
+
+    public function testDbResolveModuleEnabledRespectsDeviceOsAndGlobalPrecedence(): void
+    {
+        LibrenmsConfig::set('poller_modules.processors', true);
+        $this->assertTrue(\LibreNMS\FastPoller\Db::resolveModuleEnabled(1, 'testos_policy', 'processors', []));
+        $this->assertFalse(\LibreNMS\FastPoller\Db::resolveModuleEnabled(1, 'testos_policy', 'processors', ['processors' => false]));
+
+        LibrenmsConfig::set('os.testos_policy.poller_modules.processors', false);
+        $this->assertFalse(\LibreNMS\FastPoller\Db::resolveModuleEnabled(1, 'testos_policy', 'processors', []));
+        $this->assertTrue(\LibreNMS\FastPoller\Db::resolveModuleEnabled(1, 'testos_policy', 'processors', ['processors' => true]));
     }
 
     public function testHotPathEngineNegativeScalingRolloverNonFiniteAndPrune(): void

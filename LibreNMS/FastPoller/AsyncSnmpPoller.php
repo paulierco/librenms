@@ -195,12 +195,12 @@ final class AsyncSnmpPoller
                 $redisStates[] = [
                     'device_id' => $did,
                     'ts' => $devTs,
-                    'ports_ok' => $portsAttempted ? false : null,
-                    'procs_ok' => $procsAttempted ? false : null,
-                    'mems_ok' => $memsAttempted ? false : null,
-                    'sensors_ok' => $sensorsAttempted ? false : null,
-                    'storage_ok' => $storageAttempted ? false : null,
-                    'bgp_ok' => $bgpAttempted ? false : null,
+                    'ports_ok' => $portsAttempted ? false : ($pollPorts && ! ($dev['ports_eligible'] ?? true) ? false : null),
+                    'procs_ok' => $procsAttempted ? false : ($pollProcs && ! ($dev['processors_complete'] ?? true) ? false : null),
+                    'mems_ok' => $memsAttempted ? false : ($pollMems && ! ($dev['mempools_complete'] ?? true) ? false : null),
+                    'sensors_ok' => $sensorsAttempted ? false : ($pollSensors && ! ($dev['sensors_complete'] ?? false) ? false : null),
+                    'storage_ok' => $storageAttempted ? false : ($pollStorage && ! ($dev['storage_complete'] ?? false) ? false : null),
+                    'bgp_ok' => $bgpAttempted ? false : ($pollBgp && ! ($dev['bgp_complete'] ?? false) ? false : null),
                 ];
 
                 return;
@@ -255,7 +255,8 @@ final class AsyncSnmpPoller
                             $prec = 1;
                         }
                         $base = $prec < 0 ? 100.0 : 0.0;
-                        $usage = (int) round(max(0.0, min(100.0, $base + ($rawNum / $prec))));
+                        // Match stock Processor model / Modules\Processors precision (fractional, unclamped >100%)
+                        $usage = round($base + ($rawNum / $prec), 2);
                         $devProcUpdates[] = ['device_id' => $did, 'id' => $pr['processor_id'], 'usage' => $usage];
                         if ($rrdEnabled) {
                             $safeType = self::safeRrdName((string) $pr['type']);
