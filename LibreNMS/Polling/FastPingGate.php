@@ -25,7 +25,7 @@ use LibreNMS\Polling\Method\Methods\IcmpPollingMethod;
 final class FastPingGate
 {
     /** @var (callable(string): ?array<string, string>)|null */
-    private static $hashReader = null;
+    private static $hashReader;
 
     public static function isEnabled(): bool
     {
