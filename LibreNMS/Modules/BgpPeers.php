@@ -41,6 +41,7 @@ use LibreNMS\DB\SyncsModels;
 use LibreNMS\Enum\PollingMethodType;
 use LibreNMS\Enum\Severity;
 use LibreNMS\Exceptions\SnmpConnectionException;
+use LibreNMS\Util\FastPoller;
 use LibreNMS\Interfaces\Data\DataStorageInterface;
 use LibreNMS\Interfaces\Discovery\BgpAddressFamilyDiscovery;
 use LibreNMS\Interfaces\Module;
@@ -133,6 +134,18 @@ class BgpPeers implements Module
         $peers = $device->bgppeers()->whereIn('context_name', $device->getVrfContexts())->get();
 
         if ($peers->isEmpty()) {
+            return;
+        }
+
+        // Only skip PHP bgp-peers when all peers are global-context IPv4 RFC 4273 peers with no CBGP rows or ASN whitelist
+        $allGlobalIpv4 = $peers->every(static fn (BgpPeer $p): bool => ($p->context_name === '' || $p->context_name === null)
+            && $p->vrf_id === null
+            && filter_var((string) $p->bgpPeerIdentifier, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false);
+        $whitelist = LibrenmsConfig::get('alerts.bgp.whitelist', []);
+        $hasBgpWhitelist = is_array($whitelist) && $whitelist !== [];
+        if ($allGlobalIpv4 && ! $hasBgpWhitelist && ! $device->bgpPeersCbgp()->exists() && FastPoller::shouldSkipPhpBgpPeers($device->device_id)) {
+            Log::info('FastPoller: skipping PHP bgp-peers poll (fresh Redis heartbeat)');
+
             return;
         }
 

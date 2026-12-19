@@ -40,7 +40,9 @@ use LibreNMS\Interfaces\Module;
 use LibreNMS\Interfaces\Polling\MempoolsPolling;
 use LibreNMS\Interfaces\RemovesMethodData;
 use LibreNMS\OS;
+use LibreNMS\Polling\NumericSnmp;
 use LibreNMS\RRD\RrdDefinition;
+use LibreNMS\Util\FastPoller;
 use LibreNMS\Util\Number;
 
 class Mempools implements Module, RemovesMethodData
@@ -116,9 +118,44 @@ class Mempools implements Module, RemovesMethodData
      */
     public function poll(OS $os, WriteInterface $datastore): void
     {
+        $deviceMempools = $os->getDevice()->mempools;
+        if (
+            $deviceMempools->isNotEmpty()
+            && $deviceMempools->every(static function (Mempool $mempool): bool {
+                if ($mempool->polling_method !== PollingMethodType::Snmp) {
+                    return false;
+                }
+                if (in_array(strtolower((string) $mempool->mempool_class), ['buffers', 'cached', 'shared'], true)) {
+                    return false;
+                }
+
+                $uOid = trim((string) ($mempool->mempool_used_oid ?? ''));
+                $fOid = trim((string) ($mempool->mempool_free_oid ?? ''));
+                $tOid = trim((string) ($mempool->mempool_total_oid ?? ''));
+                $pOid = trim((string) ($mempool->mempool_perc_oid ?? ''));
+
+                foreach ([$uOid, $fOid, $tOid, $pOid] as $oid) {
+                    if ($oid !== '' && ! NumericSnmp::allNumeric([$oid])) {
+                        return false;
+                    }
+                }
+
+                if ($uOid === '' && $fOid === '' && $pOid === '') {
+                    return false;
+                }
+
+                return $tOid !== '' || (int) $mempool->mempool_total > 0 || ($uOid !== '' && $fOid !== '');
+            })
+            && FastPoller::shouldSkipPhpMempools($os->getDeviceId())
+        ) {
+            Log::info('Skipping PHP mempools polling: freshly handled by librenms-fast-poller');
+
+            return;
+        }
+
         $polled = new EloquentCollection;
 
-        foreach ($os->getDevice()->mempools->groupBy(fn (Mempool $mempool): string => $mempool->polling_method->value) as $type => $mempools) {
+        foreach ($deviceMempools->groupBy(fn (Mempool $mempool): string => $mempool->polling_method->value) as $type => $mempools) {
             $source = $os->dataSource(PollingMethodType::from($type), MempoolsPolling::class);
             if ($source !== null) {
                 $polled = $polled->merge($source->pollMempools($mempools));

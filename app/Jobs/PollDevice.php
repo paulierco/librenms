@@ -24,11 +24,13 @@ use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\Jobs\SyncJob;
 use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\Log;
+use LibreNMS\Data\Store\VictoriaMetrics;
 use LibreNMS\Enum\PollingMethodType;
 use LibreNMS\Enum\ProcessType;
 use LibreNMS\Enum\Severity;
 use LibreNMS\Interfaces\SupportsSubmodules;
 use LibreNMS\OS;
+use LibreNMS\Polling\ModuleThrottle;
 use LibreNMS\Polling\PerDeviceMethodResults;
 use LibreNMS\RRD\RrdDefinition;
 use LibreNMS\RRD\RrdPath;
@@ -110,53 +112,61 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
         $measurement = Measurement::start('poll');
         $measurement->manager()->checkpoint(); // don't count previous stats
 
-        // check and save status
-        app(CheckDeviceAvailability::class)->execute($methodResults, true);
+        try {
+            // check and save status
+            app(CheckDeviceAvailability::class)->execute($methodResults, true);
 
-        $this->pollModules();
-        $methodResults->saveCheckedMethods();
+            $anyGraphModuleThrottled = $this->pollModules();
+            $methodResults->saveCheckedMethods();
 
-        $measurement->end();
+            $measurement->end();
 
-        // if modules are not overridden, record performance
-        if (! $this->moduleList->hasOverride()) {
-            if ($this->device->status) {
-                $this->recordPerformance($measurement);
+            // if modules are not overridden, record performance
+            if (! $this->moduleList->hasOverride()) {
+                if ($this->device->status) {
+                    $this->recordPerformance($measurement);
+                }
+
+                if ($this->device->polling()->isEnabled(PollingMethodType::Icmp)) {
+                    $this->os->enableGraph('ping_perf');
+                }
+
+                // Do not prune existing device graphs when the device is down or a graph-producing module was throttled
+                $this->os->persistGraphs($this->device->status && ! $anyGraphModuleThrottled);
+                Log::info(sprintf("Enabled graphs (%s): %s\n\n",
+                    $this->device->graphs->count(),
+                    $this->device->graphs->pluck('graph')->implode(' ')
+                ));
             }
 
-            if ($this->device->polling()->isEnabled(PollingMethodType::Icmp)) {
-                $this->os->enableGraph('ping_perf');
+            // finalize the device poll
+            $this->device->save();
+
+            $device = $this->device;
+            Log::info(sprintf("\n>>> Polled %s (%s) in %0.3f seconds <<<",
+                $device->display,
+                $this->device->device_id,
+                $measurement->getDuration()));
+
+            // add log file line, this is used by the simple python dispatcher watchdog
+            Log::alert(sprintf('INFO: device:poll %s (%s) polled in %0.3fs',
+                $this->device->hostname,
+                $this->device->device_id,
+                $measurement->getDuration()));
+
+            // check if the poll took too long and log an event
+            if ($measurement->getDuration() > LibrenmsConfig::get('rrd.step')) {
+                Eventlog::log('Polling took longer than ' . round(LibrenmsConfig::get('rrd.step') / 60, 2) .
+                    ' minutes!  This will cause gaps in graphs.', $this->device, 'system', Severity::Error);
             }
 
-            $this->os->persistGraphs($this->device->status); // save graphs but don't delete any if device is down
-            Log::info(sprintf("Enabled graphs (%s): %s\n\n",
-                $this->device->graphs->count(),
-                $this->device->graphs->pluck('graph')->implode(' ')
-            ));
+            DevicePolled::dispatch($this->device);
+        } finally {
+            // Ensure buffered VictoriaMetrics lines flush at the end of every job (including Queue/Horizon workers)
+            if (app()->resolved(VictoriaMetrics::class)) {
+                app(VictoriaMetrics::class)->flush();
+            }
         }
-
-        // finalize the device poll
-        $this->device->save();
-
-        $device = $this->device;
-        Log::info(sprintf("\n>>> Polled %s (%s) in %0.3f seconds <<<",
-            $device->display,
-            $this->device->device_id,
-            $measurement->getDuration()));
-
-        // add log file line, this is used by the simple python dispatcher watchdog
-        Log::alert(sprintf('INFO: device:poll %s (%s) polled in %0.3fs',
-            $this->device->hostname,
-            $this->device->device_id,
-            $measurement->getDuration()));
-
-        // check if the poll took too long and log an event
-        if ($measurement->getDuration() > LibrenmsConfig::get('rrd.step')) {
-            Eventlog::log('Polling took longer than ' . round(LibrenmsConfig::get('rrd.step') / 60, 2) .
-                ' minutes!  This will cause gaps in graphs.', $this->device, 'system', Severity::Error);
-        }
-
-        DevicePolled::dispatch($this->device);
 
         // retry down devices, the last attempt succeeds, a down device is not a failed job
         if (! $this->device->status && $this->job && ! $this->job instanceof SyncJob && $this->attempts() < $this->tries) {
@@ -170,8 +180,10 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
         return DispatchPollingWork::downRetryBackoff();
     }
 
-    private function pollModules(): void
+    private function pollModules(): bool
     {
+        $anyThrottled = false;
+
         // update $device array status
         $this->deviceArray['status'] = $this->device->status;
         $this->deviceArray['status_reason'] = $this->device->status_reason;
@@ -193,6 +205,14 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
                 $instance = Module::fromName($module);
                 $should_poll = $module_status->isEnabled() && $instance->shouldPoll($this->os);
 
+                if ($should_poll && ModuleThrottle::shouldSkip($this->device->device_id, $module, $module_status->manual !== null)) {
+                    Log::info("#### Skipping throttled poller module $module (within configured interval) ####\n");
+                    $should_poll = false;
+                    if (ModuleThrottle::producesGraphs($module)) {
+                        $anyThrottled = true;
+                    }
+                }
+
                 if ($should_poll) {
                     PollingModule::dispatch($this->device, $module);
                     Log::info("#### Load poller module $module ####\n");
@@ -202,7 +222,17 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
                         $instance->setSubmodules($module_status->submodules);
                     }
 
+                    $prevUptime = $module === 'core' ? (int) ($this->device->uptime ?? 0) : null;
+                    $moduleStartedAt = microtime(true);
                     $instance->poll($this->os, $datastore);
+                    $refreshCompleted = ! ($instance instanceof \LibreNMS\Modules\Packages) || $instance->lastRefreshCompleted();
+                    if ($this->device->status && $refreshCompleted) {
+                        ModuleThrottle::recordPolled($this->device->device_id, $module, $moduleStartedAt);
+                    }
+
+                    if ($prevUptime !== null && $prevUptime > 0 && (int) ($this->device->uptime ?? 0) > 0 && (int) $this->device->uptime < $prevUptime) {
+                        ModuleThrottle::triggerDeviceRefresh($this->device->device_id);
+                    }
                 }
             } catch (Throwable $e) {
                 // Re-throw exception if we're in running tests
@@ -224,6 +254,8 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
                 ModulePolled::dispatch($this->device, $module);
             }
         }
+
+        return $anyThrottled;
     }
 
     private function initRrdDirectory(): void

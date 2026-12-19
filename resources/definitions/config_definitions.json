@@ -7734,6 +7734,334 @@
             "section": "smokeping",
             "order": 3,
             "type": "text"
+        },
+        "fast_poller.enable": {
+            "default": false,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 0,
+            "type": "boolean"
+        },
+        "fast_poller.skip_php_ports": {
+            "default": false,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 1,
+            "type": "boolean"
+        },
+        "fast_poller.skip_php_processors": {
+            "default": false,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 2,
+            "type": "boolean"
+        },
+        "fast_poller.skip_php_mempools": {
+            "default": false,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 3,
+            "type": "boolean"
+        },
+        "fast_poller.skip_php_sensors": {
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 4,
+            "type": "boolean",
+            "default": false
+        },
+        "fast_poller.skip_php_storage": {
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 5,
+            "type": "boolean",
+            "default": false
+        },
+        "fast_poller.skip_php_bgp": {
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 6,
+            "type": "boolean",
+            "default": false
+        },
+        "fast_poller.stale_seconds": {
+            "default": 180,
+            "units": "seconds",
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 7,
+            "type": "integer"
+        },
+        "fast_poller.redis_prefix": {
+            "default": "librenms:fastpoller",
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 8,
+            "type": "text"
+        },
+        "fast_poller.full_php_ports_interval": {
+            "default": 3600,
+            "units": "seconds",
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 9,
+            "type": "integer"
+        },
+        "fast_poller.snmp_interval_secs": {
+            "default": 60,
+            "units": "seconds",
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 10,
+            "type": "integer"
+        },
+        "fast_poller.snmp_concurrency": {
+            "default": 256,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 11,
+            "type": "integer"
+        },
+        "fast_poller.write_back_enabled": {
+            "default": true,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 12,
+            "type": "boolean"
+        },
+        "fast_poller.metadata_changes_only": {
+            "default": true,
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 13,
+            "type": "boolean"
+        },
+        "fast_poller.rate_flush_interval_secs": {
+            "default": 300,
+            "units": "seconds",
+            "group": "poller",
+            "section": "fast_poller",
+            "order": 14,
+            "type": "integer"
+        },
+        "victoriametrics.enable": {
+            "group": "poller",
+            "section": "victoriametrics",
+            "order": 1,
+            "type": "boolean",
+            "default": false
+        },
+        "victoriametrics.url": {
+            "group": "poller",
+            "section": "victoriametrics",
+            "order": 2,
+            "type": "text",
+            "default": "http://127.0.0.1:8428"
+        },
+        "victoriametrics.token": {
+            "group": "poller",
+            "section": "victoriametrics",
+            "order": 3,
+            "type": "password",
+            "default": ""
+        },
+        "victoriametrics.batch_size": {
+            "group": "poller",
+            "section": "victoriametrics",
+            "order": 4,
+            "type": "integer",
+            "default": 2000
+        },
+        "victoriametrics.gzip": {
+            "group": "poller",
+            "section": "victoriametrics",
+            "order": 5,
+            "type": "boolean",
+            "default": true
+        },
+        "victoriametrics.timeout": {
+            "group": "poller",
+            "section": "victoriametrics",
+            "order": 6,
+            "type": "integer",
+            "default": 5
+        },
+        "graph.backend": {
+            "group": "webui",
+            "section": "graph",
+            "order": 9,
+            "type": "select",
+            "options": {
+                "rrd": "RRD (Default)",
+                "auto": "VictoriaMetrics with RRD fallback",
+                "victoriametrics": "VictoriaMetrics only"
+            },
+            "default": "rrd"
+        },
+        "poller_module_throttle.enable": {
+            "default": false,
+            "group": "poller",
+            "section": "poller_module_throttle",
+            "order": 0,
+            "type": "boolean"
+        },
+        "poller_module_throttle.redis_prefix": {
+            "default": "librenms:module_throttle",
+            "group": "poller",
+            "section": "poller_module_throttle",
+            "order": 1,
+            "type": "text"
+        },
+        "poller_module_throttle.intervals": {
+            "default": {
+                "vlans": 1800,
+                "stp": 1800,
+                "arp-table": 900,
+                "fdb-table": 900,
+                "entity-physical": 3600,
+                "entity-state": 1800,
+                "packages": 3600
+            },
+            "group": "poller",
+            "section": "poller_module_throttle",
+            "order": 2,
+            "type": "array"
+        },
+        "snmp.adaptive.enable": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 30,
+            "type": "boolean",
+            "default": false
+        },
+        "snmp.adaptive.storage": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 31,
+            "type": "select",
+            "default": "cache",
+            "options": {
+                "cache": "Cache (Redis / default cache store)",
+                "attribs": "Database (devices_attribs)"
+            }
+        },
+        "snmp.adaptive.initial_max_repeaters": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 32,
+            "type": "integer",
+            "default": 25
+        },
+        "snmp.adaptive.min_max_repeaters": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 33,
+            "type": "integer",
+            "default": 5
+        },
+        "snmp.adaptive.max_max_repeaters": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 34,
+            "type": "integer",
+            "default": 50
+        },
+        "snmp.adaptive.min_timeout_ms": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 35,
+            "type": "integer",
+            "units": "ms",
+            "default": 1000
+        },
+        "snmp.adaptive.max_timeout_ms": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 36,
+            "type": "integer",
+            "units": "ms",
+            "default": 5000
+        },
+        "snmp.adaptive.rtt_multiplier": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 37,
+            "type": "float",
+            "default": 3.0
+        },
+        "snmp.zero_mib_numeric": {
+            "group": "poller",
+            "section": "snmp",
+            "order": 25,
+            "type": "boolean",
+            "default": false
+        },
+        "fast_ping.enable": {
+            "default": false,
+            "group": "poller",
+            "section": "ping",
+            "order": 10,
+            "type": "boolean"
+        },
+        "fast_ping.skip_snmp_when_down": {
+            "default": true,
+            "group": "poller",
+            "section": "ping",
+            "order": 11,
+            "type": "boolean"
+        },
+        "fast_ping.stale_seconds": {
+            "default": 45,
+            "units": "seconds",
+            "group": "poller",
+            "section": "ping",
+            "order": 12,
+            "type": "integer"
+        },
+        "fast_ping.redis_prefix": {
+            "default": "librenms:fastping",
+            "group": "poller",
+            "section": "ping",
+            "order": 13,
+            "type": "text"
+        },
+        "fast_ping.interval_secs": {
+            "group": "poller",
+            "section": "ping",
+            "type": "integer",
+            "default": 15,
+            "units": "seconds",
+            "order": 23
+        },
+        "fast_ping.count": {
+            "group": "poller",
+            "section": "ping",
+            "type": "integer",
+            "default": 3,
+            "order": 33
+        },
+        "fast_ping.timeout_ms": {
+            "group": "poller",
+            "section": "ping",
+            "type": "integer",
+            "default": 1000,
+            "units": "ms",
+            "order": 43
+        },
+        "fast_ping.inter_round_delay_ms": {
+            "group": "poller",
+            "section": "ping",
+            "type": "integer",
+            "default": 50,
+            "units": "ms",
+            "order": 44
+        },
+        "fast_ping.write_victoriametrics": {
+            "group": "poller",
+            "section": "ping",
+            "type": "boolean",
+            "default": false,
+            "order": 45
         }
     }
 }

@@ -34,11 +34,31 @@ class NetSnmpOptions
 
         $cmd = [
             resolve(Binaries::class)->path($command),
-            '-M', implode(':', $options->mibDirs ?: [LibrenmsConfig::get('mib_dir')]),
-            '-m', implode(':', $options->mibs),
+        ];
+
+        if ($options->noMibs) {
+            array_push($cmd, '-M', '', '-m', '');
+        } elseif ($options->mibs !== []) {
+            array_push(
+                $cmd,
+                '-M', implode(':', $options->mibDirs ?: [LibrenmsConfig::get('mib_dir')]),
+                '-m', implode(':', $options->mibs),
+            );
+        } elseif ($options->mibDirs !== []) {
+            array_push(
+                $cmd,
+                '-M', implode(':', $options->mibDirs),
+                '-m', '',
+            );
+        } else {
+            array_push($cmd, '-M', '', '-m', '');
+        }
+
+        array_push(
+            $cmd,
             ...$this->buildAuth($config, $options->context),
             ...$this->buildOutputFlags($options),
-        ];
+        );
 
         if ($command === 'snmpbulkwalk' && $config->maxRepeaters > 0) {
             $cmd[] = "-Cr$config->maxRepeaters";
@@ -249,9 +269,15 @@ class NetSnmpOptions
                     $options->applyDisplayHints = false;
                 }
             } elseif ($prefix === '-m') {
-                $options->mibs = $this->parseMibOption($suffix, $arguments, $i, $options->mibs);
+                $rawMibs = $this->consumeMibOptionValue($suffix, $arguments, $i);
+                if ($rawMibs !== null) {
+                    $options->mibs = $rawMibs === '' ? [] : Mib::parseCliInput($rawMibs, $options->mibs);
+                }
             } elseif ($prefix === '-M') {
-                $options->mibDirs = $this->parseMibOption($suffix, $arguments, $i, $options->mibDirs);
+                $rawDirs = $this->consumeMibOptionValue($suffix, $arguments, $i);
+                if ($rawDirs !== null) {
+                    $options->mibDirs = $rawDirs === '' ? [] : Mib::parseCliInput($rawDirs, $options->mibDirs);
+                }
             }
         }
 
@@ -260,13 +286,17 @@ class NetSnmpOptions
 
     /**
      * @param  string[]  $args
-     * @param  string[]  $existing
-     * @return string[]
      */
-    private function parseMibOption(string $suffix, array $args, int &$i, array $existing): array
+    private function consumeMibOptionValue(string $suffix, array $args, int &$i): ?string
     {
-        $useNext = ! $suffix && isset($args[$i + 1]) && is_string($args[$i + 1]);
+        if ($suffix !== '') {
+            return $suffix;
+        }
 
-        return Mib::parseCliInput($useNext ? $args[++$i] : $suffix, $existing);
+        if (isset($args[$i + 1]) && is_string($args[$i + 1])) {
+            return $args[++$i];
+        }
+
+        return null;
     }
 }

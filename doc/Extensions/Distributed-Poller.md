@@ -51,6 +51,9 @@ REDIS_PASSWORD=<Password>
 
 # If Redis ACLs are in use (recommended):
 REDIS_USERNAME=<Username>
+
+# Transport scheme for Redis connections: tcp (default), tls, or rediss
+REDIS_SCHEME=tcp
 ```
 
 ### Sentinel
@@ -69,11 +72,29 @@ REDIS_SENTINEL_SERVICE=<Sentinel Instance Name>
 # If Sentinel authentication is enabled (recommended):
 REDIS_SENTINEL_PASSWORD=<Sentinel Password>
 REDIS_SENTINEL_USERNAME=<Sentinel Username>
+
+# Transport scheme for Sentinel connections: tcp, tls, or rediss
+# (leave unset/empty to use redis-py's default plaintext TCP behavior)
+REDIS_SENTINEL_SCHEME=tcp
 ```
+
+`REDIS_SENTINEL_SCHEME` (or `$config['redis_sentinel_scheme']`) accepts `tcp`, `tls`, or `rediss` (case-insensitive, surrounding whitespace ignored); invalid values raise a `ValueError` at startup rather than falling back to plaintext.
 
 ### Redis Security
 
 See <https://redis.io/docs/management/security/acl/> for details on Redis ACLs and security best practices.
+
+!!! important
+    `librenms-service.py` requires the Redis `EVAL` command (for example, `+@scripting` or `+eval` in Redis ACLs) to manage atomic distributed locks and initialize queues. Startup fails fast with a critical error if `EVAL` is denied.
+
+### Lock Renewal
+
+By default, `librenms-service.py` extends active poller and service device locks on a background thread while long-running polls are in progress. You can control this with `DISPATCHER_RENEW_LOCKS` (legacy alias: `LIBRENMS_POLLER_RENEW_LOCKS`):
+
+```dotenv
+# Enabled by default; accepts 1/0, true/false, yes/no, on/off
+DISPATCHER_RENEW_LOCKS=true
+```
 
 ### Caching, Locks, and Sessions
 

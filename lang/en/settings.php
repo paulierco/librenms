@@ -86,10 +86,13 @@ return [
             'ping' => ['name' => 'Ping'],
             'prometheus' => ['name' => 'Datastore: Prometheus'],
             'rrdtool' => ['name' => 'Datastore: RRDTool'],
+            'victoriametrics' => ['name' => 'Datastore: VictoriaMetrics'],
             'snmp' => ['name' => 'SNMP'],
             'dispatcherservice' => ['name' => 'Dispatcher Service'],
             'poller_modules' => ['name' => 'Poller Modules'],
+            'poller_module_throttle' => ['name' => 'Module Throttling'],
             'ports' => ['name' => 'Ports Poller Module'],
+            'fast_poller' => ['name' => 'Fast Poller Sidecar'],
         ],
         'system' => [
             'billing' => ['name' => 'Billing'],
@@ -1028,6 +1031,106 @@ return [
                 ],
             ],
         ],
+        'fast_poller' => [
+            'enable' => [
+                'description' => 'Enable Fast Poller integration',
+                'help' => 'Enable coordination with the optional pure-PHP librenms-fast-poller sidecar daemon (./lnms fast-poller:run).',
+            ],
+            'skip_php_ports' => [
+                'description' => 'Skip PHP ports polling when handled by Fast Poller',
+                'help' => 'Skip includes/polling/ports.inc.php for devices with a fresh sidecar heartbeat. Automatically falls back to PHP polling if the sidecar stops or goes stale.',
+            ],
+            'skip_php_processors' => [
+                'description' => 'Skip PHP processors (CPU) polling when handled by Fast Poller',
+                'help' => 'Skip standard numeric-OID CPU polling in LibreNMS/Modules/Processors.php when the sidecar has a fresh heartbeat. Devices with custom OS pollers or stale heartbeats automatically fall back to PHP.',
+            ],
+            'skip_php_mempools' => [
+                'description' => 'Skip PHP mempools (Memory) polling when handled by Fast Poller',
+                'help' => 'Skip SNMP mempool polling in LibreNMS/Modules/Mempools.php when the sidecar has a fresh heartbeat. Non-SNMP mempools or stale heartbeats automatically fall back to PHP.',
+            ],
+            'skip_php_sensors' => [
+                'description' => 'Skip PHP sensors polling when fast-poller is fresh',
+                'help' => 'Skips redundant PHP sensor SNMP polling when the async fast-poller has freshly polled numeric sensor OIDs.',
+            ],
+            'skip_php_storage' => [
+                'description' => 'Skip PHP storage polling when fast-poller is fresh',
+                'help' => 'Skips redundant PHP storage SNMP polling when the async fast-poller has freshly polled numeric storage OIDs.',
+            ],
+            'skip_php_bgp' => [
+                'description' => 'Skip PHP BGP peers polling when fast-poller is fresh',
+                'help' => 'Skips redundant PHP BGP4-MIB peer polling when the async fast-poller has freshly polled BGP peer OIDs.',
+            ],
+            'stale_seconds' => [
+                'description' => 'Sidecar heartbeat stale threshold',
+                'help' => 'Maximum age (in seconds) of a sidecar heartbeat before LibreNMS falls back to standard PHP polling.',
+            ],
+            'redis_prefix' => [
+                'description' => 'Sidecar Redis key prefix',
+                'help' => 'Redis key prefix shared between LibreNMS and ./lnms fast-poller:run (default: librenms:fastpoller).',
+            ],
+            'full_php_ports_interval' => [
+                'description' => 'Periodic full PHP ports sync interval',
+                'help' => 'Maximum seconds between full PHP ports.inc.php runs (for port discovery, RRD limit tuning, VLAN/PAgP, and ports_statistics) when skip_php_ports is enabled. Set to 0 to disable periodic full sync.',
+            ],
+            'snmp_interval_secs' => [
+                'description' => 'Fast Poller SNMP cycle interval',
+                'help' => 'Interval in seconds between async SNMP polling cycles when running ./lnms fast-poller:run (default: 60s).',
+            ],
+            'snmp_concurrency' => [
+                'description' => 'Fast Poller SNMP concurrency',
+                'help' => 'Maximum number of concurrent in-flight SNMP device polls (default: 256).',
+            ],
+            'write_back_enabled' => [
+                'description' => 'Write batched updates back to MariaDB',
+                'help' => 'Enable ghost-safe sorted batched SQL UPDATEs for dirty ports, processors, and mempools.',
+            ],
+            'metadata_changes_only' => [
+                'description' => 'Only write port metadata changes to SQL',
+                'help' => 'Avoid writing raw byte/packet counters to MariaDB every cycle; only flush when status/speed/alias changes or at rate_flush_interval_secs.',
+            ],
+            'rate_flush_interval_secs' => [
+                'description' => 'Periodic SQL rate flush interval',
+                'help' => 'Seconds between periodic SQL port traffic rate refreshes when metadata_changes_only is enabled (0 = TSDB/RRD only, 300 = refresh every 5 minutes).',
+            ],
+        ],
+        'fast_ping' => [
+            'enable' => [
+                'description' => 'Enable Fast Ping daemon integration',
+                'help' => 'Read high-frequency ICMP reachability and RTT from Redis published by ./lnms fast-ping:run instead of spawning fping. Automatically falls back to fping if stale.',
+            ],
+            'skip_snmp_when_down' => [
+                'description' => 'Skip SNMP probe when fast-ping marks device down',
+                'help' => 'Immediately short-circuit SNMP polling on ICMP-monitored devices freshly marked down in Redis, avoiding SNMP timeout stalls.',
+            ],
+            'stale_seconds' => [
+                'description' => 'Fast Ping Redis freshness threshold',
+                'help' => 'Maximum age (in seconds) of a fast-ping Redis record before LibreNMS falls back to standard fping/SNMP probing.',
+            ],
+            'redis_prefix' => [
+                'description' => 'Fast Ping Redis key prefix',
+                'help' => 'Redis key prefix shared between LibreNMS and ./lnms fast-ping:run (default: librenms:fastping).',
+            ],
+            'interval_secs' => [
+                'description' => 'Fast Ping sweep interval',
+                'help' => 'Interval in seconds between async ICMP sweeps when running ./lnms fast-ping:run (default: 15s).',
+            ],
+            'count' => [
+                'description' => 'Fast Ping ICMP probes per device',
+                'help' => 'Number of ICMP echo requests sent per device on each sweep (default: 3).',
+            ],
+            'timeout_ms' => [
+                'description' => 'Fast Ping reply timeout',
+                'help' => 'Wait window in milliseconds after the final probe for ICMP replies (default: 1000 ms).',
+            ],
+            'inter_round_delay_ms' => [
+                'description' => 'Fast Ping inter-probe burst spacing',
+                'help' => 'Delay in milliseconds between consecutive ICMP probes in each burst sweep for jitter and packet-loss measurement.',
+            ],
+            'write_victoriametrics' => [
+                'description' => 'Write Fast Ping SLA metrics to VictoriaMetrics',
+                'help' => 'Push per-device RTT min/avg/max, jitter_ms, and loss_pct as icmp_sla series directly to VictoriaMetrics on every sweep.',
+            ],
+        ],
         'fping_options' => [
             'count' => [
                 'description' => 'fping count',
@@ -1748,6 +1851,19 @@ return [
         'ping' => [
             'description' => 'Path to ping',
         ],
+        'poller_module_throttle' => [
+            'enable' => [
+                'description' => 'Enable tiered per-module poller intervals',
+                'help' => 'Allow slow-changing inventory modules (vlans, stp, arp-table, fdb-table, entity-physical, entity-state, packages) to run on longer intervals while immediately re-polling on device reboot or manual poll.',
+            ],
+            'intervals' => [
+                'description' => 'Per-module throttle intervals',
+                'help' => 'Map of poller module names to minimum polling intervals in seconds.',
+            ],
+            'redis_prefix' => [
+                'description' => 'Module throttle Redis key prefix',
+            ],
+        ],
         'poller_modules' => [
             'unix-agent' => [
                 'description' => 'Unix Agent',
@@ -1988,6 +2104,38 @@ return [
             'password' => [
                 'description' => 'Password',
                 'help' => 'Password for basic authentication to the Prometheus Push Gateway. Used only when a username is also set.',
+            ],
+        ],
+        'victoriametrics' => [
+            'enable' => [
+                'description' => 'Enable',
+                'help' => 'Export polled metrics to VictoriaMetrics using batched InfluxDB Line Protocol.',
+            ],
+            'url' => [
+                'description' => 'URL',
+                'help' => 'Base URL of the VictoriaMetrics server (for example, http://127.0.0.1:8428).',
+            ],
+            'token' => [
+                'description' => 'Token',
+                'help' => 'Optional authentication token sent in the Authorization header.',
+            ],
+            'batch_size' => [
+                'description' => 'Batch size',
+                'help' => 'Maximum number of Line Protocol records buffered before flushing to VictoriaMetrics.',
+            ],
+            'gzip' => [
+                'description' => 'Gzip compression',
+                'help' => 'Compress Line Protocol batches with gzip before sending to VictoriaMetrics.',
+            ],
+            'timeout' => [
+                'description' => 'Timeout',
+                'help' => 'HTTP request timeout in seconds for VictoriaMetrics writes and PromQL queries.',
+            ],
+        ],
+        'graph' => [
+            'backend' => [
+                'description' => 'Graph Backend',
+                'help' => 'Select RRD (default), VictoriaMetrics with automatic RRD fallback (auto), or VictoriaMetrics only.',
             ],
         ],
         'public_status' => [
@@ -2297,6 +2445,44 @@ return [
             ],
         ],
         'snmp' => [
+            'adaptive' => [
+                'enable' => [
+                    'description' => 'Enable adaptive SNMP profiling',
+                    'help' => 'Automatically tune per-device GETBULK max-repeaters and SNMP timeout based on observed RTT and walk timeouts. Explicit per-device overrides are always respected.',
+                ],
+                'storage' => [
+                    'description' => 'Adaptive SNMP profile storage',
+                    'help' => 'Store per-device profiles in Laravel Cache (recommended with Redis, zero DB writes) or in devices_attribs.',
+                ],
+                'initial_max_repeaters' => [
+                    'description' => 'Initial max-repeaters',
+                    'help' => 'Starting GETBULK max-repeaters for unprofiled devices (automatically halved on walk timeout or tooBig).',
+                ],
+                'min_max_repeaters' => [
+                    'description' => 'Minimum max-repeaters',
+                    'help' => 'Lower bound when auto-halving max-repeaters after timeouts or tooBig errors.',
+                ],
+                'max_max_repeaters' => [
+                    'description' => 'Maximum max-repeaters',
+                    'help' => 'Upper bound when ramping max-repeaters back up after consecutive clean poll cycles.',
+                ],
+                'min_timeout_ms' => [
+                    'description' => 'Minimum dynamic timeout',
+                    'help' => 'Floor for adaptive SNMP timeout in milliseconds (default: 1000 ms).',
+                ],
+                'max_timeout_ms' => [
+                    'description' => 'Maximum dynamic timeout',
+                    'help' => 'Ceiling for adaptive SNMP timeout in milliseconds (default: 5000 ms).',
+                ],
+                'rtt_multiplier' => [
+                    'description' => 'RTT timeout multiplier',
+                    'help' => 'Dynamic SNMP timeout is computed as max(min_timeout_ms, rtt_multiplier * avg_rtt_ms), clamped to max_timeout_ms.',
+                ],
+            ],
+            'zero_mib_numeric' => [
+                'description' => 'Zero-MIB numeric OID polling in hot paths',
+                'help' => 'Query ports, processors, mempools, and sensors using pre-compiled numeric OIDs with -m "" -On to skip Net-SNMP text MIB parsing on every subprocess call.',
+            ],
             'backend' => [
                 'description' => 'SNMP polling backend',
                 'help' => 'Net-Snmp runs external snmp* commands.  Php-Snmp uses the php-snmp module starting from php 8.6 for improved performance.',

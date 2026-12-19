@@ -71,9 +71,32 @@ abstract class AbstractSeriesGraph extends AbstractGraph
     {
         return $this->attempt(function (): GraphData {
             $series = $this->series();
-            $data = app(RrdSeriesReader::class)->read($series, $this->params->from, $this->params->to, $this->params->width);
+            $reqBackend = request()->input('backend');
+            $backendOverride = is_string($reqBackend) && in_array($reqBackend, ['auto', 'victoriametrics', 'rrd'], true)
+                ? $reqBackend
+                : null;
+            $effectiveBackend = $backendOverride ?? (string) LibrenmsConfig::get('graph.backend', 'rrd');
+            $vmData = app(VictoriaMetricsSeriesReader::class)->tryRead(
+                $series,
+                $this->params->from,
+                $this->params->to,
+                $this->params->width,
+                $backendOverride,
+            );
+            if ($vmData !== null) {
+                $data = $vmData;
+            } elseif ($effectiveBackend === 'victoriametrics' && (bool) LibrenmsConfig::get('victoriametrics.enable', false)) {
+                VictoriaMetricsSeriesReader::$lastBackend = 'victoriametrics';
+                throw new NoGraphData('No VictoriaMetrics data available for this graph.');
+            } else {
+                $data = app(RrdSeriesReader::class)->read($series, $this->params->from, $this->params->to, $this->params->width);
+            }
 
             if ($data->series === []) {
+                if (VictoriaMetricsSeriesReader::$lastBackend === 'victoriametrics') {
+                    throw new NoGraphData('No VictoriaMetrics data available for this graph.');
+                }
+
                 throw new NoGraphData(__('graph.errors.no_data_files'));
             }
 

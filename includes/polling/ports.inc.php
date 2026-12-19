@@ -3,11 +3,22 @@
 use App\Facades\DeviceCache;
 use App\Facades\LibrenmsConfig;
 use App\Models\Eventlog;
+use Illuminate\Support\Facades\Log;
 use LibreNMS\Enum\Severity;
+use LibreNMS\Polling\NumericPortOids;
+use LibreNMS\Polling\NumericSnmp;
 use LibreNMS\RRD\RrdDefinition;
 use LibreNMS\Util\Debug;
+use LibreNMS\Util\FastPoller;
 use LibreNMS\Util\Mac;
 use LibreNMS\Util\Number;
+use LibreNMS\Util\PortActivityTracker;
+
+if (FastPoller::shouldSkipPhpPorts((int) ($device['device_id'] ?? 0), device: $device)) {
+    Log::info('Skipping PHP ports polling: freshly handled by librenms-fast-poller');
+
+    return;
+}
 
 // Build SNMP Cache Array
 $data_oids = [
@@ -205,13 +216,35 @@ $ports = $ports_mapped['ports'];
 
 $fetched_data_string = 'Fetched data ';
 $port_stats = [];
+$zero_mib_ports = NumericSnmp::isEnabled();
+$device_model = DeviceCache::get($device['device_id'] ?? null);
+
+$walk_port_oid = static function (string $oid, array $stats, string $mib, array|string $flags = '-OQUs') use ($device, $device_model, $zero_mib_ports): array {
+    if ($zero_mib_ports && array_key_exists($oid, NumericPortOids::OID_TO_NUMERIC)) {
+        $allowUnordered = is_array($flags) ? in_array('-Cc', $flags, true) : str_contains($flags, '-Cc');
+
+        return NumericPortOids::walk($device_model, $oid, $stats, $allowUnordered);
+    }
+
+    return snmpwalk_cache_oid($device, $oid, $stats, $mib, null, $flags);
+};
+
+$get_port_oids = static function (array $oids, int $ifIndex, array $stats, string $mib) use ($device, $device_model, $zero_mib_ports): array {
+    if ($zero_mib_ports && array_all($oids, static fn (string $oid): bool => array_key_exists($oid, NumericPortOids::OID_TO_NUMERIC))) {
+        return NumericPortOids::getMulti($device_model, $oids, $ifIndex, $stats);
+    }
+
+    $oidStr = implode(".$ifIndex ", $oids) . ".$ifIndex";
+
+    return snmp_get_multi($device, $oidStr, '-OQUst', $mib, null, $stats);
+};
 
 if ($device['os'] === 'f5' && (version_compare($device['version'], '11.2.0', '>=') && version_compare($device['version'], '11.7', '<'))) {
     require 'ports/f5.inc.php';
 } elseif ($device['os'] === 'exalink-fusion') {
     require 'ports/exalink-fusion.inc.php';
 } else {
-    $selected_ports = DeviceCache::get($device['device_id'] ?? null)->selectedPortPolling();
+    $selected_ports = $device_model->selectedPortPolling();
     if ($selected_ports->isEnabled()) {
         $fetched_data_string .= '(Selected ports polling): ';
 
@@ -233,7 +266,7 @@ if ($device['os'] === 'f5' && (version_compare($device['version'], '11.2.0', '>=
             if ($walk_base) {
                 Log::info('Not enough ports for selected port polling, walking base OIDs instead');
                 foreach ($table_base_oids as $oid) {
-                    $port_stats = snmpwalk_cache_oid($device, $oid, $port_stats, 'IF-MIB');
+                    $port_stats = $walk_port_oid($oid, $port_stats, 'IF-MIB');
                 }
             }
         }
@@ -245,8 +278,7 @@ if ($device['os'] === 'f5' && (version_compare($device['version'], '11.2.0', '>=
             if (is_port_valid($port, $device)) {
                 if (! $walk_base) {
                     // we didn't walk,so snmpget the base oids
-                    $base_oids = implode(".$ifIndex ", $table_base_oids) . ".$ifIndex";
-                    $port_stats = snmp_get_multi($device, $base_oids, '-OQUst', 'IF-MIB', null, $port_stats);
+                    $port_stats = $get_port_oids($table_base_oids, (int) $ifIndex, $port_stats, 'IF-MIB');
                 }
 
                 // if admin down or operator down since the last poll, skip polling this port
@@ -268,15 +300,13 @@ if ($device['os'] === 'f5' && (version_compare($device['version'], '11.2.0', '>=
                     } else {
                         $full_oids = array_merge($nonhc_oids, $shared_oids);
                     }
-                    $oids = implode(".$ifIndex ", $full_oids) . ".$ifIndex";
-                    $extra_oids = implode(".$ifIndex ", $dot3_oids) . ".$ifIndex";
+
+                    $port_stats = $get_port_oids($full_oids, (int) $ifIndex, $port_stats, 'IF-MIB');
+                    $port_stats = $get_port_oids($dot3_oids, (int) $ifIndex, $port_stats, 'EtherLike-MIB');
                     unset($full_oids);
 
-                    $port_stats = snmp_get_multi($device, $oids, '-OQUst', 'IF-MIB', null, $port_stats);
-                    $port_stats = snmp_get_multi($device, $extra_oids, '-OQUst', 'EtherLike-MIB', null, $port_stats);
-
                     if ($device['os'] != 'asa') {
-                        $port_stats = snmp_get_multi($device, "dot1qPvid.$ifIndex", '-OQUst', 'Q-BRIDGE-MIB', null, $port_stats);
+                        $port_stats = $get_port_oids(['dot1qPvid'], (int) $ifIndex, $port_stats, 'Q-BRIDGE-MIB');
                     }
                 }
             }
@@ -286,10 +316,10 @@ if ($device['os'] === 'f5' && (version_compare($device['version'], '11.2.0', '>=
         // For devices that are on the bad_ifXentry list, try fetching ifAlias to have nice interface descriptions.
 
         if (! in_array(strtolower($device['hardware'] ?? ''), array_map(strtolower(...), (array) LibrenmsConfig::getOsSetting($device['os'], 'bad_ifXEntry', [])))) {
-            $port_stats = snmpwalk_cache_oid($device, 'ifXEntry', $port_stats, 'IF-MIB');
+            $port_stats = $walk_port_oid('ifXEntry', $port_stats, 'IF-MIB');
         } else {
-            $port_stats = snmpwalk_cache_oid($device, 'ifAlias', $port_stats, 'IF-MIB', null, '-OQUst');
-            $port_stats = snmpwalk_cache_oid($device, 'ifName', $port_stats, 'IF-MIB', null, '-OQUst');
+            $port_stats = $walk_port_oid('ifAlias', $port_stats, 'IF-MIB', '-OQUst');
+            $port_stats = $walk_port_oid('ifName', $port_stats, 'IF-MIB', '-OQUst');
         }
         $hc_test = array_slice($port_stats, 0, 1);
         // If the device doesn't have ifXentry data, fetch ifEntry instead.
@@ -298,12 +328,12 @@ if ($device['os'] === 'f5' && (version_compare($device['version'], '11.2.0', '>=
             if ($device['os'] == 'bintec-beip-plus') {
                 $ifEntrySnmpFlags = ['-OQUst', '-Cc'];
             }
-            $port_stats = snmpwalk_cache_oid($device, 'ifEntry', $port_stats, 'IF-MIB', null, $ifEntrySnmpFlags);
+            $port_stats = $walk_port_oid('ifEntry', $port_stats, 'IF-MIB', $ifEntrySnmpFlags);
         } else {
             // For devices with ifXentry data, only specific ifEntry keys are fetched to reduce SNMP load
             foreach ($ifmib_oids as $oid) {
                 $fetched_data_string .= "$oid ";
-                $port_stats = snmpwalk_cache_oid($device, $oid, $port_stats, 'IF-MIB', null, '-OQUst');
+                $port_stats = $walk_port_oid($oid, $port_stats, 'IF-MIB', '-OQUst');
             }
         }
         if ($device['os'] != 'asa') {
@@ -312,8 +342,8 @@ if ($device['os'] === 'f5' && (version_compare($device['version'], '11.2.0', '>=
             if ($device['os'] == 'bintec-beip-plus') {
                 $dot3StatsDuplexStatusSnmpFlags = '-Cc';
             }
-            $port_stats = snmpwalk_cache_oid($device, 'dot3StatsDuplexStatus', $port_stats, 'EtherLike-MIB', null, $dot3StatsDuplexStatusSnmpFlags);
-            $port_stats = snmpwalk_cache_oid($device, 'dot1qPvid', $port_stats, 'Q-BRIDGE-MIB');
+            $port_stats = $walk_port_oid('dot3StatsDuplexStatus', $port_stats, 'EtherLike-MIB', $dot3StatsDuplexStatusSnmpFlags);
+            $port_stats = $walk_port_oid('dot1qPvid', $port_stats, 'Q-BRIDGE-MIB');
         }
     }
 }
@@ -455,6 +485,7 @@ $device_global_ports = [
 ];
 
 $globally_updated_port_ids = [];
+$port_activity_observed = [];
 
 // Loop ports in the DB and update where necessary
 foreach ($ports as $port) {
@@ -863,6 +894,12 @@ foreach ($ports as $port) {
             $globally_updated_port_ids[] = $port_id;
         }
         // End Update Database
+        $port_activity_observed[] = [
+            'port_id' => (int) $port_id,
+            'device_id' => (int) $device['device_id'],
+            'oper_status' => (string) ($this_port['ifOperStatus'] ?? 'unknown'),
+            'has_traffic' => ((int) ($port['update']['ifInOctets_delta'] ?? 0) > 0) || ((int) ($port['update']['ifOutOctets_delta'] ?? 0) > 0),
+        ];
     }
 
     Log::info($port_info_string);
@@ -876,5 +913,10 @@ $updated = DB::table('ports')->whereIntegerInRaw('port_id', $globally_updated_po
 
 d_echo("$updated updated\n");
 
+FastPoller::markPhpPortsSynced((int) ($device['device_id'] ?? 0));
+if ($port_activity_observed !== []) {
+    PortActivityTracker::recordPortActivity((int) ($device['device_id'] ?? 0), $port_activity_observed);
+}
+
 // Clear Variables Here
-unset($port_stats, $ports_found, $data_oids, $stat_oids, $stat_oids_db, $stat_oids_db_extended, $cisco_oids, $pagp_oids, $ifmib_oids, $hc_test, $ports_mapped, $ports, $_stat_oids, $rrd_def);
+unset($port_stats, $ports_found, $data_oids, $stat_oids, $stat_oids_db, $stat_oids_db_extended, $cisco_oids, $pagp_oids, $ifmib_oids, $hc_test, $ports_mapped, $ports, $_stat_oids, $rrd_def, $port_activity_observed);

@@ -186,6 +186,7 @@ nav:
     - Syslog: Extensions/Syslog.md
     - Advanced Setup:
       - 1 Minute Polling: Support/1-Minute-Polling.md
+      - Adaptive SNMP Profiling: Extensions/Adaptive-SNMP.md
       - Authentication Options: Extensions/Authentication.md
       - Authorization: Extensions/Authorization.md
       - Auto-discovery Setup: Extensions/Auto-Discovery.md
@@ -193,6 +194,7 @@ nav:
       - Cleanup Options: Support/Cleanup-options.md
       - Customizing the Web UI: Extensions/Customizing-the-Web-UI.md
       - Dispatcher Service: Extensions/Dispatcher-Service.md
+      - Pure-PHP Dispatcher: Extensions/Dispatcher-PHP.md
       - Environment Variables: Support/Environment-Variables.md
       - Fast Ping Checking: Extensions/Fast-Ping-Check.md
       - Galera Database Cluster: Extensions/Galera-Cluster.md
@@ -209,6 +211,7 @@ nav:
       - Sub-directory Support: Extensions/Sub-Directory.md
       - Two-Factor Auth: Extensions/Two-Factor-Auth.md
       - Varnish: Extensions/Varnish.md
+      - Zero-MIB Numeric OID Polling: Extensions/Zero-MIB-Polling.md
   - 3rd Party Integration:
     - Check_MK Setup: Extensions/Agent-Setup.md
     - Gateone: Extensions/Gateone.md
@@ -229,6 +232,7 @@ nav:
       - InfluxDBv2: Extensions/metrics/InfluxDBv2.md
       - OpenTSDB: Extensions/metrics/OpenTSDB.md
       - Prometheus: Extensions/metrics/Prometheus.md
+      - VictoriaMetrics: Extensions/VictoriaMetrics.md
       - Kafka: Extensions/metrics/Kafka.md
 
   - Alerting:

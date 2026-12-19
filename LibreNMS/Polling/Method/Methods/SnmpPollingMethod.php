@@ -11,12 +11,14 @@ use LibreNMS\Data\Source\Snmp\SnmpQueryOptions;
 use LibreNMS\Enum\PollingMethodType;
 use LibreNMS\Enum\SecretType;
 use LibreNMS\Modules\Core;
+use LibreNMS\Polling\FastPingGate;
 use LibreNMS\Polling\Method\Config\PollingMethodConfig;
 use LibreNMS\Polling\Method\Config\SnmpConfig;
 use LibreNMS\Polling\Method\Definitions\SnmpDefinition;
 use LibreNMS\Polling\Method\ProbeResult;
 use LibreNMS\Polling\Secrets\Data\SnmpCommunitySecretData;
 use LibreNMS\Polling\Secrets\Data\SnmpV3SecretData;
+use LibreNMS\Polling\SnmpAdaptiveProfiler;
 use Psr\Container\ContainerExceptionInterface;
 use Psr\Container\NotFoundExceptionInterface;
 use SnmpQuery;
@@ -28,6 +30,7 @@ final class SnmpPollingMethod extends PollingMethod
 {
     public function __construct(
         private readonly ?SnmpBackendInterface $backend = null,
+        private readonly ?SnmpAdaptiveProfiler $adaptiveProfiler = null,
     ) {
     }
 
@@ -67,7 +70,21 @@ final class SnmpPollingMethod extends PollingMethod
         $secret = $this->secretData($deviceMethod?->secret);
         assert(! $secret instanceof \LibreNMS\Polling\Secrets\Data\SecretData || $secret instanceof SnmpCommunitySecretData || $secret instanceof SnmpV3SecretData);
 
-        return SnmpConfig::make(($deviceMethod->settings ?? []) + $this->defaults($device), $secret);
+        $explicitSettings = array_filter(
+            $deviceMethod->settings ?? [],
+            static fn (mixed $value, int|string $key): bool => match ($key) {
+                'max_repeaters', 'timeout' => is_numeric($value) && (float) $value > 0,
+                default => $value !== null,
+            },
+            ARRAY_FILTER_USE_BOTH,
+        );
+        $defaults = $this->defaults($device);
+        $effectiveVersion = $this->version($deviceMethod);
+        $adaptive = SnmpAdaptiveProfiler::isEnabled()
+            ? ($this->adaptiveProfiler ?? app(SnmpAdaptiveProfiler::class))->configOverrides($device, $explicitSettings, $defaults, $effectiveVersion)
+            : [];
+
+        return SnmpConfig::make($explicitSettings + $adaptive + $defaults, $secret);
     }
 
     /**
@@ -94,7 +111,12 @@ final class SnmpPollingMethod extends PollingMethod
     {
         assert($config instanceof SnmpConfig);
 
+        if (FastPingGate::shouldSkipSnmpProbe($device)) {
+            return new ProbeResult(false, ['skipped' => true, 'skip_reason' => 'fast_ping_down'], 'Skipped SNMP probe: device marked unreachable by fast-ping daemon');
+        }
+
         $backend = $this->backend ?? resolve(SnmpBackendInterface::class);
+        $startedAt = microtime(true);
 
         $response = $backend->get(
             $device->pollerTarget(),
@@ -102,6 +124,15 @@ final class SnmpPollingMethod extends PollingMethod
             $config,
             SnmpQueryOptions::quickPrint()
         );
+
+        if (SnmpAdaptiveProfiler::isEnabled()) {
+            ($this->adaptiveProfiler ?? app(SnmpAdaptiveProfiler::class))->recordProbe(
+                $device,
+                $config,
+                $response,
+                microtime(true) - $startedAt,
+            );
+        }
 
         $success = $response->getExitCode() === 0
             || $response->getExitCode() === 2

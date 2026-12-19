@@ -83,6 +83,7 @@ class ServiceConfig(DBConfig):
     distributed = False
     group = 0
     memory_pressure_percent = None
+    poller_renew_locks = True
 
     debug = False
     log_level = 20
@@ -112,6 +113,7 @@ class ServiceConfig(DBConfig):
     redis_sentinel_user = None
     redis_sentinel_pass = None
     redis_sentinel_service = None
+    redis_sentinel_scheme = None
     redis_timeout = 60
 
     log_output = LogOutput.NONE
@@ -134,6 +136,11 @@ class ServiceConfig(DBConfig):
         self.memory_pressure_percent = os.getenv(
             "DISPATCHER_MEMORY_PRESSURE_PERCENT",
             ServiceConfig.memory_pressure_percent,
+        )
+        self.poller_renew_locks = (
+            (os.getenv("DISPATCHER_RENEW_LOCKS") or "").strip()
+            or (os.getenv("LIBRENMS_POLLER_RENEW_LOCKS") or "").strip()
+            or ServiceConfig.poller_renew_locks
         )
 
         self.master_timeout = config.get(
@@ -227,8 +234,11 @@ class ServiceConfig(DBConfig):
         self.redis_port = int(
             os.getenv("REDIS_PORT", config.get("redis_port", ServiceConfig.redis_port))
         )
-        self.redis_scheme = os.getenv(
-            "REDIS_SCHEME", config.get("redis_scheme", ServiceConfig.redis_scheme)
+        self.redis_scheme = LibreNMS.normalize_redis_scheme(
+            os.getenv(
+                "REDIS_SCHEME", config.get("redis_scheme", ServiceConfig.redis_scheme)
+            ),
+            "REDIS_SCHEME",
         )
         self.redis_socket = os.getenv(
             "REDIS_SOCKET", config.get("redis_socket", ServiceConfig.redis_socket)
@@ -247,6 +257,15 @@ class ServiceConfig(DBConfig):
         self.redis_sentinel_service = os.getenv(
             "REDIS_SENTINEL_SERVICE",
             config.get("redis_sentinel_service", ServiceConfig.redis_sentinel_service),
+        )
+        self.redis_sentinel_scheme = LibreNMS.normalize_redis_scheme(
+            os.getenv(
+                "REDIS_SENTINEL_SCHEME",
+                config.get(
+                    "redis_sentinel_scheme", ServiceConfig.redis_sentinel_scheme
+                ),
+            ),
+            "REDIS_SENTINEL_SCHEME",
         )
         self.redis_timeout = int(
             os.getenv(
@@ -576,6 +595,7 @@ class Service:
                     self.reap_flag = False
                     self.reap_psutil()
 
+                lease_checked_at = time.monotonic()
                 master_lock = self._acquire_master()
                 if master_lock:
                     if not self.is_master:
@@ -586,24 +606,14 @@ class Service:
                         self.start_dispatch_timers()
 
                     devices = self.fetch_immediate_device_list()
-                    for device in devices:
-                        device_id = device[0]
-                        group = device[1]
-
-                        if device[2]:  # polling
-                            self.dispatch_immediate_polling(device_id, group)
-
-                        if device[3]:  # discovery
-                            self.dispatch_immediate_discovery(device_id, group)
-                else:
                     if self.is_master:
-                        logger.info(
-                            "{} is no longer the master dispatcher".format(
-                                self.config.name
-                            )
+                        still_master = self.dispatch_immediate_devices(
+                            devices, lease_checked_at
                         )
-                        self.stop_dispatch_timers()
-                        self.is_master = False  # no longer master
+                        if not still_master:
+                            self._demote_master()
+                else:
+                    self._demote_master()
                 sleep(self.config.master_resolution)
         except KeyboardInterrupt:
             pass
@@ -616,8 +626,139 @@ class Service:
             "dispatch.master", self.config.unique_name, self.config.master_timeout, True
         )
 
+    def _renew_master(self):
+        return bool(
+            self._lm.renew_lock(
+                "dispatch.master", self.config.unique_name, self.config.master_timeout
+            )
+        )
+
     def _release_master(self):
         self._lm.unlock("dispatch.master", self.config.unique_name)
+
+    def _demote_master(self):
+        if self.is_master:
+            logger.info("%s is no longer the master dispatcher", self.config.name)
+            self.stop_dispatch_timers()
+            self.is_master = False  # no longer master
+
+    def _confirm_master_lease(self, lease_checked_at):
+        """Re-confirm master ownership strictly via renew_lock if half of master_timeout elapsed.
+
+        Returns (still_master, updated_lease_checked_at).
+        """
+        now = time.monotonic()
+        master_timeout = getattr(
+            self.config, "master_timeout", ServiceConfig.master_timeout
+        )
+        if now - lease_checked_at < (master_timeout / 2.0):
+            return True, lease_checked_at
+        if self._renew_master():
+            return True, now
+        logger.warning(
+            "Lost master dispatcher lock mid-dispatch; aborting remaining batches"
+        )
+        return False, now
+
+    def _dispatch_batches(
+        self, manager, work_items, lease_checked_at, batch_size=250, track_poll=False
+    ):
+        """Dispatch (device_id, group) items in bounded chunks, validating mastership each chunk."""
+        if not work_items:
+            return True, lease_checked_at
+
+        multi_chunk = len(work_items) > batch_size
+        base_time = time.time() if multi_chunk else None
+        dispatched_ids = []
+
+        for i in range(0, len(work_items), batch_size):
+            still_master, lease_checked_at = self._confirm_master_lease(
+                lease_checked_at
+            )
+            if not still_master:
+                return False, lease_checked_at
+
+            chunk = work_items[i : i + batch_size]
+            unlocked_ids = set(manager.get_unlocked(d[0] for d in chunk))
+            by_group = {}
+            for device_id, group in chunk:
+                if device_id in unlocked_ids:
+                    by_group.setdefault(group, []).append(device_id)
+
+            for group, device_ids in by_group.items():
+                still_master, lease_checked_at = self._confirm_master_lease(
+                    lease_checked_at
+                )
+                if not still_master:
+                    return False, lease_checked_at
+                if multi_chunk:
+                    posted = manager.post_work_batch(
+                        device_ids, group, base_time=base_time, start_offset=i
+                    )
+                else:
+                    posted = manager.post_work_batch(device_ids, group)
+                if posted is False:
+                    logger.warning(
+                        "Uncertain/failed %s batch publish of %d devices to group %s",
+                        manager.type,
+                        len(device_ids),
+                        group,
+                    )
+                elif track_poll:
+                    dispatched_ids.extend(device_ids)
+
+        if track_poll and self.config.debug and dispatched_ids:
+            cur_time = time.time()
+            threshold = self.config.poller.frequency - self.config.master_resolution
+            for device_id in dispatched_ids:
+                elapsed = cur_time - self.last_poll.get(device_id, cur_time)
+                self.last_poll[device_id] = cur_time
+                if elapsed > threshold:
+                    logger.debug(
+                        "Dispatching polling for device %s, time since last poll %.2fs",
+                        device_id,
+                        elapsed,
+                    )
+
+        return True, lease_checked_at
+
+    def dispatch_immediate_devices(
+        self, devices, lease_checked_at=None, batch_size=250
+    ):
+        if lease_checked_at is None:
+            lease_checked_at = time.monotonic()
+        poll_devices = []
+        discover_devices = []
+        for device in devices:
+            device_id = device[0]
+            group = device[1]
+            if device[2]:  # polling
+                poll_devices.append((device_id, group))
+            if device[3]:  # discovery
+                discover_devices.append((device_id, group))
+
+        if not poll_devices and not discover_devices:
+            still_master, _ = self._confirm_master_lease(lease_checked_at)
+            return still_master
+
+        still_master, lease_checked_at = self._dispatch_batches(
+            self.poller_manager,
+            poll_devices,
+            lease_checked_at,
+            batch_size=batch_size,
+            track_poll=True,
+        )
+        if not still_master:
+            return False
+
+        still_master, _ = self._dispatch_batches(
+            self.discovery_manager,
+            discover_devices,
+            lease_checked_at,
+            batch_size=batch_size,
+            track_poll=False,
+        )
+        return still_master
 
     # ------------ Discovery ------------
     def dispatch_immediate_discovery(self, device_id, group):
@@ -679,6 +820,7 @@ class Service:
                         self.db_failures
                     )
                 )
+                self._demote_master()
                 self._release_master()
                 sleep(
                     self.config.master_resolution
@@ -705,14 +847,27 @@ class Service:
         Exits if distributing poller is enabled and a Redis LockManager cannot be created.
         :return: Instance of LockManager
         """
+        redis_scheme = LibreNMS.normalize_redis_scheme(
+            getattr(self.config, "redis_scheme", None), "REDIS_SCHEME"
+        )
+        sentinel_scheme = LibreNMS.normalize_redis_scheme(
+            getattr(self.config, "redis_sentinel_scheme", None),
+            "REDIS_SENTINEL_SCHEME",
+        )
+        sentinel_ssl = sentinel_scheme in ("tls", "rediss")
+        redis_ssl = redis_scheme in ("tls", "rediss")
         try:
+            sentinel_kwargs = {
+                "username": self.config.redis_sentinel_user,
+                "password": self.config.redis_sentinel_pass,
+                "socket_timeout": self.config.redis_timeout,
+            }
+            if sentinel_scheme is not None:
+                sentinel_kwargs["ssl"] = sentinel_ssl
+            if self.config.redis_socket and not sentinel_ssl:
+                sentinel_kwargs["unix_socket_path"] = self.config.redis_socket
             return LibreNMS.RedisLock(
-                sentinel_kwargs={
-                    "username": self.config.redis_sentinel_user,
-                    "password": self.config.redis_sentinel_pass,
-                    "socket_timeout": self.config.redis_timeout,
-                    "unix_socket_path": self.config.redis_socket,
-                },
+                sentinel_kwargs=sentinel_kwargs,
                 namespace="librenms.lock",
                 host=self.config.redis_host,
                 port=self.config.redis_port,
@@ -723,7 +878,7 @@ class Service:
                 sentinel=self.config.redis_sentinel,
                 sentinel_service=self.config.redis_sentinel_service,
                 socket_timeout=self.config.redis_timeout,
-                ssl=(self.config.redis_scheme == "tls"),
+                ssl=redis_ssl,
             )
         except ImportError:
             if self.config.distributed:
@@ -744,6 +899,15 @@ class Service:
                         type(e).__name__, e
                     )
                 )
+                err_msg = str(e).lower()
+                if "eval" in err_msg and (
+                    "noperm" in err_msg
+                    or "permission" in err_msg
+                    or "unknown command" in err_msg
+                ):
+                    logger.critical(
+                        "Redis ACL must allow the EVAL command (e.g. +@scripting or +eval) for atomic distributed locks and queue initialization"
+                    )
                 self.exit(2)
 
         return LibreNMS.ThreadingLock()
@@ -825,7 +989,7 @@ class Service:
         if self.config.watchdog_enabled:
             self.watchdog_timer.stop()
 
-        self._stop_managers_and_wait()
+        self._stop_managers_and_wait(stop_dispatch=False)
 
         # try to release master lock
         logger.info(
@@ -854,16 +1018,21 @@ class Service:
             except AttributeError:
                 pass
 
-    def _stop_managers(self):
+    def _stop_managers(self, stop_dispatch=True):
         for manager in self.queue_managers.values():
-            manager.stop()
+            if not stop_dispatch and isinstance(
+                manager, LibreNMS.queuemanager.TimedQueueManager
+            ):
+                manager.stop(stop_dispatch=False)
+            else:
+                manager.stop()
 
-    def _stop_managers_and_wait(self):
+    def _stop_managers_and_wait(self, stop_dispatch=True):
         """
         Stop all QueueManagers, and wait for their processing threads to complete.
         We send the stop signal to all QueueManagers first, then wait for them to finish.
         """
-        self._stop_managers()
+        self._stop_managers(stop_dispatch=stop_dispatch)
 
         for manager in self.queue_managers.values():
             manager.stop_and_wait()
@@ -923,7 +1092,38 @@ class Service:
             )
 
             for worker_type, manager in self.queue_managers.items():
-                worker_seconds, devices = manager.performance.reset()
+                (
+                    worker_seconds,
+                    devices,
+                    outcomes,
+                    locked_skips,
+                ) = manager.performance.reset_with_outcomes()
+
+                lock_errors = outcomes.get("lock_error", 0)
+                if devices or locked_skips or lock_errors:
+                    logger.info(
+                        "%s stats: completed=%d worker_seconds=%d success=%d unreachable=%d failed=%d locked_skips=%d lock_errors=%d",
+                        worker_type,
+                        devices,
+                        worker_seconds,
+                        outcomes.get("success", 0),
+                        outcomes.get("unreachable", 0),
+                        outcomes.get("failed", 0),
+                        locked_skips,
+                        lock_errors,
+                    )
+
+                try:
+                    depth = sum(
+                        manager.get_queue(group).qsize() for group in self.config.group
+                    )
+                except Exception:
+                    logger.warning(
+                        "Could not read queue depth for %s; reporting depth=0",
+                        worker_type,
+                        exc_info=True,
+                    )
+                    depth = 0
 
                 # Record the queue state
                 self._db.query(
@@ -931,12 +1131,7 @@ class Service:
                     'values(@parent_poller_id, "{0}", {1}, {2}, {3}, {4}, {5}) '
                     "ON DUPLICATE KEY UPDATE depth={1}, devices={2}, worker_seconds={3}, workers={4}, frequency={5}; ".format(
                         worker_type,
-                        sum(
-                            [
-                                manager.get_queue(group).qsize()
-                                for group in self.config.group
-                            ]
-                        ),
+                        depth,
                         devices,
                         worker_seconds,
                         getattr(self.config, worker_type).workers,

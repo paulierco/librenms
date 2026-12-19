@@ -76,7 +76,7 @@ class PhpSnmp implements SnmpBackendInterface
             $this->snmpver($config->version),
             Rewrite::addIpv6Brackets($target) . ':' . $config->port,
             $this->communityOrUsername($config, $options->context),
-            $config->timeout * 1000000,
+            (int) round($config->timeout * 1000000),
             $config->retries,
         );
 
@@ -218,6 +218,13 @@ class PhpSnmp implements SnmpBackendInterface
     {
         // Set the MIB allow underscore options
         snmp_set_mib_option(\Snmp\Mib::AllowUnderscores, $options->allowUnderscores); /** @phpstan-ignore function.notFound, class.notFound */
+
+        // Zero-MIB mode: initialize an empty MIB tree without scanning default mib_dir
+        if ($options->mibs === []) {
+            snmp_init_mib(''); /** @phpstan-ignore function.notFound */
+
+            return;
+        }
 
         // Reset the loaded MIB tree with the configured mib dirs
         snmp_init_mib(implode(':', $options->mibDirs ?: [LibrenmsConfig::get('mib_dir')])); /** @phpstan-ignore function.notFound */

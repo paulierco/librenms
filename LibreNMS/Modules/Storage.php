@@ -37,8 +37,10 @@ use LibreNMS\Interfaces\Data\WriteInterface;
 use LibreNMS\Interfaces\Module;
 use LibreNMS\Interfaces\Polling\StoragePolling;
 use LibreNMS\OS;
+use LibreNMS\Polling\NumericSnmp;
 use LibreNMS\RRD\RrdDefinition;
 use LibreNMS\Traits\RequiresPollingMethod;
+use LibreNMS\Util\FastPoller;
 use LibreNMS\Util\Number;
 
 class Storage implements Module
@@ -82,6 +84,29 @@ class Storage implements Module
 
         if ($storages->isEmpty()) {
             return; // nothing to do
+        }
+
+        $allNumericStorage = $storages->every(static function (\App\Models\Storage $storage): bool {
+            $hasValueOid = false;
+            foreach (['storage_size_oid', 'storage_used_oid', 'storage_free_oid', 'storage_perc_oid'] as $col) {
+                $oid = trim((string) ($storage->{$col} ?? ''));
+                if ($oid === '') {
+                    continue;
+                }
+                if (! NumericSnmp::allNumeric([$oid])) {
+                    return false;
+                }
+                if ($col !== 'storage_size_oid') {
+                    $hasValueOid = true;
+                }
+            }
+
+            return $hasValueOid;
+        });
+        if (! $os instanceof StoragePolling && $allNumericStorage && FastPoller::shouldSkipPhpStorage($os->getDeviceId())) {
+            Log::info('FastPoller: skipping PHP storage poll (fresh Redis heartbeat)');
+
+            return;
         }
 
         // poll storage

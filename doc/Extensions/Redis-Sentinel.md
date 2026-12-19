@@ -65,7 +65,18 @@ REDIS_SENTINEL_PASSWORD=SentinelPasswordGoesHere
 # If ACLs are in use (highly recommended)
 REDIS_SENTINEL_USERNAME=SentinelUsernameGoesHere
 REDIS_PASSWORD=your_redis_password
+
+# Optional transport schemes: tcp, tls, or rediss (invalid values fail fast)
+# REDIS_SCHEME=tls
+# REDIS_SENTINEL_SCHEME=tls
+
+# Optional lock renewal toggle (default enabled; accepts 1/0, true/false, yes/no, on/off)
+# Legacy alias: LIBRENMS_POLLER_RENEW_LOCKS
+# DISPATCHER_RENEW_LOCKS=true
 ```
+
+!!! important
+    `librenms-service.py` requires the Redis `EVAL` command (e.g. `+@scripting` or `+eval` in Redis ACLs) for atomic distributed locks and queue initialization. Startup fails fast if `EVAL` is denied.
 
 For more information about the distributed polling configuration, read
 [Distributed-Poller.md](Distributed-Poller.md#redis).

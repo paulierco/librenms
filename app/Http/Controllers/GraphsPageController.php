@@ -51,9 +51,23 @@ class GraphsPageController extends Controller
         [$subtypeOptions, $subtypeSelected] = $this->subtypeNavigationOptions($request);
 
         ['width' => $width, 'height' => $height, 'thumbWidth' => $thumbWidth] = $this->graphDimensions($request);
-        $mainGraphVars = $request->toVars(['height' => $height, 'width' => $width]);
+        $backendParam = $request->input('backend');
+        $normalizedBackend = is_string($backendParam) && in_array($backendParam, ['auto', 'victoriametrics', 'rrd'], true)
+            ? $backendParam
+            : null;
+        $applyBackend = static function (array $vars) use ($normalizedBackend): array {
+            if ($normalizedBackend !== null) {
+                $vars['backend'] = $normalizedBackend;
+            } else {
+                unset($vars['backend']);
+            }
+
+            return $vars;
+        };
+
+        $mainGraphVars = $applyBackend($request->toVars(['height' => $height, 'width' => $width]));
         $entityTitle = $this->entityTitle($device, $port);
-        $dataVars = $request->toVars(array_fill_keys(['width', 'height', 'from', 'to', ...self::VIEW_PARAMETERS], null));
+        $dataVars = $applyBackend($request->toVars(array_fill_keys(['width', 'height', 'from', 'to', ...self::VIEW_PARAMETERS], null)));
         $annotationSources = [];
         if ($drawInBrowser && $graph->getAnnotationDeviceIds() !== []) {
             foreach (GraphAnnotationSource::cases() as $source) {
@@ -70,7 +84,7 @@ class GraphsPageController extends Controller
             'pageTitle' => $entityTitle . $subtitle,
             'subtypeOptions' => $subtypeOptions,
             'subtypeSelected' => $subtypeSelected,
-            'periodThumbs' => $this->periodThumbnails($request, $thumbWidth),
+            'periodThumbs' => $this->periodThumbnails($request, $thumbWidth, $normalizedBackend),
             'imageOptions' => $drawInBrowser ? [] : $this->imageOptions($request, $fullType, $showCommand),
             'trendHint' => ! $drawInBrowser && ($fullType === 'port_bits' || str_contains($fullType, 'sensor_')),
             'canDrawInBrowser' => $canDrawInBrowser,
@@ -152,7 +166,7 @@ class GraphsPageController extends Controller
      *
      * @return array<int, array<string, mixed>>
      */
-    private function periodThumbnails(GraphRequest $request, int $thumbWidth): array
+    private function periodThumbnails(GraphRequest $request, int $thumbWidth, ?string $backend = null): array
     {
         $now = (int) LibrenmsConfig::get('time.now');
         $params = $request->graphParams();
@@ -162,19 +176,25 @@ class GraphsPageController extends Controller
         foreach (LibrenmsConfig::get('graphs.row.normal') as $period => $text) {
             $periodFrom = (int) LibrenmsConfig::get("time.$period");
             $periodDuration = $now - $periodFrom;
+            $thumbVars = $request->toVars([
+                'height' => '90',
+                'width' => (int) round($thumbWidth * 1.5),
+                'legend' => 'no',
+                'absolute' => 1,
+                'from' => $periodFrom,
+                'to' => null, // a period is up to now, whatever range is shown
+            ]);
+            if ($backend !== null) {
+                $thumbVars['backend'] = $backend;
+            } else {
+                unset($thumbVars['backend']);
+            }
             $periodThumbs[] = [
                 'text' => __("settings.settings.graphs.row.normal.options.$period"),
                 'period' => $periodDuration,
                 'active' => $params->ends_now && $periodDuration > 0 && abs($currentDuration - $periodDuration) <= 0.05 * $periodDuration,
                 'link' => $this->graphUrl($request, ['from' => Time::toRelativeOffset($periodDuration), 'to' => null]),
-                'vars' => $request->toVars([
-                    'height' => '90',
-                    'width' => (int) round($thumbWidth * 1.5),
-                    'legend' => 'no',
-                    'absolute' => 1,
-                    'from' => $periodFrom,
-                    'to' => null, // a period is up to now, whatever range is shown
-                ]),
+                'vars' => $thumbVars,
             ];
         }
 

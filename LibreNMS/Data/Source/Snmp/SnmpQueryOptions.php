@@ -41,6 +41,7 @@ class SnmpQueryOptions
         public string $context = '',
         public array $mibs = ['SNMPv2-TC', 'SNMPv2-MIB', 'IF-MIB', 'IP-MIB', 'TCP-MIB', 'UDP-MIB', 'NET-SNMP-VACM-MIB'],
         public array $mibDirs = [],
+        public bool $noMibs = false,
 
         // Query behavior
         public bool $allowBulk = true,

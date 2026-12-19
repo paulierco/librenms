@@ -113,6 +113,124 @@
         function refreshGraph() {
             document.getElementById('page-graph')?.timeSeriesGraph?.refresh();
         }
+        (function () {
+            function updateActiveBackend(backend, isError) {
+                const el = document.getElementById('graph-active-backend');
+                if (!el) return;
+                if (!backend) {
+                    el.textContent = isError ? 'Unavailable' : '—';
+                    el.style.color = isError ? '#dc2626' : '';
+                    return;
+                }
+                const normalized = String(backend).toLowerCase();
+                el.textContent = normalized === 'victoriametrics' ? 'VictoriaMetrics' : 'RRD';
+                if (isError) {
+                    el.textContent += ' (error)';
+                    el.style.color = '#dc2626';
+                } else {
+                    el.style.color = normalized === 'victoriametrics' ? '#16a34a' : '';
+                }
+            }
+
+            function readHeader(headers, name) {
+                if (!headers) return null;
+                if (typeof headers.get === 'function') {
+                    return headers.get(name) || headers.get(name.toLowerCase());
+                }
+                return headers[name.toLowerCase()] || headers[name] || null;
+            }
+
+            function isCancelledError(err) {
+                return Boolean(
+                    err && (
+                        err.code === 'ERR_CANCELED'
+                        || err.name === 'CanceledError'
+                        || err.name === 'AbortError'
+                        || (window.axios && typeof window.axios.isCancel === 'function' && window.axios.isCancel(err))
+                    )
+                );
+            }
+
+            function fetchConfigFrom(input, init) {
+                const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+                const signal = (init && init.signal) || (input && input.signal) || null;
+                let toParam = null;
+                if (url) {
+                    try {
+                        toParam = new URL(url, window.location.origin).searchParams.get('to');
+                    } catch (_) {
+                        toParam = null;
+                    }
+                }
+                return {
+                    url: url,
+                    signal: signal,
+                    params: toParam !== null ? { to: toParam } : null,
+                };
+            }
+
+            const seenToBySignal = typeof WeakMap === 'function' ? new WeakMap() : null;
+
+            function shouldApplyBackend(config) {
+                if (!seenToBySignal || !config || !config.signal || !config.params) {
+                    return true;
+                }
+                const toVal = Number(config.params.to);
+                if (!Number.isFinite(toVal)) {
+                    return true;
+                }
+                const prevTo = seenToBySignal.get(config.signal);
+                if (prevTo !== undefined && toVal < prevTo) {
+                    // Ignore shifted compare ("before") response so it never overwrites the primary graph badge
+                    return false;
+                }
+                seenToBySignal.set(config.signal, toVal);
+                return true;
+            }
+
+            function installAxiosHook() {
+                if (window.__lnmsVmAxiosHooked || !window.axios || !window.axios.interceptors) return;
+                window.__lnmsVmAxiosHooked = true;
+                window.axios.interceptors.response.use(function (resp) {
+                    const url = (resp && resp.config && resp.config.url) ? String(resp.config.url) : '';
+                    if (url.indexOf('graph-data') !== -1 && shouldApplyBackend(resp && resp.config)) {
+                        updateActiveBackend(readHeader(resp.headers, 'X-Graph-Backend'), false);
+                    }
+                    return resp;
+                }, function (err) {
+                    const config = err && err.config ? err.config : null;
+                    const url = config && config.url ? String(config.url) : '';
+                    if (!isCancelledError(err) && url.indexOf('graph-data') !== -1 && shouldApplyBackend(config)) {
+                        const headerBackend = err && err.response ? readHeader(err.response.headers, 'X-Graph-Backend') : null;
+                        updateActiveBackend(headerBackend, true);
+                    }
+                    return Promise.reject(err);
+                });
+            }
+
+            installAxiosHook();
+            document.addEventListener('alpine:init', installAxiosHook);
+            document.addEventListener('DOMContentLoaded', installAxiosHook);
+
+            if (!window.__lnmsVmFetchHooked && typeof window.fetch === 'function') {
+                window.__lnmsVmFetchHooked = true;
+                const origFetch = window.fetch.bind(window);
+                window.fetch = function (input, init) {
+                    const cfg = fetchConfigFrom(input, init);
+                    return origFetch(input, init).then(function (resp) {
+                        if (cfg.url.indexOf('graph-data') !== -1 && shouldApplyBackend(cfg)) {
+                            updateActiveBackend(readHeader(resp.headers, 'X-Graph-Backend'), !resp.ok);
+                        }
+                        return resp;
+                    }, function (err) {
+                        if (!isCancelledError(err) && cfg.url.indexOf('graph-data') !== -1 && shouldApplyBackend(cfg)) {
+                            updateActiveBackend(null, true);
+                        }
+                        return Promise.reject(err);
+                    });
+                };
+            }
+        })();
     @endif
 
     @if ($isDynamicGraph)
