@@ -17,6 +17,12 @@ use PHPUnit\Framework\TestCase;
 
 final class FastPollerEngineTest extends TestCase
 {
+    protected function tearDown(): void
+    {
+        Sinks::setTestLeaseHandler(null, null);
+        parent::tearDown();
+    }
+
     public function testTomlParserAndFromToml(): void
     {
         $cfg = Config::fromToml(
@@ -1182,5 +1188,705 @@ PHP;
             @unlink($tmpScript);
             @unlink($readyFile);
         }
+    }
+
+    public function testPortNarrowCounterFallbackZeroHcControlWalkGroupsAndEndToEndUdpFallback(): void
+    {
+        // 1. Direct formatPortSamples + runner rate math:
+        //    Port 1 has stuck ifHCInOctets=0 while 32-bit ifInOctets advances 100,000 -> 160,000 over 60s (1,000 B/s).
+        //    Port 2 is a genuinely idle control (0 on both 64-bit and 32-bit counters -> 0 B/s).
+        $inv = [
+            1 => [
+                'port_id' => 101,
+                'ifName' => 'Gi1/0/1',
+                'ifDescr' => 'Gi1/0/1',
+                'ifAlias' => 'Busy',
+                'ifOperStatus' => 'up',
+                'ifOperStatus_prev' => 'up',
+                'ifAdminStatus' => 'up',
+                'ifAdminStatus_prev' => 'up',
+                'ifSpeed' => 1_000_000_000,
+                'ifSpeed_prev' => 1_000_000_000,
+            ],
+            2 => [
+                'port_id' => 102,
+                'ifName' => 'Gi1/0/2',
+                'ifDescr' => 'Gi1/0/2',
+                'ifAlias' => 'Idle',
+                'ifOperStatus' => 'up',
+                'ifOperStatus_prev' => 'up',
+                'ifAdminStatus' => 'up',
+                'ifAdminStatus_prev' => 'up',
+                'ifSpeed' => 1_000_000_000,
+                'ifSpeed_prev' => 1_000_000_000,
+            ],
+        ];
+
+        $poll1 = AsyncSnmpPoller::formatPortSamples(
+            deviceId: 10,
+            hostname: 'sw-fallback',
+            portsInventory: $inv,
+            portData: [
+                1 => [
+                    '.1.3.6.1.2.1.31.1.1.1.6' => '0',
+                    '.1.3.6.1.2.1.31.1.1.1.10' => '0',
+                    '.1.3.6.1.2.1.2.2.1.10' => '100000',
+                    '.1.3.6.1.2.1.2.2.1.16' => '50000',
+                    '.1.3.6.1.2.1.2.2.1.7' => 1,
+                    '.1.3.6.1.2.1.2.2.1.8' => 1,
+                    '.1.3.6.1.2.1.31.1.1.1.15' => 1000,
+                ],
+                2 => [
+                    '.1.3.6.1.2.1.31.1.1.1.6' => '0',
+                    '.1.3.6.1.2.1.31.1.1.1.10' => '0',
+                    '.1.3.6.1.2.1.2.2.1.10' => '0',
+                    '.1.3.6.1.2.1.2.2.1.16' => '0',
+                    '.1.3.6.1.2.1.2.2.1.7' => 1,
+                    '.1.3.6.1.2.1.2.2.1.8' => 1,
+                    '.1.3.6.1.2.1.31.1.1.1.15' => 1000,
+                ],
+            ],
+            devTs: 1_750_000_000,
+            rrdEnabled: true,
+            rrdActive: true,
+            rrdDir: '/tmp',
+            rrdOnlyExisting: false,
+            tsdbEnabled: false,
+            metaOnly: true,
+        );
+        $this->assertTrue($poll1['ports_ok']);
+        $this->assertStringContainsString('1750000000:100000:50000:', $poll1['rrd_lines'][0]);
+        $this->assertStringContainsString('1750000000:0:0:', $poll1['rrd_lines'][1]);
+        $this->assertSame(32, $poll1['port_counters'][0]['in_oct_bits']);
+
+        $poll2 = AsyncSnmpPoller::formatPortSamples(
+            deviceId: 10,
+            hostname: 'sw-fallback',
+            portsInventory: $inv,
+            portData: [
+                1 => [
+                    '.1.3.6.1.2.1.31.1.1.1.6' => '0',
+                    '.1.3.6.1.2.1.31.1.1.1.10' => '0',
+                    '.1.3.6.1.2.1.2.2.1.10' => '160000',
+                    '.1.3.6.1.2.1.2.2.1.16' => '80000',
+                    '.1.3.6.1.2.1.2.2.1.7' => 1,
+                    '.1.3.6.1.2.1.2.2.1.8' => 1,
+                    '.1.3.6.1.2.1.31.1.1.1.15' => 1000,
+                ],
+                2 => [
+                    '.1.3.6.1.2.1.31.1.1.1.6' => '0',
+                    '.1.3.6.1.2.1.31.1.1.1.10' => '0',
+                    '.1.3.6.1.2.1.2.2.1.10' => '0',
+                    '.1.3.6.1.2.1.2.2.1.16' => '0',
+                    '.1.3.6.1.2.1.2.2.1.7' => 1,
+                    '.1.3.6.1.2.1.2.2.1.8' => 1,
+                    '.1.3.6.1.2.1.31.1.1.1.15' => 1000,
+                ],
+            ],
+            devTs: 1_750_000_060,
+            rrdEnabled: true,
+            rrdActive: true,
+            rrdDir: '/tmp',
+            rrdOnlyExisting: false,
+            tsdbEnabled: false,
+            metaOnly: true,
+        );
+        $this->assertTrue($poll2['ports_ok']);
+        $this->assertStringContainsString('1750000060:160000:80000:', $poll2['rrd_lines'][0]);
+        $this->assertSame(1000, FastPollerRunner::calculateCounterRate($poll2['port_counters'][0]['in_oct'], $poll1['port_counters'][0]['in_oct'], 60, 32));
+        $this->assertSame(500, FastPollerRunner::calculateCounterRate($poll2['port_counters'][0]['out_oct'], $poll1['port_counters'][0]['out_oct'], 60, 32));
+        $this->assertSame(0, FastPollerRunner::calculateCounterRate($poll2['port_counters'][1]['in_oct'], $poll1['port_counters'][1]['in_oct'], 60, 32));
+
+        // 2. Unverified zero on ifHCInOctets (narrow counter missing and never checked) MUST defer instead of publishing 0
+        $unverified = AsyncSnmpPoller::formatPortSamples(
+            deviceId: 10,
+            hostname: 'sw-fallback',
+            portsInventory: [1 => $inv[1]],
+            portData: [
+                1 => [
+                    '.1.3.6.1.2.1.31.1.1.1.6' => '0',
+                    '.1.3.6.1.2.1.31.1.1.1.10' => '0',
+                    '.1.3.6.1.2.1.2.2.1.7' => 1,
+                    '.1.3.6.1.2.1.2.2.1.8' => 1,
+                    '.1.3.6.1.2.1.31.1.1.1.15' => 1000,
+                ],
+            ],
+            devTs: 1_750_000_060,
+            rrdEnabled: true,
+            rrdActive: true,
+            rrdDir: '/tmp',
+            rrdOnlyExisting: false,
+            tsdbEnabled: false,
+            metaOnly: true,
+            narrowCountersChecked: false,
+        );
+        $this->assertFalse($unverified['ports_ok']);
+        $this->assertSame([], $unverified['rrd_lines']);
+
+        // 3. Respect unsupported_columns and discovered ports_if_mib_columns in buildPortWalkGroups
+        $walkGroups = AsyncSnmpPoller::buildPortWalkGroups([
+            'port_excluded_columns' => ['ifHCInOctets', 'ifHCOutOctets', 'ifHighSpeed'],
+            'port_discovered_columns' => ['ifOperStatus', 'ifAdminStatus', 'ifInOctets', 'ifOutOctets', 'ifSpeed'],
+        ]);
+        $flatOids = array_merge(...$walkGroups);
+        $this->assertNotContains('.1.3.6.1.2.1.31.1.1.1.6', $flatOids);
+        $this->assertNotContains('.1.3.6.1.2.1.31.1.1.1.10', $flatOids);
+        $this->assertContains('.1.3.6.1.2.1.2.2.1.10', $flatOids);
+        $this->assertContains('.1.3.6.1.2.1.2.2.1.16', $flatOids);
+        $this->assertContains('.1.3.6.1.2.1.2.2.1.5', $flatOids);
+
+        // 4. End-to-end loopback UDP SNMPv2c responder: GETBULK returns ifHCInOctets=0 for both ports,
+        //    then ports_fallback_get returns ifInOctets=100000 (poll 1) / 160000 (poll 2) on port 1 and 0 on port 2.
+        $tmpScript = tempnam(sys_get_temp_dir(), 'fp_hc0_');
+        $this->assertNotFalse($tmpScript);
+        $readyFile = $tmpScript . '.port';
+        $stateFile = $tmpScript . '.poll';
+        file_put_contents($stateFile, '1');
+        $mockPhp = <<<'PHP'
+<?php
+require $argv[1];
+use LibreNMS\FastPoller\Ber;
+
+$sock = socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+socket_bind($sock, '127.0.0.1', 0);
+socket_getsockname($sock, $ip, $port);
+file_put_contents($argv[2], (string) $port);
+$stateFile = $argv[3];
+$deadline = microtime(true) + 5.0;
+while (microtime(true) < $deadline) {
+    $r = [$sock]; $w = null; $e = null;
+    if (@socket_select($r, $w, $e, 0, 100000) <= 0) {
+        continue;
+    }
+    $buf = ''; $fi = ''; $fp = 0;
+    $n = @socket_recvfrom($sock, $buf, 65535, 0, $fi, $fp);
+    if ($n === false || $n <= 0) {
+        continue;
+    }
+    $o = Ber::decTlv($buf, 0, $n);
+    $v = Ber::decTlv($buf, $o[1], $o[1] + $o[2]);
+    $c = Ber::decTlv($buf, $v[3], $o[1] + $o[2]);
+    $p = Ber::parsePdu($buf, $c[3], $o[1] + $o[2]);
+    $pollNum = (int) trim((string) @file_get_contents($stateFile));
+    $inVal = $pollNum >= 2 ? 160000 : 100000;
+    $outVal = $pollNum >= 2 ? 80000 : 50000;
+    $vbl = '';
+    if ($p['tag'] === Ber::PDU_GET_BULK) {
+        foreach (array_column($p['varbinds'], 0) as $oid) {
+            if (str_ends_with($oid, '.1')) {
+                $next = preg_replace('/\.1$/', '.2', $oid);
+                $val = (str_contains($next, '.2.2.1.7') || str_contains($next, '.2.2.1.8'))
+                    ? Ber::encInt(1)
+                    : (str_contains($next, '.31.1.1.1.15') ? Ber::encTlv(Ber::TAG_GAUGE32, "\x03\xE8")
+                    : (str_contains($next, '.31.1.1.1.18') ? Ber::encTlv(Ber::TAG_OCTET, 'Idle')
+                    : Ber::encTlv(Ber::TAG_COUNTER64, "\x00")));
+                $vbl .= Ber::encTlv(Ber::TAG_SEQ, Ber::encOid($next) . $val);
+            } elseif (str_ends_with($oid, '.2')) {
+                $vbl .= Ber::encTlv(Ber::TAG_SEQ, Ber::encOid($oid) . Ber::encTlv(Ber::TAG_END_OF_MIB, ''));
+            } else {
+                $next = $oid . '.1';
+                $val = (str_contains($oid, '.2.2.1.7') || str_contains($oid, '.2.2.1.8'))
+                    ? Ber::encInt(1)
+                    : (str_contains($oid, '.31.1.1.1.15') ? Ber::encTlv(Ber::TAG_GAUGE32, "\x03\xE8")
+                    : (str_contains($oid, '.31.1.1.1.18') ? Ber::encTlv(Ber::TAG_OCTET, 'Busy')
+                    : Ber::encTlv(Ber::TAG_COUNTER64, "\x00")));
+                $vbl .= Ber::encTlv(Ber::TAG_SEQ, Ber::encOid($next) . $val);
+            }
+        }
+    } else {
+        foreach (array_column($p['varbinds'], 0) as $oid) {
+            if ($oid === '.1.3.6.1.2.1.2.2.1.10.1') {
+                $val = Ber::encTlv(Ber::TAG_COUNTER32, ltrim(pack('N', $inVal), "\x00") ?: "\x00");
+            } elseif ($oid === '.1.3.6.1.2.1.2.2.1.16.1') {
+                $val = Ber::encTlv(Ber::TAG_COUNTER32, ltrim(pack('N', $outVal), "\x00") ?: "\x00");
+            } else {
+                $val = Ber::encTlv(Ber::TAG_COUNTER32, "\x00");
+            }
+            $vbl .= Ber::encTlv(Ber::TAG_SEQ, Ber::encOid($oid) . $val);
+        }
+    }
+    $resp = Ber::encTlv(Ber::PDU_RESPONSE, Ber::encInt($p['req_id']) . Ber::encInt(0) . Ber::encInt(0) . Ber::encTlv(Ber::TAG_SEQ, $vbl));
+    socket_sendto($sock, Ber::wrapV2c('public', $resp, 1), strlen(Ber::wrapV2c('public', $resp, 1)), 0, $fi, $fp);
+}
+socket_close($sock);
+PHP;
+        file_put_contents($tmpScript, $mockPhp);
+        $autoload = dirname(__DIR__, 2) . '/vendor/autoload.php';
+        $proc = proc_open([PHP_BINARY, $tmpScript, $autoload, $readyFile, $stateFile], [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes);
+        $this->assertIsResource($proc);
+        try {
+            $mockPort = 0;
+            for ($i = 0; $i < 50; $i++) {
+                if (is_file($readyFile) && (int) file_get_contents($readyFile) > 0) {
+                    $mockPort = (int) file_get_contents($readyFile);
+                    break;
+                }
+                usleep(20000);
+            }
+            $this->assertGreaterThan(0, $mockPort);
+
+            $dev = [[
+                'device_id' => 10,
+                'hostname' => 'sw-fallback',
+                'ip' => '127.0.0.1',
+                'port' => $mockPort,
+                'version' => 2,
+                'community' => 'public',
+                'v3' => null,
+                'ports_eligible' => true,
+                'ports' => $inv,
+                'processors' => [],
+                'processors_complete' => true,
+                'mempools' => [],
+                'mempools_complete' => true,
+                'sensors' => [],
+                'sensors_complete' => false,
+                'storages' => [],
+                'storage_complete' => false,
+                'bgp_peers' => [],
+                'bgp_complete' => false,
+            ]];
+            $cfg = Config::fromToml(
+                "[polling]\npoll_ports = true\npoll_processors = false\npoll_mempools = false\nmin_timeout_ms = 1000\nmax_retries = 0\n"
+                . "[rrdcached]\nenabled = true\nonly_existing_files = false\n"
+            );
+            $poller = new AsyncSnmpPoller();
+            $r1 = $poller->pollAll($dev, $cfg);
+            file_put_contents($stateFile, '2');
+            $r2 = $poller->pollAll($dev, $cfg);
+
+            $this->assertSame(1, $r1['ok_devices']);
+            $this->assertSame(1, $r2['ok_devices']);
+            $this->assertTrue($r1['redis_states'][0]['ports_ok']);
+            $this->assertTrue($r2['redis_states'][0]['ports_ok']);
+            $this->assertSame('100000', $r1['port_counters'][0]['in_oct']);
+            $this->assertSame('160000', $r2['port_counters'][0]['in_oct']);
+            $this->assertSame('0', $r1['port_counters'][1]['in_oct']);
+            $this->assertSame('0', $r2['port_counters'][1]['in_oct']);
+            $this->assertSame(1000, FastPollerRunner::calculateCounterRate($r2['port_counters'][0]['in_oct'], $r1['port_counters'][0]['in_oct'], 60, 32));
+            $this->assertSame(0, FastPollerRunner::calculateCounterRate($r2['port_counters'][1]['in_oct'], $r1['port_counters'][1]['in_oct'], 60, 32));
+        } finally {
+            foreach ($pipes as $p) {
+                fclose($p);
+            }
+            proc_terminate($proc);
+            proc_close($proc);
+            @unlink($tmpScript);
+            @unlink($readyFile);
+            @unlink($stateFile);
+        }
+    }
+
+    public function testPortUnsettledPrevFieldsTriggerSettlingUpdateUnderMetaOnly(): void
+    {
+        $cols = [
+            '.1.3.6.1.2.1.31.1.1.1.6' => '1000',
+            '.1.3.6.1.2.1.31.1.1.1.10' => '2000',
+            '.1.3.6.1.2.1.2.2.1.7' => 2,
+            '.1.3.6.1.2.1.2.2.1.8' => 2,
+            '.1.3.6.1.2.1.31.1.1.1.15' => 100,
+        ];
+
+        // After transition up->down, persisted row is oper=down, oper_prev=up -> second down sample MUST be emitted under metaOnly=true
+        $unsettled = AsyncSnmpPoller::formatPortSamples(
+            deviceId: 5,
+            hostname: 'sw01',
+            portsInventory: [1 => [
+                'port_id' => 11,
+                'ifName' => 'Gi0/1',
+                'ifDescr' => 'Gi0/1',
+                'ifAlias' => '',
+                'ifOperStatus' => 'down',
+                'ifOperStatus_prev' => 'up',
+                'ifAdminStatus' => 'down',
+                'ifAdminStatus_prev' => 'down',
+                'ifSpeed' => 100_000_000,
+                'ifSpeed_prev' => 100_000_000,
+            ]],
+            portData: [1 => $cols],
+            devTs: 1_750_000_060,
+            rrdEnabled: false,
+            rrdActive: false,
+            rrdDir: '/tmp',
+            rrdOnlyExisting: false,
+            tsdbEnabled: false,
+            metaOnly: true,
+        );
+        $this->assertTrue($unsettled['ports_ok']);
+        $this->assertCount(1, $unsettled['port_updates']);
+        $this->assertSame('down', $unsettled['port_updates'][0]['oper']);
+
+        // Once settled (down/down, admin down/down, speed 100M/100M) -> metaOnly=true skips redundant SQL write
+        $settled = AsyncSnmpPoller::formatPortSamples(
+            deviceId: 5,
+            hostname: 'sw01',
+            portsInventory: [1 => [
+                'port_id' => 11,
+                'ifName' => 'Gi0/1',
+                'ifDescr' => 'Gi0/1',
+                'ifAlias' => '',
+                'ifOperStatus' => 'down',
+                'ifOperStatus_prev' => 'down',
+                'ifAdminStatus' => 'down',
+                'ifAdminStatus_prev' => 'down',
+                'ifSpeed' => 100_000_000,
+                'ifSpeed_prev' => 100_000_000,
+            ]],
+            portData: [1 => $cols],
+            devTs: 1_750_000_120,
+            rrdEnabled: false,
+            rrdActive: false,
+            rrdDir: '/tmp',
+            rrdOnlyExisting: false,
+            tsdbEnabled: false,
+            metaOnly: true,
+        );
+        $this->assertTrue($settled['ports_ok']);
+        $this->assertSame([], $settled['port_updates']);
+    }
+
+    public function testOverlappingGroupLeasesEnforceExclusivityAndAllowDisjointWorkers(): void
+    {
+        $clock = new class
+        {
+            public int $nowMs = 1_750_000_000_000;
+            /** @var array<string, string> */
+            public array $store = [];
+            /** @var array<int, list<string>> */
+            public array $rrdWritersByDev = [];
+            /** @var array<int, list<string>> */
+            public array $sqlWritersByDev = [];
+        };
+
+        Sinks::setTestLeaseHandler(
+            static fn (Config $c, array $groups, string $token, int $ttl, bool $renew): array => Sinks::evaluateGroupLeaseInMemory($clock->store, $groups, $token, $ttl * 1000, $clock->nowMs, $renew),
+            static function (Config $c, array $groups, string $token) use ($clock): void {
+                Sinks::releaseGroupLeaseInMemory($clock->store, $token);
+            },
+        );
+
+        $makeCfg = static fn (string $groupsToml): Config => Config::fromToml(
+            "[general]\npoller_groups = {$groupsToml}\nrequire_lease = true\n"
+            . "[database]\nwrite_back_enabled = true\n"
+            . "[redis]\nenabled = true\n"
+            . "[rrdcached]\nenabled = true\n"
+        );
+
+        $runWorker = static function (string $name, Config $cfg) use ($clock): array {
+            $state = ['lease_token' => $name];
+
+            return FastPollerRunner::executeCycle($cfg, $state, [
+                'load_inventory' => static function (array $groups): array {
+                    $all = [
+                        1 => ['device_id' => 1, 'poller_group' => 1, 'ports' => [], 'sensors' => []],
+                        2 => ['device_id' => 2, 'poller_group' => 2, 'ports' => [], 'sensors' => []],
+                        3 => ['device_id' => 3, 'poller_group' => 3, 'ports' => [], 'sensors' => []],
+                        4 => ['device_id' => 4, 'poller_group' => 4, 'ports' => [], 'sensors' => []],
+                    ];
+
+                    return $groups === []
+                        ? $all
+                        : array_filter($all, static fn (array $d): bool => in_array($d['poller_group'], $groups, true));
+                },
+                'poll_all' => static fn (array $devices): array => [
+                    'ok_devices' => count($devices),
+                    'partial_devices' => 0,
+                    'err_devices' => 0,
+                    'attempted_devices' => count($devices),
+                    'skipped_devices' => 0,
+                    'succeeded_modules' => count($devices),
+                    'ports_polled' => 0,
+                    'processors_polled' => count($devices),
+                    'mempools_polled' => 0,
+                    'snmp_packets' => count($devices),
+                    'snmp_retries' => 0,
+                    'port_updates' => [],
+                    'port_counters' => [],
+                    'proc_updates' => array_values(array_map(static fn (array $d): array => ['device_id' => $d['device_id'], 'id' => $d['device_id'], 'usage' => 10], $devices)),
+                    'mem_updates' => [],
+                    'rrd_items' => array_values(array_map(static fn (array $d): array => ['line' => "UPDATE d{$d['device_id']}.rrd N:10", 'device_id' => $d['device_id'], 'module' => 'processors'], $devices)),
+                    'tsdb_lines' => [],
+                    'redis_states' => [],
+                    'ts' => 1_750_000_000,
+                ],
+                'write_rrd' => static function (Config $c, array $items) use ($clock, $name): array {
+                    foreach ($items as $it) {
+                        $clock->rrdWritersByDev[$it['device_id']][] = $name;
+                    }
+
+                    return ['written' => count($items), 'failed_modules' => [], 'unattributed_errors' => 0];
+                },
+                'flush_db' => static function (array $pu, array $pru) use ($clock, $name): int {
+                    foreach ($pru as $r) {
+                        $clock->sqlWritersByDev[$r['device_id']][] = $name;
+                    }
+
+                    return count($pru);
+                },
+                'write_redis' => static fn (): int => 1,
+            ]);
+        };
+
+        // 1. Overlapping groups [1, 2] vs [2, 3]: only workerA reaches shared device 2
+        $resA = $runWorker('workerA', $makeCfg('[1, 2]'));
+        $resB = $runWorker('workerB', $makeCfg('[2, 3]'));
+        $this->assertTrue($resA['ok']);
+        $this->assertSame('acquired', $resA['lease_status']);
+        $this->assertSame('standby', $resB['lease_status']);
+        $this->assertSame(0, $resB['snmp_packets']);
+        $this->assertSame(['workerA'], $clock->rrdWritersByDev[2]);
+        $this->assertSame(['workerA'], $clock->sqlWritersByDev[2]);
+
+        // 2. All-groups [] collides with active [1, 2]
+        $resAll = $runWorker('workerAll', $makeCfg('[]'));
+        $this->assertSame('standby', $resAll['lease_status']);
+        $this->assertSame(0, $resAll['snmp_packets']);
+        $this->assertSame(['workerA'], $clock->rrdWritersByDev[2]);
+
+        // 3. Disjoint [3, 4] coexists cleanly with [1, 2]
+        $resC = $runWorker('workerC', $makeCfg('[3, 4]'));
+        $this->assertTrue($resC['ok']);
+        $this->assertSame('acquired', $resC['lease_status']);
+        $this->assertSame(['workerC'], $clock->rrdWritersByDev[3]);
+        $this->assertSame(['workerC'], $clock->sqlWritersByDev[4]);
+
+        // 4. Reverse: all-groups [] acquires after release, then explicit [2] must stand by
+        $clock->store = [];
+        $clock->rrdWritersByDev = [];
+        $clock->sqlWritersByDev = [];
+        $resAll2 = $runWorker('workerAll2', $makeCfg('[]'));
+        $resExplicit = $runWorker('worker2', $makeCfg('[2]'));
+        $this->assertSame('acquired', $resAll2['lease_status']);
+        $this->assertSame('standby', $resExplicit['lease_status']);
+        $this->assertSame(['workerAll2'], $clock->rrdWritersByDev[2]);
+        $this->assertSame(['workerAll2'], $clock->sqlWritersByDev[2]);
+    }
+
+    public function testMidCycleLeaseExpiryAbortsWorkerAAndDistributedModeRequiresRedis(): void
+    {
+        $sim = new class
+        {
+            public int $nowMs = 1_750_000_000_000;
+            /** @var array<string, string> */
+            public array $store = [];
+            /** @var list<string> */
+            public array $sqlCommits = [];
+            /** @var list<string> */
+            public array $redisWrites = [];
+            public int $redisInvalidations = 0;
+            /** @var array<string, mixed>|null */
+            public ?array $resB;
+            public bool $pollCalled = false;
+        };
+        $sim->resB = null;
+
+        Sinks::setTestLeaseHandler(
+            static fn (Config $c, array $groups, string $token, int $ttl, bool $renew): array => Sinks::evaluateGroupLeaseInMemory($sim->store, $groups, $token, $ttl * 1000, $sim->nowMs, $renew),
+            static function (Config $c, array $groups, string $token) use ($sim): void {
+                Sinks::releaseGroupLeaseInMemory($sim->store, $token);
+            },
+        );
+
+        $cfg = Config::fromToml(
+            "[general]\npoller_groups = [2]\nrequire_lease = true\n"
+            . "[polling]\nsnmp_interval_secs = 60\n"
+            . "[database]\nwrite_back_enabled = true\n"
+            . "[redis]\nenabled = true\n"
+            . "[rrdcached]\nenabled = true\n"
+        );
+
+        $pollResult = static fn (string $oper, int $ts): array => [
+            'ok_devices' => 1,
+            'partial_devices' => 0,
+            'err_devices' => 0,
+            'attempted_devices' => 1,
+            'skipped_devices' => 0,
+            'succeeded_modules' => 1,
+            'ports_polled' => 1,
+            'processors_polled' => 0,
+            'mempools_polled' => 0,
+            'snmp_packets' => 2,
+            'snmp_retries' => 0,
+            'port_updates' => [['device_id' => 1, 'port_id' => 10, 'oper' => $oper, 'admin' => 'up', 'speed' => 1_000_000_000, 'alias' => 'A', 'sample_ts' => $ts]],
+            'port_counters' => [],
+            'proc_updates' => [],
+            'mem_updates' => [],
+            'rrd_items' => [['line' => "UPDATE sw/port-id10.rrd {$ts}:1:2:U:U:U:U:U:U:U:U:U:U:U:U:U", 'device_id' => 1, 'module' => 'ports']],
+            'tsdb_lines' => [],
+            'redis_states' => [['device_id' => 1, 'ts' => $ts, 'ports_ok' => true]],
+            'ts' => $ts,
+        ];
+
+        $stateA = ['lease_token' => 'workerA'];
+        $stateB = ['lease_token' => 'workerB'];
+
+        $resA = FastPollerRunner::executeCycle($cfg, $stateA, [
+            'load_inventory' => static fn (): array => [1 => ['device_id' => 1, 'ports' => [], 'sensors' => []]],
+            'poll_all' => static fn (): array => $pollResult('down', 1_750_000_000),
+            'write_rrd' => static fn (): array => ['written' => 1, 'failed_modules' => [], 'unattributed_errors' => 0],
+            // Pause Worker A right after RRD ack, expire its lease, and let Worker B take over and commit newer state
+            'after_rrd' => static function () use ($cfg, &$stateB, $sim, $pollResult): void {
+                $sim->nowMs += 130_000;
+                $sim->resB = FastPollerRunner::executeCycle($cfg, $stateB, [
+                    'load_inventory' => static fn (): array => [1 => ['device_id' => 1, 'ports' => [], 'sensors' => []]],
+                    'poll_all' => static fn (): array => $pollResult('up', 1_750_000_130),
+                    'write_rrd' => static fn (): array => ['written' => 1, 'failed_modules' => [], 'unattributed_errors' => 0],
+                    'flush_db' => static function (array $pu, array $pru, array $mu, int $bs, array $su, bool $ev, array $stu, array $bu, int $fence) use ($sim): int {
+                        $sim->sqlCommits[] = "B:fence={$fence}:oper={$pu[0]['oper']}";
+
+                        return 1;
+                    },
+                    'write_redis' => static function (Config $c, array $states) use ($sim): int {
+                        $sim->redisWrites[] = 'B:ts=' . $states[0]['ts'];
+
+                        return 1;
+                    },
+                ]);
+            },
+            'flush_db' => static function (array $pu) use ($sim): int {
+                $sim->sqlCommits[] = 'A:' . $pu[0]['oper'];
+
+                return 1;
+            },
+            'write_redis' => static function () use ($sim): int {
+                $sim->redisWrites[] = 'A';
+
+                return 1;
+            },
+            'invalidate_redis' => static function () use ($sim): int {
+                $sim->redisInvalidations++;
+
+                return 1;
+            },
+        ]);
+
+        $this->assertIsArray($sim->resB);
+        $this->assertTrue($sim->resB['ok']);
+        $this->assertSame(2, $sim->resB['fence_epoch']);
+        $this->assertFalse($resA['ok']);
+        $this->assertSame('lease_lost', $resA['lease_status']);
+        $this->assertSame(0, $resA['db_written']);
+        $this->assertSame(0, $resA['redis_written']);
+        $this->assertSame(['B:fence=2:oper=up'], $sim->sqlCommits);
+        $this->assertSame(['B:ts=1750000130'], $sim->redisWrites);
+        $this->assertSame(0, $sim->redisInvalidations);
+
+        // Distributed write mode without Redis MUST fail closed instead of skipping lease acquisition
+        $noRedisCfg = Config::fromToml(
+            "[general]\npoller_groups = [2]\nrequire_lease = true\n"
+            . "[database]\nwrite_back_enabled = true\n"
+            . "[redis]\nenabled = false\n"
+            . "[rrdcached]\nenabled = true\n"
+        );
+        $stateNoRedis = ['lease_token' => 'workerNoRedis'];
+        $resNoRedis = FastPollerRunner::executeCycle($noRedisCfg, $stateNoRedis, [
+            'load_inventory' => static fn (): array => [],
+            'poll_all' => static function () use ($sim): array {
+                $sim->pollCalled = true;
+
+                return [];
+            },
+        ]);
+        $this->assertFalse($resNoRedis['ok']);
+        $this->assertSame('error', $resNoRedis['lease_status']);
+        $this->assertFalse($sim->pollCalled);
+    }
+
+    public function testStandbyContentionRedisErrorAndExplicitDryRunAreDistinguished(): void
+    {
+        $writeCfg = Config::fromToml(
+            "[general]\npoller_groups = [1]\nrequire_lease = true\n"
+            . "[database]\nwrite_back_enabled = true\n"
+            . "[redis]\nenabled = true\nurl = \"redis://127.0.0.1:1/0\"\n"
+            . "[rrdcached]\nenabled = true\n"
+        );
+
+        // 1. Real unreachable Redis server returns LEASE_ERROR (not contention) and fails cycle without polling SNMP
+        Sinks::setTestLeaseHandler(null, null);
+        $realErr = Sinks::acquireGroupLeaseDetailed($writeCfg, [1], 'tok-err', 60);
+        $this->assertSame(Sinks::LEASE_ERROR, $realErr['status']);
+
+        $tracker = new class
+        {
+            public int $pollCalls = 0;
+        };
+        $stateErr = ['lease_token' => 'tok-err'];
+        $resErr = FastPollerRunner::executeCycle($writeCfg, $stateErr, [
+            'load_inventory' => static fn (): array => [],
+            'poll_all' => static function () use ($tracker): array {
+                $tracker->pollCalls++;
+
+                return [];
+            },
+        ]);
+        $this->assertFalse($resErr['ok']);
+        $this->assertSame('error', $resErr['lease_status']);
+        $this->assertSame(0, $tracker->pollCalls);
+
+        // 2. Genuine contention returns standby and skips SNMP network collection
+        Sinks::setTestLeaseHandler(
+            static fn (): array => ['status' => Sinks::LEASE_CONTENDED, 'fence' => 0]
+        );
+        $stateStandby = ['lease_token' => 'tok-standby'];
+        $resStandby = FastPollerRunner::executeCycle($writeCfg, $stateStandby, [
+            'load_inventory' => static fn (): array => [],
+            'poll_all' => static function () use ($tracker): array {
+                $tracker->pollCalls++;
+
+                return [];
+            },
+        ]);
+        $this->assertTrue($resStandby['ok']);
+        $this->assertSame('standby', $resStandby['lease_status']);
+        $this->assertSame(0, $tracker->pollCalls);
+
+        // 3. Explicit --dry-run runs SNMP observe-only without persistence
+        $dryCfg = Config::fromToml(
+            "[general]\npoller_groups = [1]\ndry_run = true\n"
+            . "[database]\nwrite_back_enabled = true\n"
+            . "[redis]\nenabled = true\n"
+            . "[rrdcached]\nenabled = true\n"
+        );
+        $stateDry = ['lease_token' => 'tok-dry'];
+        $resDry = FastPollerRunner::executeCycle($dryCfg, $stateDry, [
+            'load_inventory' => static fn (): array => [1 => ['device_id' => 1, 'ports' => [], 'sensors' => []]],
+            'poll_all' => static function () use ($tracker): array {
+                $tracker->pollCalls++;
+
+                return [
+                    'ok_devices' => 1,
+                    'partial_devices' => 0,
+                    'err_devices' => 0,
+                    'attempted_devices' => 1,
+                    'skipped_devices' => 0,
+                    'succeeded_modules' => 1,
+                    'ports_polled' => 0,
+                    'processors_polled' => 1,
+                    'mempools_polled' => 0,
+                    'snmp_packets' => 1,
+                    'snmp_retries' => 0,
+                    'port_updates' => [],
+                    'port_counters' => [],
+                    'proc_updates' => [],
+                    'mem_updates' => [],
+                    'rrd_items' => [],
+                    'tsdb_lines' => [],
+                    'redis_states' => [],
+                    'ts' => 1_750_000_000,
+                ];
+            },
+        ]);
+        $this->assertTrue($resDry['ok']);
+        $this->assertSame('dry_run', $resDry['lease_status']);
+        $this->assertSame(1, $tracker->pollCalls);
+        $this->assertSame(0, $resDry['db_written']);
+        $this->assertSame(0, $resDry['rrd_written']);
+        $this->assertSame(0, $resDry['redis_written']);
+
+        // 4. evaluateCycleSuccess rejects error/lease_lost/config_error explicitly
+        $okPoll = ['attempted_devices' => 1, 'succeeded_modules' => 1];
+        $this->assertFalse(FastPollerRunner::evaluateCycleSuccess($okPoll, false, true, true, true, true, true, [], true, 'error'));
+        $this->assertFalse(FastPollerRunner::evaluateCycleSuccess($okPoll, false, true, true, true, true, true, [], true, 'lease_lost'));
+        $this->assertFalse(FastPollerRunner::evaluateCycleSuccess($okPoll, false, true, true, true, true, true, [], true, 'config_error'));
     }
 }

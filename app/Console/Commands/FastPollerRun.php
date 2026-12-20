@@ -35,7 +35,11 @@ class FastPollerRun extends LnmsCommand
         $dryRun = (bool) $this->option('dry-run');
         $showConfig = (bool) $this->option('show-config');
 
-        $pollerGroupRaw = (string) ($this->option('poller-group') ?? LibrenmsConfig::get('distributed_poller_group', ''));
+        $cliPollerGroup = $this->option('poller-group');
+        $cliInterval = $this->option('interval');
+        $cliConcurrency = $this->option('concurrency');
+
+        $pollerGroupRaw = (string) ($cliPollerGroup ?? LibrenmsConfig::get('distributed_poller_group', ''));
         try {
             $pollerGroups = self::parsePollerGroups($pollerGroupRaw);
         } catch (\InvalidArgumentException $invalidArgumentException) {
@@ -44,8 +48,8 @@ class FastPollerRun extends LnmsCommand
             return self::INVALID;
         }
 
-        $interval = max(5, (int) ($this->option('interval') ?? LibrenmsConfig::get('fast_poller.snmp_interval_secs', 60)));
-        $concurrency = max(1, (int) ($this->option('concurrency') ?? LibrenmsConfig::get('fast_poller.snmp_concurrency', 256)));
+        $interval = max(5, (int) ($cliInterval ?? LibrenmsConfig::get('fast_poller.snmp_interval_secs', 60)));
+        $concurrency = max(1, (int) ($cliConcurrency ?? LibrenmsConfig::get('fast_poller.snmp_concurrency', 256)));
 
         try {
             $toml = self::renderRuntimeToml(
@@ -71,19 +75,30 @@ class FastPollerRun extends LnmsCommand
         $pdoOptions = is_array($dbCfg['options'] ?? null) ? $dbCfg['options'] : [];
 
         $cfg = Config::fromToml($toml);
-        $canWrite = static function (): bool {
-            try {
-                LibrenmsConfig::reload();
-            } catch (\Throwable) {
-                // Keep existing config snapshot if reload fails
-            }
+        $reloadConfig = static function () use ($cliPollerGroup, $cliInterval, $cliConcurrency, $dryRun): Config {
+            LibrenmsConfig::reload();
+            $pgRaw = (string) ($cliPollerGroup ?? LibrenmsConfig::get('distributed_poller_group', ''));
+            $groups = self::parsePollerGroups($pgRaw);
+            $iv = max(5, (int) ($cliInterval ?? LibrenmsConfig::get('fast_poller.snmp_interval_secs', 60)));
+            $conc = max(1, (int) ($cliConcurrency ?? LibrenmsConfig::get('fast_poller.snmp_concurrency', 256)));
 
-            return FastPoller::isEnabled();
+            return Config::fromToml(self::renderRuntimeToml(
+                pollerGroups: $groups,
+                intervalSecs: $iv,
+                concurrency: $conc,
+                dryRun: $dryRun,
+                redactSecrets: false,
+            ));
         };
         if (! $dryRun && ! FastPoller::isEnabled()) {
-            $this->warn('fast_poller integration is disabled or coordination is unavailable; running observe-only (no writes).');
+            $this->warn('fast_poller integration is disabled or coordination is unavailable; standing by until enabled.');
         }
-        $exitCode = FastPollerRunner::run($cfg, once: $once, pdoOptions: $pdoOptions, canWriteCallback: $canWrite);
+        $exitCode = FastPollerRunner::run(
+            $cfg,
+            once: $once,
+            pdoOptions: $pdoOptions,
+            reloadConfigCallback: $reloadConfig,
+        );
 
         return $exitCode === 0 ? self::SUCCESS : self::FAILURE;
     }
@@ -243,6 +258,7 @@ class FastPollerRun extends LnmsCommand
         // Do not write to RRD, SQL, or Redis when FastPoller integration is disabled, rrdcached is inactive,
         // or an alternate datastore (matching FastPoller::isEnabled()) is enabled.
         $integrationEnabled = (bool) LibrenmsConfig::get('fast_poller.enable', false);
+        $requireLease = (bool) LibrenmsConfig::get('distributed_poller', false);
         $canWrite = $integrationEnabled && $rrdcachedEnabled && ! $hasAltDatastore;
         if (! $canWrite) {
             $redisEnabled = false;
@@ -262,6 +278,8 @@ class FastPollerRun extends LnmsCommand
             'socket_buffer_bytes = 8388608',
             'skip_snmp_when_icmp_down = true',
             'dry_run = ' . $b($dryRun),
+            'integration_enabled = ' . $b($canWrite),
+            'require_lease = ' . $b($requireLease),
             '',
             '[polling]',
             "snmp_interval_secs = {$intervalSecs}",

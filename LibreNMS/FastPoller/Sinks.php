@@ -6,6 +6,142 @@ namespace LibreNMS\FastPoller;
 
 final class Sinks
 {
+    public const string LEASE_ACQUIRED = 'acquired';
+    public const string LEASE_CONTENDED = 'contended';
+    public const string LEASE_ERROR = 'error';
+    public const string LEASE_DISABLED = 'disabled';
+
+    /** @var (callable(Config, list<int>, string, int, bool): array{status:string, fence:int})|null */
+    private static $testLeaseAcquirer;
+
+    /** @var (callable(Config, list<int>, string): void)|null */
+    private static $testLeaseReleaser;
+
+    private const string LUA_LEASE_ACQUIRE = <<<'LUA'
+if redis.replicate_commands then
+    redis.replicate_commands()
+end
+local t = redis.call("TIME")
+local now_ms = (tonumber(t[1]) * 1000) + math.floor(tonumber(t[2]) / 1000)
+local token = ARGV[1]
+local ttl_ms = tonumber(ARGV[2]) or 120000
+if ttl_ms < 1000 then
+    ttl_ms = 1000
+end
+local mode = ARGV[3]
+local renew_only = ARGV[4] == "1"
+local req_fields = {}
+if mode == "all" then
+    req_fields[1] = "all"
+else
+    for i = 5, #ARGV do
+        req_fields[#req_fields + 1] = ARGV[i]
+    end
+end
+
+local raw = redis.call("HGETALL", KEYS[1])
+local active = {}
+local active_epoch = {}
+local max_exp = now_ms + ttl_ms
+for i = 1, #raw, 2 do
+    local f = raw[i]
+    local v = raw[i + 1]
+    if f ~= "__fence" then
+        local sep1 = string.find(v, "|", 1, true)
+        if sep1 then
+            local owner = string.sub(v, 1, sep1 - 1)
+            local sep2 = string.find(v, "|", sep1 + 1, true)
+            local exp = tonumber(sep2 and string.sub(v, sep1 + 1, sep2 - 1) or string.sub(v, sep1 + 1)) or 0
+            local ep = tonumber(sep2 and string.sub(v, sep2 + 1) or "0") or 0
+            if exp <= now_ms then
+                redis.call("HDEL", KEYS[1], f)
+            else
+                active[f] = owner
+                active_epoch[f] = ep
+                if exp > max_exp then
+                    max_exp = exp
+                end
+            end
+        else
+            redis.call("HDEL", KEYS[1], f)
+        end
+    end
+end
+
+if mode == "all" then
+    for _, owner in pairs(active) do
+        if owner ~= token then
+            return 0
+        end
+    end
+else
+    if active["all"] and active["all"] ~= token then
+        return 0
+    end
+    for _, f in ipairs(req_fields) do
+        if active[f] and active[f] ~= token then
+            return 0
+        end
+    end
+end
+
+local owns_all = true
+local existing_epoch = 0
+for _, f in ipairs(req_fields) do
+    if active[f] ~= token then
+        owns_all = false
+        break
+    end
+    if active_epoch[f] and active_epoch[f] > existing_epoch then
+        existing_epoch = active_epoch[f]
+    end
+end
+if renew_only and not owns_all then
+    return 0
+end
+
+local epoch = existing_epoch
+if (not owns_all) or epoch <= 0 then
+    epoch = tonumber(redis.call("HINCRBY", KEYS[1], "__fence", 1))
+end
+
+local req_set = {}
+for _, f in ipairs(req_fields) do
+    req_set[f] = true
+end
+for f, owner in pairs(active) do
+    if owner == token and not req_set[f] then
+        redis.call("HDEL", KEYS[1], f)
+    end
+end
+
+local new_val = token .. "|" .. tostring(now_ms + ttl_ms) .. "|" .. tostring(epoch)
+for _, f in ipairs(req_fields) do
+    redis.call("HSET", KEYS[1], f, new_val)
+end
+local hash_ttl_ms = math.max(ttl_ms, max_exp - now_ms) + 60000
+redis.call("PEXPIRE", KEYS[1], hash_ttl_ms)
+return epoch
+LUA;
+
+    private const string LUA_LEASE_RELEASE = <<<'LUA'
+local token = ARGV[1]
+local raw = redis.call("HGETALL", KEYS[1])
+local released = 0
+for i = 1, #raw, 2 do
+    local f = raw[i]
+    local v = raw[i + 1]
+    if f ~= "__fence" then
+        local sep = string.find(v, "|", 1, true)
+        if sep and string.sub(v, 1, sep - 1) == token then
+            redis.call("HDEL", KEYS[1], f)
+            released = released + 1
+        end
+    end
+end
+return released
+LUA;
+
     private const string LUA_SET_IF_NEWER = <<<'LUA'
 local cur = tonumber(redis.call("HGET", KEYS[1], "ts") or "0") or 0
 local failTs = tonumber(redis.call("HGET", KEYS[1], "fail_ts") or "0") or 0
@@ -743,34 +879,178 @@ LUA;
     }
 
     /**
-     * Acquire or renew an exclusive writer lease for the configured poller groups.
-     * Prevents two fast-poller daemons from writing overlapping SQL/RRD updates to the same group.
+     * Test hook for injecting deterministic group-lease behavior without a live Redis server.
+     *
+     * @param  (callable(Config, list<int>, string, int, bool): array{status:string, fence:int})|null  $acquire
+     * @param  (callable(Config, list<int>, string): void)|null  $release
+     */
+    public static function setTestLeaseHandler(?callable $acquire, ?callable $release = null): void
+    {
+        self::$testLeaseAcquirer = $acquire;
+        self::$testLeaseReleaser = $release;
+    }
+
+    /**
+     * Pure-PHP reference implementation of the atomic single-hash Redis Lua group lease algorithm
+     * (`all` vs per-group `g:<id>` exclusivity, server-clock expiry pruning, `renewOnly` guard,
+     * and monotonic `__fence` epoch counter) for deterministic unit/concurrency testing.
+     *
+     * @param  array<string, string>  $store
+     * @param  list<int>  $pollerGroups
+     * @return array{status:string, fence:int}
+     */
+    public static function evaluateGroupLeaseInMemory(
+        array &$store,
+        array $pollerGroups,
+        string $token,
+        int $ttlMs,
+        int $nowMs,
+        bool $renewOnly = false,
+    ): array {
+        $safeToken = str_replace('|', '_', $token);
+        $ttlMs = max(1000, $ttlMs);
+        $sorted = array_values(array_unique(array_map(intval(...), $pollerGroups)));
+        sort($sorted, SORT_NUMERIC);
+        $isAll = $sorted === [];
+        $reqFields = $isAll ? ['all'] : array_map(static fn (int $g): string => "g:{$g}", $sorted);
+
+        $active = [];
+        $activeEpoch = [];
+        foreach ($store as $f => $v) {
+            if ($f === '__fence') {
+                continue;
+            }
+            $parts = explode('|', $v);
+            if (count($parts) < 2) {
+                unset($store[$f]);
+                continue;
+            }
+            $owner = $parts[0];
+            $exp = (int) $parts[1];
+            $ep = (int) ($parts[2] ?? 0);
+            if ($exp <= $nowMs) {
+                unset($store[$f]);
+                continue;
+            }
+            $active[$f] = $owner;
+            $activeEpoch[$f] = $ep;
+        }
+
+        if ($isAll) {
+            foreach ($active as $owner) {
+                if ($owner !== $safeToken) {
+                    return ['status' => self::LEASE_CONTENDED, 'fence' => 0];
+                }
+            }
+        } else {
+            if (isset($active['all']) && $active['all'] !== $safeToken) {
+                return ['status' => self::LEASE_CONTENDED, 'fence' => 0];
+            }
+            foreach ($reqFields as $f) {
+                if (isset($active[$f]) && $active[$f] !== $safeToken) {
+                    return ['status' => self::LEASE_CONTENDED, 'fence' => 0];
+                }
+            }
+        }
+
+        $ownsAll = true;
+        $existingEpoch = 0;
+        foreach ($reqFields as $f) {
+            if (($active[$f] ?? null) !== $safeToken) {
+                $ownsAll = false;
+                break;
+            }
+            if (($activeEpoch[$f] ?? 0) > $existingEpoch) {
+                $existingEpoch = $activeEpoch[$f];
+            }
+        }
+        if ($renewOnly && ! $ownsAll) {
+            return ['status' => self::LEASE_CONTENDED, 'fence' => 0];
+        }
+
+        $epoch = $existingEpoch;
+        if (! $ownsAll || $epoch <= 0) {
+            $epoch = ((int) ($store['__fence'] ?? '0')) + 1;
+            $store['__fence'] = (string) $epoch;
+        }
+
+        $reqSet = array_fill_keys($reqFields, true);
+        foreach ($active as $f => $owner) {
+            if ($owner === $safeToken && ! isset($reqSet[$f])) {
+                unset($store[$f]);
+            }
+        }
+
+        $newVal = "{$safeToken}|" . ($nowMs + $ttlMs) . "|{$epoch}";
+        foreach ($reqFields as $f) {
+            $store[$f] = $newVal;
+        }
+
+        return ['status' => self::LEASE_ACQUIRED, 'fence' => $epoch];
+    }
+
+    /**
+     * Release all lease fields owned by `$token` in the in-memory hash while preserving `__fence`.
+     *
+     * @param  array<string, string>  $store
+     */
+    public static function releaseGroupLeaseInMemory(array &$store, string $token): int
+    {
+        $safeToken = str_replace('|', '_', $token);
+        $released = 0;
+        foreach ($store as $f => $v) {
+            if ($f === '__fence') {
+                continue;
+            }
+            $sep = strpos($v, '|');
+            if ($sep !== false && substr($v, 0, $sep) === $safeToken) {
+                unset($store[$f]);
+                $released++;
+            }
+        }
+
+        return $released;
+    }
+
+    /**
+     * Acquire or renew an atomic per-group exclusive writer lease stored in a single Redis hash
+     * (`{$prefix}:leases`) so overlapping group lists (`1,2` vs `2,3`) and all-groups mode (`[]` vs `2`)
+     * never coexist, and returns tri-state coordination status (`acquired`, `contended`, `error`, `disabled`)
+     * plus a strictly monotonic fencing epoch (`fence >= 1`) on acquisition.
      *
      * @param  list<int>  $pollerGroups
+     * @return array{status:string, fence:int}
      */
-    public static function acquireGroupLease(Config $cfg, array $pollerGroups, string $token, int $ttlSeconds = 120): bool
-    {
+    public static function acquireGroupLeaseDetailed(
+        Config $cfg,
+        array $pollerGroups,
+        string $token,
+        int $ttlSeconds = 120,
+        bool $renewOnly = false,
+    ): array {
         if (! $cfg->get('redis', 'enabled', false)) {
-            return true;
+            return ['status' => self::LEASE_DISABLED, 'fence' => 0];
         }
+        $sorted = array_values(array_unique(array_map(intval(...), $pollerGroups)));
+        sort($sorted, SORT_NUMERIC);
+        $safeToken = str_replace('|', '_', $token);
+        $ttl = max(30, $ttlSeconds);
+
+        if (self::$testLeaseAcquirer !== null) {
+            return (self::$testLeaseAcquirer)($cfg, $sorted, $safeToken, $ttl, $renewOnly);
+        }
+
         $conn = self::parseRedisUrl((string) $cfg->get('redis', 'url', 'redis://127.0.0.1:6379/0'));
         $prefix = trim((string) $cfg->get('redis', 'key_prefix', 'librenms:fastpoller'), ':');
         if ($prefix === '') {
             $prefix = 'librenms:fastpoller';
         }
-        $sorted = $pollerGroups;
-        sort($sorted, SORT_NUMERIC);
-        $leaseKey = $sorted === [] ? "{$prefix}:lease:group:all" : "{$prefix}:lease:group:" . implode(',', $sorted);
-        $ttl = max(30, $ttlSeconds);
-
-        $luaAcquire = <<<'LUA'
-local cur = redis.call("GET", KEYS[1])
-if (not cur) or (cur == ARGV[1]) then
-    redis.call("SET", KEYS[1], ARGV[1], "EX", tonumber(ARGV[2]))
-    return 1
-end
-return 0
-LUA;
+        $leaseKey = "{$prefix}:leases";
+        $mode = $sorted === [] ? 'all' : 'groups';
+        $args = [$safeToken, (string) ($ttl * 1000), $mode, $renewOnly ? '1' : '0'];
+        foreach ($sorted as $gid) {
+            $args[] = "g:{$gid}";
+        }
 
         try {
             if (class_exists(\Redis::class)) {
@@ -784,23 +1064,31 @@ LUA;
                     $connected = $redis->connect($connectHost, $conn['port'], 2.0);
                 }
                 if (! $connected) {
-                    return false;
+                    return ['status' => self::LEASE_ERROR, 'fence' => 0];
                 }
                 if (($conn['pass'] !== null && $conn['pass'] !== '') || ($conn['user'] !== null && $conn['user'] !== '')) {
                     $authArg = ($conn['user'] !== null && $conn['user'] !== '') ? [$conn['user'], $conn['pass'] ?? ''] : $conn['pass'];
                     if (! $redis->auth($authArg)) {
                         $redis->close();
 
-                        return false;
+                        return ['status' => self::LEASE_ERROR, 'fence' => 0];
                     }
                 }
                 if ($conn['db'] > 0 && ! $redis->select($conn['db'])) {
                     $redis->close();
 
-                    return false;
+                    return ['status' => self::LEASE_ERROR, 'fence' => 0];
                 }
                 try {
-                    return (int) $redis->eval($luaAcquire, [$leaseKey, $token, (string) $ttl], 1) === 1;
+                    $res = $redis->eval(self::LUA_LEASE_ACQUIRE, array_merge([$leaseKey], $args), 1);
+                    if ($res === false || ! is_numeric($res)) {
+                        return ['status' => self::LEASE_ERROR, 'fence' => 0];
+                    }
+                    $epoch = (int) $res;
+
+                    return $epoch > 0
+                        ? ['status' => self::LEASE_ACQUIRED, 'fence' => $epoch]
+                        : ['status' => self::LEASE_CONTENDED, 'fence' => 0];
                 } finally {
                     $redis->close();
                 }
@@ -809,18 +1097,60 @@ LUA;
             if (class_exists(\Illuminate\Support\Facades\Redis::class)) {
                 $client = \Illuminate\Support\Facades\Redis::connection()->client();
                 if (is_object($client) && method_exists($client, 'executeRaw')) {
-                    return (int) $client->executeRaw(['EVAL', $luaAcquire, '1', $leaseKey, $token, (string) $ttl]) === 1;
+                    $res = $client->executeRaw(array_merge(['EVAL', self::LUA_LEASE_ACQUIRE, '1', $leaseKey], $args));
+                    if ($res === false || ! is_numeric($res)) {
+                        return ['status' => self::LEASE_ERROR, 'fence' => 0];
+                    }
+                    $epoch = (int) $res;
+
+                    return $epoch > 0
+                        ? ['status' => self::LEASE_ACQUIRED, 'fence' => $epoch]
+                        : ['status' => self::LEASE_CONTENDED, 'fence' => 0];
                 }
             }
-        } catch (\Throwable) {
-            return false;
-        }
 
-        return false;
+            // Pure-PHP RESP fallback when ext-redis and Laravel Redis client are unavailable
+            $sock = self::openRespSocket($conn['host'], $conn['port'], $conn['scheme'], $conn['user'], $conn['pass'], $conn['db']);
+            if ($sock === null) {
+                return ['status' => self::LEASE_ERROR, 'fence' => 0];
+            }
+            try {
+                $cmd = self::respEncode(array_merge(['EVAL', self::LUA_LEASE_ACQUIRE, '1', $leaseKey], $args));
+                if (! self::writeAllStream($sock, $cmd)) {
+                    return ['status' => self::LEASE_ERROR, 'fence' => 0];
+                }
+                $reply = fgets($sock);
+                if ($reply === false || ! str_starts_with($reply, ':')) {
+                    return ['status' => self::LEASE_ERROR, 'fence' => 0];
+                }
+                $epoch = (int) trim(substr($reply, 1));
+
+                return $epoch > 0
+                    ? ['status' => self::LEASE_ACQUIRED, 'fence' => $epoch]
+                    : ['status' => self::LEASE_CONTENDED, 'fence' => 0];
+            } finally {
+                fclose($sock);
+            }
+        } catch (\Throwable) {
+            return ['status' => self::LEASE_ERROR, 'fence' => 0];
+        }
     }
 
     /**
-     * Release the writer lease only if still owned by `$token`.
+     * Acquire or renew an exclusive writer lease for the configured poller groups.
+     * Prevents two fast-poller daemons from writing overlapping SQL/RRD updates to the same group.
+     *
+     * @param  list<int>  $pollerGroups
+     */
+    public static function acquireGroupLease(Config $cfg, array $pollerGroups, string $token, int $ttlSeconds = 120): bool
+    {
+        $res = self::acquireGroupLeaseDetailed($cfg, $pollerGroups, $token, $ttlSeconds);
+
+        return in_array($res['status'], [self::LEASE_ACQUIRED, self::LEASE_DISABLED], true);
+    }
+
+    /**
+     * Release all lease entries owned by `$token` (while keeping the monotonic `__fence` counter intact).
      *
      * @param  list<int>  $pollerGroups
      */
@@ -829,21 +1159,22 @@ LUA;
         if (! $cfg->get('redis', 'enabled', false)) {
             return;
         }
+        $sorted = array_values(array_unique(array_map(intval(...), $pollerGroups)));
+        sort($sorted, SORT_NUMERIC);
+        $safeToken = str_replace('|', '_', $token);
+
+        if (self::$testLeaseReleaser !== null) {
+            (self::$testLeaseReleaser)($cfg, $sorted, $safeToken);
+
+            return;
+        }
+
         $conn = self::parseRedisUrl((string) $cfg->get('redis', 'url', 'redis://127.0.0.1:6379/0'));
         $prefix = trim((string) $cfg->get('redis', 'key_prefix', 'librenms:fastpoller'), ':');
         if ($prefix === '') {
             $prefix = 'librenms:fastpoller';
         }
-        $sorted = $pollerGroups;
-        sort($sorted, SORT_NUMERIC);
-        $leaseKey = $sorted === [] ? "{$prefix}:lease:group:all" : "{$prefix}:lease:group:" . implode(',', $sorted);
-
-        $luaUnlock = <<<'LUA'
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-    return redis.call("DEL", KEYS[1])
-end
-return 0
-LUA;
+        $leaseKey = "{$prefix}:leases";
 
         try {
             if (class_exists(\Redis::class)) {
@@ -873,7 +1204,7 @@ LUA;
                     return;
                 }
                 try {
-                    $redis->eval($luaUnlock, [$leaseKey, $token], 1);
+                    $redis->eval(self::LUA_LEASE_RELEASE, [$leaseKey, $safeToken], 1);
                 } finally {
                     $redis->close();
                 }
@@ -884,7 +1215,20 @@ LUA;
             if (class_exists(\Illuminate\Support\Facades\Redis::class)) {
                 $client = \Illuminate\Support\Facades\Redis::connection()->client();
                 if (is_object($client) && method_exists($client, 'executeRaw')) {
-                    $client->executeRaw(['EVAL', $luaUnlock, '1', $leaseKey, $token]);
+                    $client->executeRaw(['EVAL', self::LUA_LEASE_RELEASE, '1', $leaseKey, $safeToken]);
+
+                    return;
+                }
+            }
+
+            $sock = self::openRespSocket($conn['host'], $conn['port'], $conn['scheme'], $conn['user'], $conn['pass'], $conn['db']);
+            if ($sock !== null) {
+                try {
+                    if (self::writeAllStream($sock, self::respEncode(['EVAL', self::LUA_LEASE_RELEASE, '1', $leaseKey, $safeToken]))) {
+                        fgets($sock);
+                    }
+                } finally {
+                    fclose($sock);
                 }
             }
         } catch (\Throwable) {

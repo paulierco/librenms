@@ -38,6 +38,67 @@ final class AsyncSnmpPoller
         ],
     ];
 
+    private const string OID_IF_SPEED = '.1.3.6.1.2.1.2.2.1.5';
+    private const string OID_IF_HIGH_SPEED = '.1.3.6.1.2.1.31.1.1.1.15';
+    private const string OID_IF_IN_OCTETS = '.1.3.6.1.2.1.2.2.1.10';
+    private const string OID_IF_OUT_OCTETS = '.1.3.6.1.2.1.2.2.1.16';
+    private const string OID_IF_HC_IN_OCTETS = '.1.3.6.1.2.1.31.1.1.1.6';
+    private const string OID_IF_HC_OUT_OCTETS = '.1.3.6.1.2.1.31.1.1.1.10';
+    private const string OID_IF_IN_UCAST_PKTS = '.1.3.6.1.2.1.2.2.1.11';
+    private const string OID_IF_OUT_UCAST_PKTS = '.1.3.6.1.2.1.2.2.1.17';
+    private const string OID_IF_HC_IN_UCAST_PKTS = '.1.3.6.1.2.1.31.1.1.1.7';
+    private const string OID_IF_HC_OUT_UCAST_PKTS = '.1.3.6.1.2.1.31.1.1.1.11';
+    private const string OID_IF_IN_MCAST_PKTS = '.1.3.6.1.2.1.31.1.1.1.2';
+    private const string OID_IF_IN_BCAST_PKTS = '.1.3.6.1.2.1.31.1.1.1.3';
+    private const string OID_IF_OUT_MCAST_PKTS = '.1.3.6.1.2.1.31.1.1.1.4';
+    private const string OID_IF_OUT_BCAST_PKTS = '.1.3.6.1.2.1.31.1.1.1.5';
+    private const string OID_IF_HC_IN_MCAST_PKTS = '.1.3.6.1.2.1.31.1.1.1.8';
+    private const string OID_IF_HC_IN_BCAST_PKTS = '.1.3.6.1.2.1.31.1.1.1.9';
+    private const string OID_IF_HC_OUT_MCAST_PKTS = '.1.3.6.1.2.1.31.1.1.1.12';
+    private const string OID_IF_HC_OUT_BCAST_PKTS = '.1.3.6.1.2.1.31.1.1.1.13';
+
+    /** @var array<string, string> */
+    private const array PORT_OID_TO_COLUMN = [
+        self::OID_IF_HC_IN_OCTETS => 'ifHCInOctets',
+        self::OID_IF_HC_OUT_OCTETS => 'ifHCOutOctets',
+        self::OID_IF_HC_IN_UCAST_PKTS => 'ifHCInUcastPkts',
+        self::OID_IF_HC_OUT_UCAST_PKTS => 'ifHCOutUcastPkts',
+        self::OID_IF_HIGH_SPEED => 'ifHighSpeed',
+        '.1.3.6.1.2.1.31.1.1.1.18' => 'ifAlias',
+        '.1.3.6.1.2.1.2.2.1.7' => 'ifAdminStatus',
+        '.1.3.6.1.2.1.2.2.1.8' => 'ifOperStatus',
+        self::OID_IF_SPEED => 'ifSpeed',
+        self::OID_IF_IN_OCTETS => 'ifInOctets',
+        self::OID_IF_IN_UCAST_PKTS => 'ifInUcastPkts',
+        '.1.3.6.1.2.1.2.2.1.13' => 'ifInDiscards',
+        '.1.3.6.1.2.1.2.2.1.14' => 'ifInErrors',
+        '.1.3.6.1.2.1.2.2.1.15' => 'ifInUnknownProtos',
+        self::OID_IF_OUT_OCTETS => 'ifOutOctets',
+        self::OID_IF_OUT_UCAST_PKTS => 'ifOutUcastPkts',
+        '.1.3.6.1.2.1.2.2.1.19' => 'ifOutDiscards',
+        '.1.3.6.1.2.1.2.2.1.20' => 'ifOutErrors',
+        self::OID_IF_IN_MCAST_PKTS => 'ifInMulticastPkts',
+        self::OID_IF_IN_BCAST_PKTS => 'ifInBroadcastPkts',
+        self::OID_IF_OUT_MCAST_PKTS => 'ifOutMulticastPkts',
+        self::OID_IF_OUT_BCAST_PKTS => 'ifOutBroadcastPkts',
+        self::OID_IF_HC_IN_MCAST_PKTS => 'ifHCInMulticastPkts',
+        self::OID_IF_HC_IN_BCAST_PKTS => 'ifHCInBroadcastPkts',
+        self::OID_IF_HC_OUT_MCAST_PKTS => 'ifHCOutMulticastPkts',
+        self::OID_IF_HC_OUT_BCAST_PKTS => 'ifHCOutBroadcastPkts',
+    ];
+
+    /** @var array<string, string> Wide 64-bit counter OID => narrow 32-bit fallback OID */
+    private const array HC_TO_NARROW_OIDS = [
+        self::OID_IF_HC_IN_OCTETS => self::OID_IF_IN_OCTETS,
+        self::OID_IF_HC_OUT_OCTETS => self::OID_IF_OUT_OCTETS,
+        self::OID_IF_HC_IN_UCAST_PKTS => self::OID_IF_IN_UCAST_PKTS,
+        self::OID_IF_HC_OUT_UCAST_PKTS => self::OID_IF_OUT_UCAST_PKTS,
+        self::OID_IF_HC_IN_MCAST_PKTS => self::OID_IF_IN_MCAST_PKTS,
+        self::OID_IF_HC_IN_BCAST_PKTS => self::OID_IF_IN_BCAST_PKTS,
+        self::OID_IF_HC_OUT_MCAST_PKTS => self::OID_IF_OUT_MCAST_PKTS,
+        self::OID_IF_HC_OUT_BCAST_PKTS => self::OID_IF_OUT_BCAST_PKTS,
+    ];
+
     private const array STATUS_MAP = [
         1 => 'up',
         2 => 'down',
@@ -223,6 +284,9 @@ final class AsyncSnmpPoller
                     rrdOnlyExisting: $rrdOnlyExisting,
                     tsdbEnabled: $tsdbEnabled,
                     metaOnly: $metaOnly,
+                    excludedColumns: is_array($dev['port_excluded_columns'] ?? null) ? $dev['port_excluded_columns'] : [],
+                    discoveredColumns: is_array($dev['port_discovered_columns'] ?? null) ? $dev['port_discovered_columns'] : null,
+                    narrowCountersChecked: (bool) ($st['narrow_checked'] ?? false),
                 );
                 $pOk = $portBatch['ports_ok'];
                 if ($pOk) {
@@ -718,24 +782,48 @@ final class AsyncSnmpPoller
             }
         };
 
+        $advancePortsFallbackOrScalar = function (array $st) use ($sendStep, $advanceScalarOrFinish, $maxOidsPerGet): void {
+            $fallback = self::collectSuspectFallbackOids(
+                $st['dev'],
+                $st['port_data'],
+                $st['port_groups'] ?? self::PORT_GROUPS,
+            );
+            if ($fallback['oids'] === []) {
+                $st['narrow_checked'] = true;
+                $advanceScalarOrFinish($st);
+
+                return;
+            }
+            $st['phase'] = 'ports_fallback_get';
+            $st['fallback_oid_map'] = $fallback['map'];
+            $st['get_oids'] = array_slice($fallback['oids'], 0, $maxOidsPerGet);
+            $st['get_rem'] = array_slice($fallback['oids'], $maxOidsPerGet);
+            $st['retries'] = 0;
+            $sendStep($st);
+        };
+
         $startDevice = function (array $dev) use (&$activeCount, $maxRepInit, $pollPorts, $sendStep, $advanceScalarOrFinish, $finishDevice): void {
             $activeCount++;
             $target = self::normalizeTargetIp((string) ($dev['ip'] ?? ''));
             $engKey = $target !== null ? "{$target['ip']}:{$dev['port']}" : "{$dev['ip']}:{$dev['port']}";
+            $portGroups = self::buildPortWalkGroups($dev);
             $st = [
                 'dev' => $dev,
                 'eng_key' => $engKey,
                 'phase' => 'ports',
                 'resume_phase' => 'ports',
                 'group_idx' => 0,
-                'bases' => self::PORT_GROUPS[0],
-                'cursors' => self::PORT_GROUPS[0],
+                'port_groups' => $portGroups,
+                'bases' => $portGroups[0] ?? [],
+                'cursors' => $portGroups[0] ?? [],
                 'pending_col_batches' => [],
                 'walk_steps' => 0,
                 'max_rep' => $maxRepInit,
                 'retries' => 0,
                 'v3_resyncs' => 0,
                 'port_data' => [],
+                'narrow_checked' => false,
+                'fallback_oid_map' => [],
                 'scalar_data' => [],
                 'ports_error' => false,
                 'scalar_error' => false,
@@ -766,7 +854,12 @@ final class AsyncSnmpPoller
                 }
             }
             if ($pollPorts && ($dev['ports_eligible'] ?? true) && $dev['version'] !== 1 && $dev['ports'] !== []) {
-                $sendStep($st);
+                if ($portGroups === []) {
+                    $st['ports_error'] = true;
+                    $advanceScalarOrFinish($st);
+                } else {
+                    $sendStep($st);
+                }
             } else {
                 $advanceScalarOrFinish($st);
             }
@@ -899,10 +992,23 @@ final class AsyncSnmpPoller
                                             $activeCount--;
                                             $finishDevice($st, true);
                                         }
+                                    } elseif ($resume === 'ports_fallback_get') {
+                                        $st['phase'] = 'ports_fallback_get';
+                                        if ($st['get_oids'] !== []) {
+                                            $sendStep($st);
+                                        } else {
+                                            $st['narrow_checked'] = true;
+                                            $advanceScalarOrFinish($st);
+                                        }
                                     } else {
                                         $st['phase'] = 'ports';
                                         if ($pollPorts && ($st['dev']['ports_eligible'] ?? true) && $st['dev']['ports'] !== []) {
-                                            $sendStep($st);
+                                            if (($st['port_groups'] ?? []) === []) {
+                                                $st['ports_error'] = true;
+                                                $advanceScalarOrFinish($st);
+                                            } else {
+                                                $sendStep($st);
+                                            }
                                         } else {
                                             $advanceScalarOrFinish($st);
                                         }
@@ -1102,17 +1208,56 @@ final class AsyncSnmpPoller
                                     $sendStep($st);
                                 } else {
                                     $st['group_idx']++;
-                                    if ($st['group_idx'] < count(self::PORT_GROUPS)) {
-                                        $st['bases'] = self::PORT_GROUPS[$st['group_idx']];
-                                        $st['cursors'] = self::PORT_GROUPS[$st['group_idx']];
+                                    $devGroups = $st['port_groups'] ?? self::PORT_GROUPS;
+                                    if ($st['group_idx'] < count($devGroups)) {
+                                        $st['bases'] = $devGroups[$st['group_idx']];
+                                        $st['cursors'] = $devGroups[$st['group_idx']];
                                         $st['pending_col_batches'] = [];
                                         $st['max_rep'] = max(count($st['bases']), $st['max_rep']);
                                         $st['walk_steps'] = 0;
                                         $st['retries'] = 0;
                                         $sendStep($st);
                                     } else {
-                                        $advanceScalarOrFinish($st);
+                                        $advancePortsFallbackOrScalar($st);
                                     }
+                                }
+                            } elseif ($st['phase'] === 'ports_fallback_get') {
+                                if ($errStatus !== 0) {
+                                    $oidCount = count($st['get_oids']);
+                                    if ($errStatus === 1 && $oidCount > 1) {
+                                        $half = max(1, intdiv($oidCount, 2));
+                                        $head = array_slice($st['get_oids'], 0, $half);
+                                        $tail = array_slice($st['get_oids'], $half);
+                                        $st['get_oids'] = $head;
+                                        array_unshift($st['get_rem'], ...$tail);
+                                        $st['retries'] = 0;
+                                        $sendStep($st);
+                                        continue;
+                                    }
+                                    $st['ports_error'] = true;
+                                    $advanceScalarOrFinish($st);
+                                    continue;
+                                }
+                                foreach ($pdu['varbinds'] as [$oid, $vTag, $val]) {
+                                    if (
+                                        $val !== null
+                                        && $vTag !== Ber::TAG_NO_SUCH_OBJ
+                                        && $vTag !== Ber::TAG_NO_SUCH_INST
+                                        && $vTag !== Ber::TAG_END_OF_MIB
+                                        && isset($st['fallback_oid_map'][$oid])
+                                    ) {
+                                        [$fbIfIdx, $fbBaseOid] = $st['fallback_oid_map'][$oid];
+                                        $st['port_data'][$fbIfIdx][$fbBaseOid] = $val;
+                                    }
+                                }
+                                if ($st['get_rem'] !== []) {
+                                    $st['get_oids'] = array_slice($st['get_rem'], 0, $maxOidsPerGet);
+                                    $st['get_rem'] = array_slice($st['get_rem'], $maxOidsPerGet);
+                                    $st['retries'] = 0;
+                                    $sendStep($st);
+                                } else {
+                                    $st['narrow_checked'] = true;
+                                    $advanceScalarOrFinish($st);
                                 }
                             } else {
                                 if ($errStatus !== 0) {
@@ -1295,14 +1440,212 @@ final class AsyncSnmpPoller
         return substr($clean, 0, $maxBytes);
     }
 
-    private static function formatCounter(mixed $val): string
+    private static function parseCounterValue(mixed $val): ?string
     {
         if (is_int($val)) {
-            return (string) max(0, $val);
+            return $val >= 0 ? (string) $val : null;
         }
-        $s = trim((string) $val);
+        if (! is_string($val)) {
+            return null;
+        }
+        $s = trim($val);
+        if ($s === '' || ! ctype_digit($s)) {
+            return null;
+        }
 
-        return ctype_digit($s) ? $s : '0';
+        return ltrim($s, '0') ?: '0';
+    }
+
+    private static function isNonZeroCounter(mixed $val): bool
+    {
+        $parsed = self::parseCounterValue($val);
+
+        return $parsed !== null && $parsed !== '0';
+    }
+
+    /**
+     * Build per-device GETBULK port walk groups honoring OS `ports.ifXTable.unsupported_columns`
+     * and discovered `ports_if_mib_columns`, substituting 32-bit narrow counters when 64-bit
+     * counters are excluded or omitted by discovery.
+     *
+     * @param  array<string, mixed>  $dev
+     * @return list<list<string>>
+     */
+    public static function buildPortWalkGroups(array $dev): array
+    {
+        $excluded = array_fill_keys(
+            array_values(array_filter(
+                is_array($dev['port_excluded_columns'] ?? null) ? $dev['port_excluded_columns'] : [],
+                is_string(...)
+            )),
+            true
+        );
+        $discoveredRaw = is_array($dev['port_discovered_columns'] ?? null) ? $dev['port_discovered_columns'] : null;
+        $discovered = null;
+        if ($discoveredRaw !== null && $discoveredRaw !== []) {
+            $discovered = array_fill_keys(
+                array_merge(['ifName', 'ifDescr', 'ifAlias'], array_values(array_filter($discoveredRaw, is_string(...)))),
+                true
+            );
+        }
+
+        $isAllowed = static function (string $oid) use ($excluded, $discovered): bool {
+            $col = self::PORT_OID_TO_COLUMN[$oid] ?? null;
+            if ($col === null) {
+                return true;
+            }
+            if (isset($excluded[$col])) {
+                return false;
+            }
+
+            return $discovered === null || isset($discovered[$col]);
+        };
+
+        $groups = [];
+        $walked = [];
+        foreach (self::PORT_GROUPS as $group) {
+            $filtered = [];
+            foreach ($group as $oid) {
+                if ($isAllowed($oid)) {
+                    $filtered[] = $oid;
+                    $walked[$oid] = true;
+                }
+            }
+            if ($filtered !== []) {
+                $groups[] = $filtered;
+            }
+        }
+
+        // Include narrow 32-bit fallbacks directly in initial walk when their 64-bit counterpart is excluded/undiscovered
+        // or when discovery explicitly recorded the 32-bit column as active for this device.
+        $extraNarrow = [];
+        foreach (self::HC_TO_NARROW_OIDS as $hcOid => $narrowOid) {
+            $narrowCol = self::PORT_OID_TO_COLUMN[$narrowOid];
+            if (isset($excluded[$narrowCol]) || isset($walked[$narrowOid])) {
+                continue;
+            }
+            $hcMissing = ! isset($walked[$hcOid]);
+            $narrowDiscovered = $discovered !== null && isset($discovered[$narrowCol]);
+            if (($hcMissing && ($discovered === null || isset($discovered[$narrowCol]))) || $narrowDiscovered) {
+                $extraNarrow[] = $narrowOid;
+                $walked[$narrowOid] = true;
+            }
+        }
+        // Include 32-bit ifSpeed if ifHighSpeed is excluded/undiscovered or ifSpeed was explicitly discovered
+        if (
+            ! isset($excluded['ifSpeed'])
+            && ! isset($walked[self::OID_IF_SPEED])
+            && ((! isset($walked[self::OID_IF_HIGH_SPEED]) && ($discovered === null || isset($discovered['ifSpeed'])))
+                || ($discovered !== null && isset($discovered['ifSpeed'])))
+        ) {
+            $extraNarrow[] = self::OID_IF_SPEED;
+        }
+        if ($extraNarrow !== []) {
+            $groups[] = $extraNarrow;
+        }
+
+        return $groups;
+    }
+
+    /**
+     * Identify suspect ports whose 64-bit counter is missing or zero and whose 32-bit narrow
+     * counterpart was not yet fetched, matching Ports v2 (`IfMib::fetchPorts()`).
+     *
+     * @param  array<string, mixed>  $dev
+     * @param  array<int, array<string, mixed>>  $portData
+     * @param  list<list<string>>  $walkedGroups
+     * @return array{oids: list<string>, map: array<string, array{0: int, 1: string}>}
+     */
+    public static function collectSuspectFallbackOids(array $dev, array $portData, array $walkedGroups): array
+    {
+        $walked = [];
+        foreach ($walkedGroups as $group) {
+            foreach ($group as $oid) {
+                $walked[$oid] = true;
+            }
+        }
+        $excluded = array_fill_keys(
+            array_values(array_filter(
+                is_array($dev['port_excluded_columns'] ?? null) ? $dev['port_excluded_columns'] : [],
+                is_string(...)
+            )),
+            true
+        );
+
+        $oids = [];
+        $map = [];
+        $seen = [];
+        foreach ($dev['ports'] ?? [] as $ifIdx => $inv) {
+            $idx = (int) $ifIdx;
+            if ($idx <= 0 || $idx > 2147483647) {
+                continue;
+            }
+            $cols = $portData[$idx] ?? [];
+            foreach (self::HC_TO_NARROW_OIDS as $hcOid => $narrowOid) {
+                $narrowCol = self::PORT_OID_TO_COLUMN[$narrowOid];
+                if (isset($excluded[$narrowCol]) || isset($walked[$narrowOid])) {
+                    continue;
+                }
+                $isOctetPair = $hcOid === self::OID_IF_HC_IN_OCTETS || $hcOid === self::OID_IF_HC_OUT_OCTETS;
+                if (! $isOctetPair && ! isset($walked[$hcOid])) {
+                    continue;
+                }
+                if (! self::isNonZeroCounter($cols[$hcOid] ?? null)) {
+                    $fullOid = "{$narrowOid}.{$idx}";
+                    if (! isset($seen[$fullOid])) {
+                        $seen[$fullOid] = true;
+                        $oids[] = $fullOid;
+                        $map[$fullOid] = [$idx, $narrowOid];
+                    }
+                }
+            }
+            if (
+                ! isset($excluded['ifSpeed'])
+                && ! isset($walked[self::OID_IF_SPEED])
+                && (! isset($cols[self::OID_IF_HIGH_SPEED]) || (int) $cols[self::OID_IF_HIGH_SPEED] <= 0)
+            ) {
+                $fullOid = self::OID_IF_SPEED . ".{$idx}";
+                if (! isset($seen[$fullOid])) {
+                    $seen[$fullOid] = true;
+                    $oids[] = $fullOid;
+                    $map[$fullOid] = [$idx, self::OID_IF_SPEED];
+                }
+            }
+        }
+
+        return ['oids' => $oids, 'map' => $map];
+    }
+
+    /**
+     * Ports v2 counter selection (`IfMibParser::toSample()`): prefer a non-zero 64-bit counter,
+     * fall back to the 32-bit counter when 64-bit is missing, excluded, or stuck at 0, and flag
+     * unverified zero 64-bit readings when the narrow counter was never checked.
+     *
+     * @param  array<string, mixed>  $cols
+     * @return array{value: ?string, bits: int, suspect_zero: bool}
+     */
+    public static function selectPortCounter(
+        array $cols,
+        string $hcOid,
+        string $narrowOid,
+        bool $hcAllowed,
+        bool $narrowAllowed,
+        bool $narrowChecked,
+    ): array {
+        $hcVal = ($hcAllowed && array_key_exists($hcOid, $cols)) ? self::parseCounterValue($cols[$hcOid]) : null;
+        $narrowVal = ($narrowAllowed && array_key_exists($narrowOid, $cols)) ? self::parseCounterValue($cols[$narrowOid]) : null;
+
+        if ($hcVal !== null && $hcVal !== '0') {
+            return ['value' => $hcVal, 'bits' => 64, 'suspect_zero' => false];
+        }
+        if ($narrowVal !== null) {
+            return ['value' => $narrowVal, 'bits' => 32, 'suspect_zero' => false];
+        }
+        if ($hcVal === '0') {
+            return ['value' => '0', 'bits' => 64, 'suspect_zero' => $narrowAllowed && ! $narrowChecked];
+        }
+
+        return ['value' => null, 'bits' => 64, 'suspect_zero' => false];
     }
 
     /**
@@ -1310,11 +1653,14 @@ final class AsyncSnmpPoller
      *
      * Requires BOTH multicast and broadcast counters per direction before publishing combined
      * `INNUCASTPKTS`/`OUTNUCASTPKTS` totals (preventing false counter spikes when one OID is absent),
-     * and defers port speed increases to PHP whenever RRD storage is active (even without `rrdcached`)
-     * so `PortRrd::tune()` can raise local RRD ceiling limits.
+     * mirrors Ports v2 64-bit/32-bit counter selection and `_prev` link-state settling, and defers
+     * port speed increases to PHP whenever RRD storage is active (even without `rrdcached`) so
+     * `PortRrd::tune()` can raise local RRD ceiling limits.
      *
      * @param  array<int, array<string, mixed>>  $portsInventory
      * @param  array<int, array<string, mixed>>  $portData
+     * @param  list<string>  $excludedColumns
+     * @param  list<string>|null  $discoveredColumns
      * @return array{
      *     ports_ok: bool,
      *     needs_php_tune: bool,
@@ -1338,6 +1684,9 @@ final class AsyncSnmpPoller
         bool $rrdOnlyExisting,
         bool $tsdbEnabled,
         bool $metaOnly,
+        array $excludedColumns = [],
+        ?array $discoveredColumns = null,
+        bool $narrowCountersChecked = false,
     ): array {
         $safeHost = self::safeRrdName(trim($hostname, '[]'));
         $hostTag = Sinks::escapeTag($hostname);
@@ -1350,14 +1699,23 @@ final class AsyncSnmpPoller
         $devPortRrd = [];
         $devPortTsdb = [];
 
+        $excludedSet = array_fill_keys($excludedColumns, true);
+        $discoveredSet = ($discoveredColumns !== null && $discoveredColumns !== [])
+            ? array_fill_keys(array_merge(['ifName', 'ifDescr', 'ifAlias'], $discoveredColumns), true)
+            : null;
+        $colAllowed = static fn (string $col): bool => ! isset($excludedSet[$col]) && ($discoveredSet === null || isset($discoveredSet[$col]));
+
+        $hcInOctAllowed = $colAllowed('ifHCInOctets');
+        $hcOutOctAllowed = $colAllowed('ifHCOutOctets');
+        $narrowInOctAllowed = ! isset($excludedSet['ifInOctets']);
+        $narrowOutOctAllowed = ! isset($excludedSet['ifOutOctets']);
+
         foreach ($portsInventory as $ifIdx => $inv) {
             $cols = $portData[$ifIdx] ?? null;
             if (! is_array($cols)) {
                 continue;
             }
-            if (
-                ! isset($cols['.1.3.6.1.2.1.31.1.1.1.6'], $cols['.1.3.6.1.2.1.31.1.1.1.10'], $cols['.1.3.6.1.2.1.2.2.1.7'], $cols['.1.3.6.1.2.1.2.2.1.8'])
-            ) {
+            if (! isset($cols['.1.3.6.1.2.1.2.2.1.7'], $cols['.1.3.6.1.2.1.2.2.1.8'])) {
                 continue;
             }
             $adminCode = (int) $cols['.1.3.6.1.2.1.2.2.1.7'];
@@ -1366,29 +1724,48 @@ final class AsyncSnmpPoller
                 continue;
             }
 
+            $inOctSel = self::selectPortCounter($cols, self::OID_IF_HC_IN_OCTETS, self::OID_IF_IN_OCTETS, $hcInOctAllowed, $narrowInOctAllowed, $narrowCountersChecked);
+            $outOctSel = self::selectPortCounter($cols, self::OID_IF_HC_OUT_OCTETS, self::OID_IF_OUT_OCTETS, $hcOutOctAllowed, $narrowOutOctAllowed, $narrowCountersChecked);
+            if ($inOctSel['value'] === null || $outOctSel['value'] === null || $inOctSel['suspect_zero'] || $outOctSel['suspect_zero']) {
+                continue;
+            }
+
             $completePorts++;
-            $inOct = self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.6']);
-            $outOct = self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.10']);
-            $inPkt = isset($cols['.1.3.6.1.2.1.31.1.1.1.7']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.7']) : null;
-            $outPkt = isset($cols['.1.3.6.1.2.1.31.1.1.1.11']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.11']) : null;
-            $inErr = isset($cols['.1.3.6.1.2.1.2.2.1.14']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.14']) : null;
-            $outErr = isset($cols['.1.3.6.1.2.1.2.2.1.20']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.20']) : null;
-            $inDisc = isset($cols['.1.3.6.1.2.1.2.2.1.13']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.13']) : null;
-            $outDisc = isset($cols['.1.3.6.1.2.1.2.2.1.19']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.19']) : null;
-            $inUnkProto = isset($cols['.1.3.6.1.2.1.2.2.1.15']) ? self::formatCounter($cols['.1.3.6.1.2.1.2.2.1.15']) : null;
-            $inMcast = isset($cols['.1.3.6.1.2.1.31.1.1.1.8']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.8']) : null;
-            $inBcast = isset($cols['.1.3.6.1.2.1.31.1.1.1.9']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.9']) : null;
-            $outMcast = isset($cols['.1.3.6.1.2.1.31.1.1.1.12']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.12']) : null;
-            $outBcast = isset($cols['.1.3.6.1.2.1.31.1.1.1.13']) ? self::formatCounter($cols['.1.3.6.1.2.1.31.1.1.1.13']) : null;
+            $inOct = $inOctSel['value'];
+            $outOct = $outOctSel['value'];
+            $inPktSel = self::selectPortCounter($cols, self::OID_IF_HC_IN_UCAST_PKTS, self::OID_IF_IN_UCAST_PKTS, $colAllowed('ifHCInUcastPkts'), ! isset($excludedSet['ifInUcastPkts']), $narrowCountersChecked);
+            $outPktSel = self::selectPortCounter($cols, self::OID_IF_HC_OUT_UCAST_PKTS, self::OID_IF_OUT_UCAST_PKTS, $colAllowed('ifHCOutUcastPkts'), ! isset($excludedSet['ifOutUcastPkts']), $narrowCountersChecked);
+            $inPkt = $inPktSel['suspect_zero'] ? null : $inPktSel['value'];
+            $outPkt = $outPktSel['suspect_zero'] ? null : $outPktSel['value'];
+            $inErr = isset($cols['.1.3.6.1.2.1.2.2.1.14']) ? self::parseCounterValue($cols['.1.3.6.1.2.1.2.2.1.14']) : null;
+            $outErr = isset($cols['.1.3.6.1.2.1.2.2.1.20']) ? self::parseCounterValue($cols['.1.3.6.1.2.1.2.2.1.20']) : null;
+            $inDisc = isset($cols['.1.3.6.1.2.1.2.2.1.13']) ? self::parseCounterValue($cols['.1.3.6.1.2.1.2.2.1.13']) : null;
+            $outDisc = isset($cols['.1.3.6.1.2.1.2.2.1.19']) ? self::parseCounterValue($cols['.1.3.6.1.2.1.2.2.1.19']) : null;
+            $inUnkProto = isset($cols['.1.3.6.1.2.1.2.2.1.15']) ? self::parseCounterValue($cols['.1.3.6.1.2.1.2.2.1.15']) : null;
+            $inMcastSel = self::selectPortCounter($cols, self::OID_IF_HC_IN_MCAST_PKTS, self::OID_IF_IN_MCAST_PKTS, $colAllowed('ifHCInMulticastPkts'), ! isset($excludedSet['ifInMulticastPkts']), $narrowCountersChecked);
+            $inBcastSel = self::selectPortCounter($cols, self::OID_IF_HC_IN_BCAST_PKTS, self::OID_IF_IN_BCAST_PKTS, $colAllowed('ifHCInBroadcastPkts'), ! isset($excludedSet['ifInBroadcastPkts']), $narrowCountersChecked);
+            $outMcastSel = self::selectPortCounter($cols, self::OID_IF_HC_OUT_MCAST_PKTS, self::OID_IF_OUT_MCAST_PKTS, $colAllowed('ifHCOutMulticastPkts'), ! isset($excludedSet['ifOutMulticastPkts']), $narrowCountersChecked);
+            $outBcastSel = self::selectPortCounter($cols, self::OID_IF_HC_OUT_BCAST_PKTS, self::OID_IF_OUT_BCAST_PKTS, $colAllowed('ifHCOutBroadcastPkts'), ! isset($excludedSet['ifOutBroadcastPkts']), $narrowCountersChecked);
+            $inMcast = $inMcastSel['suspect_zero'] ? null : $inMcastSel['value'];
+            $inBcast = $inBcastSel['suspect_zero'] ? null : $inBcastSel['value'];
+            $outMcast = $outMcastSel['suspect_zero'] ? null : $outMcastSel['value'];
+            $outBcast = $outBcastSel['suspect_zero'] ? null : $outBcastSel['value'];
             $inNucast = self::computeNonUnicastCounter($inMcast, $inBcast);
             $outNucast = self::computeNonUnicastCounter($outMcast, $outBcast);
 
-            // Honor speed overrides; per RFC 2863 ifHighSpeed=0 means <500kbps/unknown so preserve existing ifSpeed.
-            // Guard ifHighSpeed > 2147483647 (matches includes/polling/ports.inc.php workaround for broken devices).
+            // Honor speed overrides; prefer valid ifHighSpeed, fall back to ifSpeed (matching IfMibParser::parseSpeed()), else preserve stored ifSpeed.
+            // Guard ifHighSpeed > 2147483647 (matches Ports v2 workaround for broken devices).
             if (isset($inv['speed_override'])) {
                 $hs = (int) $inv['speed_override'];
-            } elseif (isset($cols['.1.3.6.1.2.1.31.1.1.1.15']) && (int) $cols['.1.3.6.1.2.1.31.1.1.1.15'] > 0 && (int) $cols['.1.3.6.1.2.1.31.1.1.1.15'] <= 2147483647) {
-                $hs = ((int) $cols['.1.3.6.1.2.1.31.1.1.1.15']) * 1000000;
+            } elseif (
+                $colAllowed('ifHighSpeed')
+                && isset($cols[self::OID_IF_HIGH_SPEED])
+                && (int) $cols[self::OID_IF_HIGH_SPEED] > 0
+                && (int) $cols[self::OID_IF_HIGH_SPEED] <= 2147483647
+            ) {
+                $hs = ((int) $cols[self::OID_IF_HIGH_SPEED]) * 1000000;
+            } elseif (! isset($excludedSet['ifSpeed']) && isset($cols[self::OID_IF_SPEED]) && (int) $cols[self::OID_IF_SPEED] > 0) {
+                $hs = (int) $cols[self::OID_IF_SPEED];
             } else {
                 $hs = (int) $inv['ifSpeed'];
             }
@@ -1396,7 +1773,7 @@ final class AsyncSnmpPoller
             // Honor alias override and match port_fill_missing_and_trim() (fall back to ifDescr when SNMP ifAlias is empty)
             if (isset($inv['alias_override'])) {
                 $alias = $inv['alias_override'] === '1' ? (string) $inv['ifAlias'] : (string) $inv['alias_override'];
-            } elseif (isset($cols['.1.3.6.1.2.1.31.1.1.1.18'])) {
+            } elseif (! isset($excludedSet['ifAlias']) && isset($cols['.1.3.6.1.2.1.31.1.1.1.18'])) {
                 $rawAlias = trim((string) $cols['.1.3.6.1.2.1.31.1.1.1.18']);
                 $alias = $rawAlias !== '' ? $rawAlias : ((string) ($inv['ifDescr'] ?? '') !== '' ? (string) $inv['ifDescr'] : (string) $inv['ifAlias']);
             } else {
@@ -1413,7 +1790,21 @@ final class AsyncSnmpPoller
             $admin = self::STATUS_MAP[$adminCode];
             $oper = self::STATUS_MAP[$operCode];
 
-            $dirty = ! $metaOnly || $oper !== $inv['ifOperStatus'] || $admin !== $inv['ifAdminStatus'] || $hs !== (int) $inv['ifSpeed'] || $alias !== $inv['ifAlias'];
+            // Include rows whose previous link state still differs from current so `_prev` settles on the next poll
+            // (matching Ports v2 `PortRecorder::updatePortState()`).
+            $operPrev = array_key_exists('ifOperStatus_prev', $inv) ? $inv['ifOperStatus_prev'] : $inv['ifOperStatus'];
+            $adminPrev = array_key_exists('ifAdminStatus_prev', $inv) ? $inv['ifAdminStatus_prev'] : $inv['ifAdminStatus'];
+            $speedPrev = array_key_exists('ifSpeed_prev', $inv) ? $inv['ifSpeed_prev'] : (int) $inv['ifSpeed'];
+            $prevUnsettled = ($operPrev === null || (string) $operPrev !== (string) $inv['ifOperStatus'])
+                || ($adminPrev === null || (string) $adminPrev !== (string) $inv['ifAdminStatus'])
+                || ($speedPrev === null || (int) $speedPrev !== (int) $inv['ifSpeed']);
+
+            $dirty = ! $metaOnly
+                || $oper !== $inv['ifOperStatus']
+                || $admin !== $inv['ifAdminStatus']
+                || $hs !== (int) $inv['ifSpeed']
+                || $alias !== $inv['ifAlias']
+                || $prevUnsettled;
             if ($dirty) {
                 $devPortUpdates[] = [
                     'device_id' => $deviceId,
@@ -1426,6 +1817,7 @@ final class AsyncSnmpPoller
                     'speed' => $hs,
                     'prev_speed' => (int) $inv['ifSpeed'],
                     'alias' => $alias,
+                    'sample_ts' => $devTs,
                 ];
             }
             $devPortCounters[] = [
@@ -1435,8 +1827,12 @@ final class AsyncSnmpPoller
                 'ts' => $devTs,
                 'in_oct' => $inOct,
                 'out_oct' => $outOct,
+                'in_oct_bits' => $inOctSel['bits'],
+                'out_oct_bits' => $outOctSel['bits'],
                 'in_pkt' => $inPkt,
                 'out_pkt' => $outPkt,
+                'in_pkt_bits' => $inPktSel['bits'],
+                'out_pkt_bits' => $outPktSel['bits'],
                 'in_err' => $inErr,
                 'out_err' => $outErr,
             ];

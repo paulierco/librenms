@@ -6,10 +6,13 @@ namespace LibreNMS\Tests\Unit;
 
 use App\Console\Commands\FastPollerRun;
 use App\Facades\LibrenmsConfig;
+use LibreNMS\FastPoller\AsyncSnmpPoller;
 use LibreNMS\FastPoller\Config;
+use LibreNMS\FastPoller\Db;
 use LibreNMS\FastPoller\FastPollerRunner;
 use LibreNMS\FastPoller\HotPathEngine;
 use LibreNMS\FastPoller\Sinks;
+use LibreNMS\Ports\IfMibParser;
 use LibreNMS\Tests\TestCase;
 use LibreNMS\Util\FastPoller;
 
@@ -25,6 +28,7 @@ final class FastPollerTest extends TestCase
     protected function tearDown(): void
     {
         FastPoller::setTestReaders(null);
+        Sinks::setTestLeaseHandler(null, null);
         parent::tearDown();
     }
 
@@ -376,5 +380,243 @@ final class FastPollerTest extends TestCase
 
         // Exact PHP_INT_MAX / 1 does not overflow to negative
         $this->assertSame(PHP_INT_MAX, FastPollerRunner::calculateCounterRate((string) PHP_INT_MAX, '0', 1, 64, PHP_INT_MAX));
+    }
+
+    public function testExcludedIfXColumnsAndPortsV2CounterSelectionParity(): void
+    {
+        LibrenmsConfig::set('os.testos_ifx.ports.ifXTable.unsupported_columns', ['ifHCInOctets', 'ifHCOutOctets']);
+        $excluded = Db::excludedIfXColumns('testos_ifx');
+        $this->assertSame(['ifHCInOctets', 'ifHCOutOctets'], $excluded);
+
+        // Compare Ports v2 IfMibParser::toSample() with sidecar formatPortSamples() on:
+        // Port 1: stuck ifHCInOctets=0 while 32-bit ifInOctets advances 100,000 -> 160,000
+        // Port 2: genuinely idle control (0 on both 64-bit and 32-bit)
+        $nativeBusy1 = IfMibParser::toSample(['ifOperStatus' => 'up', 'ifAdminStatus' => 'up', 'ifHCInOctets' => '0', 'ifInOctets' => '100000', 'ifHCOutOctets' => '0', 'ifOutOctets' => '50000']);
+        $nativeBusy2 = IfMibParser::toSample(['ifOperStatus' => 'up', 'ifAdminStatus' => 'up', 'ifHCInOctets' => '0', 'ifInOctets' => '160000', 'ifHCOutOctets' => '0', 'ifOutOctets' => '80000']);
+        $nativeIdle = IfMibParser::toSample(['ifOperStatus' => 'up', 'ifAdminStatus' => 'up', 'ifHCInOctets' => '0', 'ifInOctets' => '0', 'ifHCOutOctets' => '0', 'ifOutOctets' => '0']);
+
+        $inv = [
+            1 => ['port_id' => 1, 'ifName' => 'eth0', 'ifDescr' => 'eth0', 'ifAlias' => '', 'ifOperStatus' => 'up', 'ifAdminStatus' => 'up', 'ifSpeed' => 1_000_000_000],
+            2 => ['port_id' => 2, 'ifName' => 'eth1', 'ifDescr' => 'eth1', 'ifAlias' => '', 'ifOperStatus' => 'up', 'ifAdminStatus' => 'up', 'ifSpeed' => 1_000_000_000],
+        ];
+        $sidecar1 = AsyncSnmpPoller::formatPortSamples(
+            deviceId: 1,
+            hostname: 'sw-parity',
+            portsInventory: $inv,
+            portData: [
+                1 => ['.1.3.6.1.2.1.31.1.1.1.6' => '0', '.1.3.6.1.2.1.2.2.1.10' => '100000', '.1.3.6.1.2.1.31.1.1.1.10' => '0', '.1.3.6.1.2.1.2.2.1.16' => '50000', '.1.3.6.1.2.1.2.2.1.7' => 1, '.1.3.6.1.2.1.2.2.1.8' => 1],
+                2 => ['.1.3.6.1.2.1.31.1.1.1.6' => '0', '.1.3.6.1.2.1.2.2.1.10' => '0', '.1.3.6.1.2.1.31.1.1.1.10' => '0', '.1.3.6.1.2.1.2.2.1.16' => '0', '.1.3.6.1.2.1.2.2.1.7' => 1, '.1.3.6.1.2.1.2.2.1.8' => 1],
+            ],
+            devTs: 1_750_000_000,
+            rrdEnabled: true,
+            rrdActive: true,
+            rrdDir: '/tmp',
+            rrdOnlyExisting: false,
+            tsdbEnabled: false,
+            metaOnly: true,
+        );
+        $sidecar2 = AsyncSnmpPoller::formatPortSamples(
+            deviceId: 1,
+            hostname: 'sw-parity',
+            portsInventory: $inv,
+            portData: [
+                1 => ['.1.3.6.1.2.1.31.1.1.1.6' => '0', '.1.3.6.1.2.1.2.2.1.10' => '160000', '.1.3.6.1.2.1.31.1.1.1.10' => '0', '.1.3.6.1.2.1.2.2.1.16' => '80000', '.1.3.6.1.2.1.2.2.1.7' => 1, '.1.3.6.1.2.1.2.2.1.8' => 1],
+                2 => ['.1.3.6.1.2.1.31.1.1.1.6' => '0', '.1.3.6.1.2.1.2.2.1.10' => '0', '.1.3.6.1.2.1.31.1.1.1.10' => '0', '.1.3.6.1.2.1.2.2.1.16' => '0', '.1.3.6.1.2.1.2.2.1.7' => 1, '.1.3.6.1.2.1.2.2.1.8' => 1],
+            ],
+            devTs: 1_750_000_060,
+            rrdEnabled: true,
+            rrdActive: true,
+            rrdDir: '/tmp',
+            rrdOnlyExisting: false,
+            tsdbEnabled: false,
+            metaOnly: true,
+        );
+
+        $this->assertTrue($sidecar1['ports_ok']);
+        $this->assertTrue($sidecar2['ports_ok']);
+        $this->assertSame($nativeBusy1->counters['ifInOctets'], $sidecar1['port_counters'][0]['in_oct']);
+        $this->assertSame($nativeBusy2->counters['ifInOctets'], $sidecar2['port_counters'][0]['in_oct']);
+        $this->assertSame($nativeIdle->counters['ifInOctets'], $sidecar2['port_counters'][1]['in_oct']);
+        $this->assertSame(1000, FastPollerRunner::calculateCounterRate($sidecar2['port_counters'][0]['in_oct'], $sidecar1['port_counters'][0]['in_oct'], 60, 32));
+        $this->assertSame(0, FastPollerRunner::calculateCounterRate($sidecar2['port_counters'][1]['in_oct'], $sidecar1['port_counters'][1]['in_oct'], 60, 32));
+    }
+
+    public function testCycleBoundaryConfigReloadPreventsDualWritersAndActivatesAfterDisabledStartup(): void
+    {
+        config()->set('database.redis.default.host', '127.0.0.1');
+        LibrenmsConfig::set('rrd.enable', true);
+        LibrenmsConfig::set('rrdcached', 'unix:/run/rrdcached/rrdcached.sock');
+        LibrenmsConfig::set('fast_poller.stale_seconds', 180);
+        LibrenmsConfig::set('fast_poller.full_php_ports_interval', 3600);
+        LibrenmsConfig::set('fast_poller.redis_prefix', 'librenms:fastpoller');
+        LibrenmsConfig::set('prometheus.enable', false);
+
+        $leaseStore = [];
+        Sinks::setTestLeaseHandler(
+            static function (Config $c, array $groups, string $token, int $ttl, bool $renew) use (&$leaseStore): array {
+                return Sinks::evaluateGroupLeaseInMemory($leaseStore, $groups, $token, $ttl * 1000, 1_750_000_000_000, $renew);
+            },
+            static function (Config $c, array $groups, string $token) use (&$leaseStore): void {
+                Sinks::releaseGroupLeaseInMemory($leaseStore, $token);
+            },
+        );
+
+        $now = 1_750_000_000;
+        $redisMap = ['librenms:fastpoller:device:42:ports_php_sync:ts' => (string) ($now - 10)];
+        FastPoller::setTestReaders(
+            static function (string $key, string $field) use (&$redisMap): ?string {
+                return $redisMap["{$key}:{$field}"] ?? null;
+            },
+        );
+        $genericDevice = ['device_id' => 42, 'os' => 'generic', 'hardware' => 'SwitchX'];
+
+        $log = new class
+        {
+            /** @var list<array{ports:bool, procs:bool}> */
+            public array $polled = [];
+            /** @var list<int> */
+            public array $portWrites = [];
+            /** @var list<int> */
+            public array $procWrites = [];
+        };
+
+        $reloadCb = static fn (): Config => Config::fromToml(FastPollerRun::renderRuntimeToml([0], 60, 32, false, false));
+        $makeOps = static fn (int $cycleTs): array => [
+            'reload_config' => $reloadCb,
+            'load_inventory' => static fn (): array => [42 => ['device_id' => 42, 'ports' => [], 'sensors' => []]],
+            'poll_all' => static function (array $devices, Config $c) use ($log, $cycleTs): array {
+                $pollPorts = (bool) $c->get('polling', 'poll_ports', false);
+                $pollProcs = (bool) $c->get('polling', 'poll_processors', false);
+                $log->polled[] = ['ports' => $pollPorts, 'procs' => $pollProcs];
+
+                return [
+                    'ok_devices' => 1,
+                    'partial_devices' => 0,
+                    'err_devices' => 0,
+                    'attempted_devices' => 1,
+                    'skipped_devices' => 0,
+                    'succeeded_modules' => ($pollPorts ? 1 : 0) + ($pollProcs ? 1 : 0),
+                    'ports_polled' => $pollPorts ? 1 : 0,
+                    'processors_polled' => $pollProcs ? 1 : 0,
+                    'mempools_polled' => 0,
+                    'snmp_packets' => 1,
+                    'snmp_retries' => 0,
+                    'port_updates' => $pollPorts ? [['device_id' => 42, 'port_id' => 1, 'oper' => 'up', 'admin' => 'up', 'speed' => 1_000_000_000, 'alias' => '']] : [],
+                    'port_counters' => [],
+                    'proc_updates' => $pollProcs ? [['device_id' => 42, 'id' => 1, 'usage' => 25]] : [],
+                    'mem_updates' => [],
+                    'rrd_items' => $pollPorts ? [['line' => "UPDATE sw/port-id1.rrd {$cycleTs}:1:2:U:U:U:U:U:U:U:U:U:U:U:U:U", 'device_id' => 42, 'module' => 'ports']] : [],
+                    'tsdb_lines' => [],
+                    'redis_states' => [[
+                        'device_id' => 42,
+                        'ts' => $cycleTs,
+                        'ports_ok' => $pollPorts ? true : null,
+                        'procs_ok' => $pollProcs ? true : null,
+                    ]],
+                    'ts' => $cycleTs,
+                ];
+            },
+            'write_rrd' => static fn (Config $c, array $items): array => ['written' => count($items), 'failed_modules' => [], 'unattributed_errors' => 0],
+            'flush_db' => static function (array $pu, array $pru) use ($log): int {
+                $log->portWrites[] = count($pu);
+                $log->procWrites[] = count($pru);
+
+                return count($pu) + count($pru);
+            },
+            'write_redis' => static function (Config $c, array $states) use (&$redisMap): int {
+                $count = 0;
+                foreach ($states as $st) {
+                    if (($st['ports_ok'] ?? null) === true) {
+                        $redisMap["librenms:fastpoller:device:{$st['device_id']}:ports:ts"] = (string) $st['ts'];
+                        $count++;
+                    }
+                    if (($st['procs_ok'] ?? null) === true) {
+                        $redisMap["librenms:fastpoller:device:{$st['device_id']}:processors:ts"] = (string) $st['ts'];
+                        $count++;
+                    }
+                }
+
+                return $count;
+            },
+        ];
+
+        // Part A: enabled -> skip_php_ports=false -> skip_php_ports=true (no daemon restart)
+        LibrenmsConfig::set('fast_poller.enable', true);
+        LibrenmsConfig::set('fast_poller.skip_php_ports', true);
+        LibrenmsConfig::set('fast_poller.skip_php_processors', true);
+        $initialCfg = $reloadCb();
+        $state = ['lease_token' => 'daemon-reload'];
+
+        $c1 = FastPollerRunner::executeCycle($initialCfg, $state, $makeOps($now));
+        $this->assertTrue($c1['ok']);
+        $this->assertTrue(FastPoller::shouldSkipPhpPorts(42, $now + 5, $genericDevice));
+        $this->assertSame(['ports' => true, 'procs' => true], $log->polled[0]);
+        $this->assertSame(1, $log->portWrites[0]);
+
+        // Turn off ONLY skip_php_ports -> standard PHP poller immediately resumes, sidecar stops polling/writing ports
+        LibrenmsConfig::set('fast_poller.skip_php_ports', false);
+        $this->assertFalse(FastPoller::shouldSkipPhpPorts(42, $now + 10, $genericDevice));
+        $c2 = FastPollerRunner::executeCycle($initialCfg, $state, $makeOps($now + 60));
+        $this->assertTrue($c2['ok']);
+        $this->assertSame(['ports' => false, 'procs' => true], $log->polled[1]);
+        $this->assertSame(0, $log->portWrites[1]);
+        $this->assertSame(1, $log->procWrites[1]);
+
+        // Turn skip_php_ports back on -> sidecar resumes ports & standard poller skips again
+        LibrenmsConfig::set('fast_poller.skip_php_ports', true);
+        $c3 = FastPollerRunner::executeCycle($initialCfg, $state, $makeOps($now + 120));
+        $this->assertTrue($c3['ok']);
+        $this->assertSame(['ports' => true, 'procs' => true], $log->polled[2]);
+        $this->assertSame(1, $log->portWrites[2]);
+        $this->assertTrue(FastPoller::shouldSkipPhpPorts(42, $now + 125, $genericDevice));
+
+        // Part B: disabled startup -> enabled later without daemon restart activates sinks cleanly
+        $leaseStore = [];
+        LibrenmsConfig::set('fast_poller.enable', false);
+        LibrenmsConfig::set('fast_poller.skip_php_ports', true);
+        $disabledStartupCfg = $reloadCb();
+        $this->assertFalse($disabledStartupCfg->get('general', 'integration_enabled'));
+        $this->assertFalse($disabledStartupCfg->get('rrdcached', 'enabled'));
+
+        $state2 = ['lease_token' => 'daemon-disabled-start'];
+        $d1 = FastPollerRunner::executeCycle($disabledStartupCfg, $state2, $makeOps($now + 180));
+        $this->assertTrue($d1['ok']);
+        $this->assertSame('disabled', $d1['lease_status']);
+        $this->assertSame(0, $d1['snmp_packets']);
+        $this->assertSame(0, $d1['rrd_written']);
+        $this->assertSame(0, $d1['db_written']);
+
+        LibrenmsConfig::set('fast_poller.enable', true);
+        $d2 = FastPollerRunner::executeCycle($disabledStartupCfg, $state2, $makeOps($now + 240));
+        $this->assertTrue($d2['ok']);
+        $this->assertSame('acquired', $d2['lease_status']);
+        $this->assertSame(1, $d2['rrd_written']);
+        $this->assertSame(2, $d2['db_written']);
+        $this->assertSame(2, $d2['redis_written']);
+    }
+
+    public function testDbResolveModuleEnabledFailsClosedOnUndefinedGlobalAndConfigException(): void
+    {
+        // Undefined global poller module MUST return false even with OS and device overrides (matching ModuleStatus)
+        LibrenmsConfig::set('os.testos_undef.poller_modules.nonexistent_fp_mod', true);
+        $this->assertFalse(Db::resolveModuleEnabled(1, 'testos_undef', 'nonexistent_fp_mod', ['nonexistent_fp_mod' => true]));
+
+        // Non-SNMP method auto-enablement overrides OS=false, while device=false still wins over method
+        LibrenmsConfig::set('poller_modules.mempools', true);
+        LibrenmsConfig::set('os.testos_mth.poller_modules.mempools', false);
+        $this->assertFalse(Db::resolveModuleEnabled(1, 'testos_mth', 'mempools', [], null));
+        $this->assertTrue(Db::resolveModuleEnabled(1, 'testos_mth', 'mempools', [], true));
+        $this->assertFalse(Db::resolveModuleEnabled(1, 'testos_mth', 'mempools', ['mempools' => false], true));
+
+        // Configuration lookup exception MUST fail closed (false), never default to enabled
+        $originalConfig = app('librenms-config');
+        try {
+            LibrenmsConfig::shouldReceive('get')
+                ->with('poller_modules.processors')
+                ->andThrow(new \RuntimeException('config store unavailable'));
+            $this->assertFalse(Db::resolveModuleEnabled(1, 'generic', 'processors', []));
+        } finally {
+            LibrenmsConfig::swap($originalConfig);
+        }
     }
 }
