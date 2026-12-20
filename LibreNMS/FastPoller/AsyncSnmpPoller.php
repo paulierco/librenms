@@ -739,8 +739,7 @@ final class AsyncSnmpPoller
             $inflightByReq[$reqId] = $st;
         };
 
-        $advanceScalarOrFinish = function (array $st) use (&$activeCount, $sendStep, $finishDevice, $pollProcs, $pollMems, $pollSensors, $pollStorage, $pollBgp, $maxOidsPerGet): void {
-            $dev = $st['dev'];
+        $collectScalarOids = static function (array $dev) use ($pollProcs, $pollMems, $pollSensors, $pollStorage, $pollBgp): array {
             $oids = [];
             if ($pollProcs && ($dev['processors_complete'] ?? true)) {
                 foreach ($dev['processors'] as $pr) {
@@ -769,7 +768,12 @@ final class AsyncSnmpPoller
             if ($pollBgp && ($dev['bgp_complete'] ?? false)) {
                 array_push($oids, ...StorageBgpOffload::buildBgpPeerOids($dev['bgp_peers'] ?? []));
             }
-            $oids = array_values(array_unique($oids));
+
+            return array_values(array_unique($oids));
+        };
+
+        $advanceScalarOrFinish = function (array $st) use (&$activeCount, $sendStep, $finishDevice, $collectScalarOids, $maxOidsPerGet): void {
+            $oids = $collectScalarOids($st['dev']);
             if ($oids !== []) {
                 $st['phase'] = 'scalar_get';
                 $st['get_oids'] = array_slice($oids, 0, $maxOidsPerGet);
@@ -802,7 +806,7 @@ final class AsyncSnmpPoller
             $sendStep($st);
         };
 
-        $startDevice = function (array $dev) use (&$activeCount, $maxRepInit, $pollPorts, $sendStep, $advanceScalarOrFinish, $finishDevice): void {
+        $startDevice = function (array $dev) use (&$activeCount, $maxRepInit, $pollPorts, $sendStep, $collectScalarOids, $advanceScalarOrFinish, $finishDevice): void {
             $activeCount++;
             $target = self::normalizeTargetIp((string) ($dev['ip'] ?? ''));
             $engKey = $target !== null ? "{$target['ip']}:{$dev['port']}" : "{$dev['ip']}:{$dev['port']}";
@@ -832,6 +836,18 @@ final class AsyncSnmpPoller
                 'req_id' => 0,
                 'deadline' => 0.0,
             ];
+            $portsAttempted = $pollPorts && ($dev['ports_eligible'] ?? true) && $dev['version'] !== 1 && $dev['ports'] !== [];
+            $hasPortsWork = $portsAttempted && $portGroups !== [];
+            $scalarOids = $collectScalarOids($dev);
+            if (! $hasPortsWork && $scalarOids === []) {
+                if ($portsAttempted && $portGroups === []) {
+                    $st['ports_error'] = true;
+                }
+                $activeCount--;
+                $finishDevice($st, true);
+
+                return;
+            }
             if ($target === null) {
                 $activeCount--;
                 $finishDevice($st, false);
@@ -853,13 +869,8 @@ final class AsyncSnmpPoller
                     return;
                 }
             }
-            if ($pollPorts && ($dev['ports_eligible'] ?? true) && $dev['version'] !== 1 && $dev['ports'] !== []) {
-                if ($portGroups === []) {
-                    $st['ports_error'] = true;
-                    $advanceScalarOrFinish($st);
-                } else {
-                    $sendStep($st);
-                }
+            if ($hasPortsWork) {
+                $sendStep($st);
             } else {
                 $advanceScalarOrFinish($st);
             }

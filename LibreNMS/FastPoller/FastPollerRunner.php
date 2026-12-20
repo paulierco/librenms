@@ -38,6 +38,8 @@ final class FastPollerRunner
             'prev_port_counters' => [],
             'held_lease_groups' => null,
             'held_lease_cfg' => null,
+            'held_lease_redis_fence' => 0,
+            'durable_fence_epoch' => 0,
             'interval_secs' => max(5, (int) $cfg->get('polling', 'snmp_interval_secs', 60)),
             'lease_token' => $leaseToken,
             'hot_path' => new HotPathEngine(),
@@ -56,6 +58,8 @@ final class FastPollerRunner
         $ops = [
             'reload_config' => $reloadConfigCallback,
             'can_write' => $canWriteCallback,
+            'allocate_fence' => $db->allocateDurableFenceEpoch(...),
+            'verify_fences' => $db->verifyDeviceFences(...),
             'load_inventory' => $db->loadInventory(...),
             'poll_all' => $poller->pollAll(...),
             'flush_db' => $db->flushBatchedUpdates(...),
@@ -68,6 +72,8 @@ final class FastPollerRunner
                 Sinks::releaseGroupLease($state['held_lease_cfg'], $state['held_lease_groups'], (string) $state['lease_token']);
                 $state['held_lease_cfg'] = null;
                 $state['held_lease_groups'] = null;
+                $state['held_lease_redis_fence'] = 0;
+                $state['durable_fence_epoch'] = 0;
             }
         };
 
@@ -112,7 +118,7 @@ final class FastPollerRunner
      *
      * @param  array<string, mixed>  $state
      * @param  array<string, mixed>  $ops
-     * @return array{ok:bool, lease_status:string, fence_epoch:int, snmp_packets:int, db_written:int, rrd_written:int, redis_written:int, tsdb_written:int}
+     * @return array{ok:bool, lease_status:string, fence_epoch:int, snmp_packets:int, db_written:int, sql_rejected:int, rrd_written:int, redis_written:int, tsdb_written:int}
      */
     public static function executeCycle(Config $cfg, array &$state, array $ops = []): array
     {
@@ -134,6 +140,8 @@ final class FastPollerRunner
                 Sinks::releaseGroupLease($state['held_lease_cfg'], $state['held_lease_groups'], $leaseToken);
                 $state['held_lease_cfg'] = null;
                 $state['held_lease_groups'] = null;
+                $state['held_lease_redis_fence'] = 0;
+                $state['durable_fence_epoch'] = 0;
             }
         };
 
@@ -157,6 +165,7 @@ final class FastPollerRunner
                     'fence_epoch' => 0,
                     'snmp_packets' => 0,
                     'db_written' => 0,
+                    'sql_rejected' => 0,
                     'rrd_written' => 0,
                     'redis_written' => 0,
                     'tsdb_written' => 0,
@@ -195,7 +204,36 @@ final class FastPollerRunner
         $effectiveDryRun = $dryRun;
         $leaseStatus = 'uncoordinated';
         $fenceEpoch = 0;
-        $leaseHeld = false;
+        $leaseGuard = new class
+        {
+            public bool $held = false;
+            public bool $lost = false;
+            public float $lastRenewed = 0.0;
+        };
+        $leaseGuard->lastRenewed = microtime(true);
+
+        $verifyLease = static function () use ($cycleCfg, $pollerGroups, $leaseToken, $leaseTtl, $leaseGuard, &$state): bool {
+            if (! $leaseGuard->held) {
+                return true;
+            }
+            if ($leaseGuard->lost) {
+                return false;
+            }
+            $renew = Sinks::acquireGroupLeaseDetailed($cycleCfg, $pollerGroups, $leaseToken, $leaseTtl, true);
+            if ($renew['status'] !== Sinks::LEASE_ACQUIRED) {
+                $leaseGuard->lost = true;
+                $state['held_lease_cfg'] = null;
+                $state['held_lease_groups'] = null;
+                $state['held_lease_redis_fence'] = 0;
+                $state['durable_fence_epoch'] = 0;
+                fwrite(STDERR, "WARN fast-poller lost group lease mid-cycle; aborting remaining persistence\n");
+
+                return false;
+            }
+            $leaseGuard->lastRenewed = microtime(true);
+
+            return true;
+        };
 
         if ($dryRun) {
             $leaseStatus = 'dry_run';
@@ -210,6 +248,7 @@ final class FastPollerRunner
                 'fence_epoch' => 0,
                 'snmp_packets' => 0,
                 'db_written' => 0,
+                'sql_rejected' => 0,
                 'rrd_written' => 0,
                 'redis_written' => 0,
                 'tsdb_written' => 0,
@@ -226,6 +265,7 @@ final class FastPollerRunner
                     'fence_epoch' => 0,
                     'snmp_packets' => 0,
                     'db_written' => 0,
+                    'sql_rejected' => 0,
                     'rrd_written' => 0,
                     'redis_written' => 0,
                     'tsdb_written' => 0,
@@ -233,11 +273,32 @@ final class FastPollerRunner
             }
             $leaseStatus = 'uncoordinated';
         } else {
-            $leaseRes = Sinks::acquireGroupLeaseDetailed($cycleCfg, $pollerGroups, $leaseToken, $leaseTtl, false);
+            $prevRedisFence = (int) ($state['held_lease_redis_fence'] ?? 0);
+            $prevDurableFence = (int) ($state['durable_fence_epoch'] ?? 0);
+            $hadLeaseForScope = is_array($state['held_lease_groups'] ?? null)
+                && $state['held_lease_groups'] === $pollerGroups
+                && $prevRedisFence > 0
+                && $prevDurableFence > 0;
+
+            $isFreshAcquisition = true;
+            if ($hadLeaseForScope) {
+                // Attempt renew-only first so Redis restarts/expiries are always detected as fresh acquisitions
+                $leaseRes = Sinks::acquireGroupLeaseDetailed($cycleCfg, $pollerGroups, $leaseToken, $leaseTtl, true);
+                if ($leaseRes['status'] === Sinks::LEASE_ACQUIRED && $leaseRes['fence'] === $prevRedisFence) {
+                    $isFreshAcquisition = false;
+                } elseif ($leaseRes['status'] === Sinks::LEASE_CONTENDED) {
+                    $leaseRes = Sinks::acquireGroupLeaseDetailed($cycleCfg, $pollerGroups, $leaseToken, $leaseTtl, false);
+                }
+            } else {
+                $leaseRes = Sinks::acquireGroupLeaseDetailed($cycleCfg, $pollerGroups, $leaseToken, $leaseTtl, false);
+            }
+
             if ($leaseRes['status'] === Sinks::LEASE_CONTENDED) {
                 $leaseStatus = 'standby';
                 $state['held_lease_cfg'] = null;
                 $state['held_lease_groups'] = null;
+                $state['held_lease_redis_fence'] = 0;
+                $state['durable_fence_epoch'] = 0;
                 fwrite(STDERR, "INFO another fast-poller instance owns an overlapping group lease; standing by (skipping SNMP collection)\n");
                 self::logCycleSummary($leaseStatus, [], 0, 0, 0, 0, 0, (int) round((microtime(true) - $t0) * 1000));
 
@@ -247,6 +308,7 @@ final class FastPollerRunner
                     'fence_epoch' => 0,
                     'snmp_packets' => 0,
                     'db_written' => 0,
+                    'sql_rejected' => 0,
                     'rrd_written' => 0,
                     'redis_written' => 0,
                     'tsdb_written' => 0,
@@ -256,6 +318,8 @@ final class FastPollerRunner
                 $leaseStatus = 'error';
                 $state['held_lease_cfg'] = null;
                 $state['held_lease_groups'] = null;
+                $state['held_lease_redis_fence'] = 0;
+                $state['durable_fence_epoch'] = 0;
                 fwrite(STDERR, "ERROR fast-poller Redis lease acquisition failed; skipping SNMP collection and writes\n");
                 self::logCycleSummary($leaseStatus, [], 0, 0, 0, 0, 0, (int) round((microtime(true) - $t0) * 1000));
 
@@ -265,45 +329,59 @@ final class FastPollerRunner
                     'fence_epoch' => 0,
                     'snmp_packets' => 0,
                     'db_written' => 0,
+                    'sql_rejected' => 0,
                     'rrd_written' => 0,
                     'redis_written' => 0,
                     'tsdb_written' => 0,
                 ];
             }
+
             $leaseStatus = 'acquired';
-            $fenceEpoch = $leaseRes['fence'];
-            $leaseHeld = true;
-            $state['held_lease_cfg'] = $cycleCfg;
-            $state['held_lease_groups'] = $pollerGroups;
-        }
-
-        $leaseGuard = new class
-        {
-            public bool $lost = false;
-            public float $lastRenewed = 0.0;
-        };
-        $leaseGuard->lastRenewed = microtime(true);
-
-        $verifyLease = static function () use ($cycleCfg, $pollerGroups, $leaseToken, $leaseTtl, $leaseHeld, $leaseGuard, &$state): bool {
-            if (! $leaseHeld) {
-                return true;
-            }
-            if ($leaseGuard->lost) {
-                return false;
-            }
-            $renew = Sinks::acquireGroupLeaseDetailed($cycleCfg, $pollerGroups, $leaseToken, $leaseTtl, true);
-            if ($renew['status'] !== Sinks::LEASE_ACQUIRED) {
-                $leaseGuard->lost = true;
-                $state['held_lease_cfg'] = null;
-                $state['held_lease_groups'] = null;
-                fwrite(STDERR, "WARN fast-poller lost group lease mid-cycle; aborting remaining persistence\n");
-
-                return false;
-            }
+            $leaseGuard->held = true;
             $leaseGuard->lastRenewed = microtime(true);
 
-            return true;
-        };
+            if ($isFreshAcquisition) {
+                $allocateFence = $ops['allocate_fence'] ?? null;
+                if (is_callable($allocateFence)) {
+                    try {
+                        $allocated = (int) $allocateFence($pollerGroups, $verifyLease);
+                        $fenceEpoch = $allocated > 0 ? $allocated : $leaseRes['fence'];
+                    } catch (\Throwable $throwable) {
+                        $errStatus = $leaseGuard->lost ? 'lease_lost' : 'error';
+                        if (! $leaseGuard->lost) {
+                            Sinks::releaseGroupLease($cycleCfg, $pollerGroups, $leaseToken);
+                        }
+                        $state['held_lease_cfg'] = null;
+                        $state['held_lease_groups'] = null;
+                        $state['held_lease_redis_fence'] = 0;
+                        $state['durable_fence_epoch'] = 0;
+                        fwrite(STDERR, 'ERROR fast-poller durable fence epoch allocation failed: ' . $throwable->getMessage() . "\n");
+                        self::logCycleSummary($errStatus, [], 0, 0, 0, 0, 0, (int) round((microtime(true) - $t0) * 1000));
+
+                        return [
+                            'ok' => false,
+                            'lease_status' => $errStatus,
+                            'fence_epoch' => 0,
+                            'snmp_packets' => 0,
+                            'db_written' => 0,
+                            'sql_rejected' => 0,
+                            'rrd_written' => 0,
+                            'redis_written' => 0,
+                            'tsdb_written' => 0,
+                        ];
+                    }
+                } else {
+                    $fenceEpoch = $leaseRes['fence'];
+                }
+            } else {
+                $fenceEpoch = $prevDurableFence;
+            }
+
+            $state['held_lease_cfg'] = $cycleCfg;
+            $state['held_lease_groups'] = $pollerGroups;
+            $state['held_lease_redis_fence'] = $leaseRes['fence'];
+            $state['durable_fence_epoch'] = $fenceEpoch;
+        }
 
         $loadInventory = $ops['load_inventory'] ?? null;
         if (! is_callable($loadInventory)) {
@@ -322,6 +400,7 @@ final class FastPollerRunner
                 'fence_epoch' => $fenceEpoch,
                 'snmp_packets' => 0,
                 'db_written' => 0,
+                'sql_rejected' => 0,
                 'rrd_written' => 0,
                 'redis_written' => 0,
                 'tsdb_written' => 0,
@@ -359,11 +438,11 @@ final class FastPollerRunner
             ? $ops['should_stop']
             : static fn (): bool => ! self::$running;
         $renewInterval = (float) max(10, intdiv($leaseTtl, 3));
-        $pollStop = static function () use ($baseStop, $leaseHeld, $leaseGuard, $renewInterval, $verifyLease): bool {
+        $pollStop = static function () use ($baseStop, $leaseGuard, $renewInterval, $verifyLease): bool {
             if ($baseStop()) {
                 return true;
             }
-            if ($leaseHeld && (microtime(true) - $leaseGuard->lastRenewed) >= $renewInterval) {
+            if ($leaseGuard->held && (microtime(true) - $leaseGuard->lastRenewed) >= $renewInterval) {
                 return ! $verifyLease();
             }
 
@@ -383,6 +462,8 @@ final class FastPollerRunner
         $tsdbWritten = 0;
         $rrdOk = true;
         $rrdFailedModules = [];
+        /** @var array<string, string> $sqlRejectedModules */
+        $sqlRejectedModules = [];
         $tsdbOk = true;
         $dbOk = true;
         $redisWriteOk = true;
@@ -399,6 +480,15 @@ final class FastPollerRunner
         $invalidateRedis = is_callable($ops['invalidate_redis'] ?? null)
             ? $ops['invalidate_redis']
             : Sinks::invalidateRedis(...);
+
+        $flagMap = [
+            'ports' => 'ports_ok',
+            'processors' => 'procs_ok',
+            'mempools' => 'mems_ok',
+            'sensors' => 'sensors_ok',
+            'storage' => 'storage_ok',
+            'bgp-peers' => 'bgp_ok',
+        ];
 
         if (! $effectiveDryRun && ! $leaseGuard->lost) {
             // Checkpoint before time-series writes: verify lease ownership is still intact
@@ -434,14 +524,6 @@ final class FastPollerRunner
             $redisStates = is_array($res['redis_states'] ?? null) ? $res['redis_states'] : [];
             $failedPortDevices = [];
             if ($rrdFailedModules !== []) {
-                $flagMap = [
-                    'ports' => 'ports_ok',
-                    'processors' => 'procs_ok',
-                    'mempools' => 'mems_ok',
-                    'sensors' => 'sensors_ok',
-                    'storage' => 'storage_ok',
-                    'bgp-peers' => 'bgp_ok',
-                ];
                 foreach ($redisStates as &$st) {
                     $did = $st['device_id'];
                     foreach ($flagMap as $mod => $flag) {
@@ -456,7 +538,7 @@ final class FastPollerRunner
                 unset($st);
             }
 
-            // 2. Checkpoint before SQL writes: renew lease and reject older generations/samples inside each SQL transaction
+            // 2. Checkpoint before SQL writes: renew lease and reject older generations/samples/moved devices inside each SQL transaction
             if (! $leaseGuard->lost && $writeBack && $hasTimeSeriesSink && $rrdOk && $tsdbOk && $verifyLease()) {
                 try {
                     $filterMod = static function (array $rows, string $mod) use ($rrdFailedModules): array {
@@ -470,22 +552,53 @@ final class FastPollerRunner
                         ));
                     };
 
+                    $recordSqlRejection = static function (int $did, string $mod, string $reason = 'fence') use (&$sqlRejectedModules): void {
+                        if ($did <= 0 || $mod === '') {
+                            return;
+                        }
+                        $key = "{$did}:{$mod}";
+                        // Preserve 'ownership' so a moved/superseded worker never invalidates another owner's Redis key
+                        if (($sqlRejectedModules[$key] ?? null) !== 'ownership') {
+                            $sqlRejectedModules[$key] = $reason;
+                        }
+                    };
+
                     $cycleTs = (int) ($res['ts'] ?? time());
+                    $leasedGroupsArg = $leaseGuard->held ? $pollerGroups : null;
+
+                    $portUpdatesFiltered = $filterMod($res['port_updates'] ?? [], 'ports');
+                    $procUpdatesFiltered = $filterMod($res['proc_updates'] ?? [], 'processors');
+                    $memUpdatesFiltered = $filterMod($res['mem_updates'] ?? [], 'mempools');
+                    $sensorUpdatesFiltered = $filterMod($res['sensor_updates'] ?? [], 'sensors');
+                    $storageUpdatesFiltered = $filterMod($res['storage_updates'] ?? [], 'storage');
+                    $bgpUpdatesFiltered = $filterMod($res['bgp_updates'] ?? [], 'bgp-peers');
+
                     $flushDb = $ops['flush_db'] ?? null;
                     if (is_callable($flushDb)) {
-                        $dbWritten = (int) $flushDb(
-                            $filterMod($res['port_updates'] ?? [], 'ports'),
-                            $filterMod($res['proc_updates'] ?? [], 'processors'),
-                            $filterMod($res['mem_updates'] ?? [], 'mempools'),
+                        $flushRes = $flushDb(
+                            $portUpdatesFiltered,
+                            $procUpdatesFiltered,
+                            $memUpdatesFiltered,
                             $batchSize,
-                            $filterMod($res['sensor_updates'] ?? [], 'sensors'),
+                            $sensorUpdatesFiltered,
                             $emitEventlog,
-                            $filterMod($res['storage_updates'] ?? [], 'storage'),
-                            $filterMod($res['bgp_updates'] ?? [], 'bgp-peers'),
+                            $storageUpdatesFiltered,
+                            $bgpUpdatesFiltered,
                             $fenceEpoch,
                             $cycleTs,
-                            $leaseHeld ? $verifyLease : null,
+                            $leaseGuard->held ? $verifyLease : null,
+                            $leasedGroupsArg,
+                            $recordSqlRejection,
                         );
+                        if (is_array($flushRes)) {
+                            $dbWritten = (int) ($flushRes['written'] ?? 0);
+                            foreach ($flushRes['rejected_modules'] ?? [] as $k => $reason) {
+                                [$dStr, $mStr] = array_pad(explode(':', (string) $k, 2), 2, '');
+                                $recordSqlRejection((int) $dStr, $mStr, is_string($reason) ? $reason : 'fence');
+                            }
+                        } else {
+                            $dbWritten = (int) $flushRes;
+                        }
                     }
 
                     // Only check rate flush window once we actually have previous baselines; defer advancing until flush succeeds
@@ -502,7 +615,8 @@ final class FastPollerRunner
 
                     foreach ($res['port_counters'] ?? [] as $cur) {
                         $pid = $cur['port_id'];
-                        if (isset($cur['device_id']) && isset($failedPortDevices[$cur['device_id']])) {
+                        $curDid = (int) ($cur['device_id'] ?? 0);
+                        if ($curDid > 0 && (isset($failedPortDevices[$curDid]) || isset($sqlRejectedModules["{$curDid}:ports"]))) {
                             continue;
                         }
                         $prev = $prevPortCounters[$pid] ?? null;
@@ -541,7 +655,9 @@ final class FastPollerRunner
                             }
                             if ($doRateFlush && $inRate !== null && $outRate !== null) {
                                 $rateUpdates[] = [
+                                    'device_id' => $curDid,
                                     'port_id' => $pid,
+                                    'sample_ts' => (int) $cur['ts'],
                                     'in_oct_rate' => $inRate,
                                     'out_oct_rate' => $outRate,
                                     'in_pkt_rate' => $inPktBits === $prevInPktBits
@@ -559,8 +675,89 @@ final class FastPollerRunner
                     }
                     $flushRates = $ops['flush_rates'] ?? null;
                     if ($rateUpdates !== [] && is_callable($flushRates)) {
-                        $dbWritten += (int) $flushRates($rateUpdates, $batchSize, $fenceEpoch, $cycleTs, $leaseHeld ? $verifyLease : null);
+                        $rateRes = $flushRates(
+                            $rateUpdates,
+                            $batchSize,
+                            $fenceEpoch,
+                            $cycleTs,
+                            $leaseGuard->held ? $verifyLease : null,
+                            $leasedGroupsArg,
+                            $recordSqlRejection,
+                        );
+                        if (is_array($rateRes)) {
+                            $dbWritten += (int) ($rateRes['written'] ?? 0);
+                            foreach ($rateRes['rejected_modules'] ?? [] as $k => $reason) {
+                                [$dStr, $mStr] = array_pad(explode(':', (string) $k, 2), 2, '');
+                                $recordSqlRejection((int) $dStr, $mStr, is_string($reason) ? $reason : 'fence');
+                            }
+                        } else {
+                            $dbWritten += (int) $rateRes;
+                        }
                     }
+
+                    // Verify ownership/fence for unchanged polled devices (e.g. unchanged port metadata) without extra SQL writes
+                    $verifyFences = $ops['verify_fences'] ?? null;
+                    if (is_callable($verifyFences) && $redisStates !== []) {
+                        $checkedDevices = [];
+                        foreach ([$portUpdatesFiltered, $procUpdatesFiltered, $memUpdatesFiltered, $sensorUpdatesFiltered, $storageUpdatesFiltered, $bgpUpdatesFiltered, $rateUpdates] as $rows) {
+                            foreach ($rows as $row) {
+                                $rDid = (int) ($row['device_id'] ?? 0);
+                                if ($rDid > 0) {
+                                    $checkedDevices[$rDid] = true;
+                                }
+                            }
+                        }
+                        /** @var array<int, int> $unchangedToVerify */
+                        $unchangedToVerify = [];
+                        foreach ($redisStates as $st) {
+                            $did = (int) ($st['device_id'] ?? 0);
+                            if ($did <= 0 || isset($checkedDevices[$did])) {
+                                continue;
+                            }
+                            $hasOk = false;
+                            foreach ($flagMap as $flag) {
+                                if (($st[$flag] ?? null) === true) {
+                                    $hasOk = true;
+                                    break;
+                                }
+                            }
+                            if ($hasOk) {
+                                $unchangedToVerify[$did] = max($unchangedToVerify[$did] ?? 0, (int) ($st['ts'] ?? $cycleTs));
+                            }
+                        }
+                        if ($unchangedToVerify !== []) {
+                            $vfRes = $verifyFences($unchangedToVerify, $fenceEpoch, $leasedGroupsArg, $leaseGuard->held ? $verifyLease : null);
+                            foreach ($vfRes['rejected'] ?? [] as $rDid => $reason) {
+                                $rDidInt = (int) $rDid;
+                                foreach ($redisStates as $st) {
+                                    if ((int) ($st['device_id'] ?? 0) !== $rDidInt) {
+                                        continue;
+                                    }
+                                    foreach ($flagMap as $mod => $flag) {
+                                        if (($st[$flag] ?? null) === true) {
+                                            $recordSqlRejection($rDidInt, $mod, is_string($reason) ? $reason : 'fence');
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Drop counter baselines for ports whose device had its ports SQL write rejected
+                    if ($sqlRejectedModules !== []) {
+                        foreach ($res['port_counters'] ?? [] as $cur) {
+                            $curDid = (int) ($cur['device_id'] ?? 0);
+                            $pid = $cur['port_id'];
+                            if ($curDid > 0 && isset($sqlRejectedModules["{$curDid}:ports"])) {
+                                if (isset($prevPortCounters[$pid])) {
+                                    $nextPortCounters[$pid] = $prevPortCounters[$pid];
+                                } else {
+                                    unset($nextPortCounters[$pid]);
+                                }
+                            }
+                        }
+                    }
+
                     // Commit baselines and flush timestamp ONLY after SQL writes succeed
                     $prevPortCounters = $nextPortCounters;
                     $state['prev_port_counters'] = $prevPortCounters;
@@ -571,11 +768,12 @@ final class FastPollerRunner
                     // Change-only port_activity tracking (zero steady-state SQL writes)
                     $activityObs = [];
                     foreach ($res['port_counters'] ?? [] as $pc) {
-                        if (isset($pc['port_id'], $pc['device_id']) && ! isset($failedPortDevices[$pc['device_id']])) {
+                        $pcDid = (int) ($pc['device_id'] ?? 0);
+                        if (isset($pc['port_id']) && $pcDid > 0 && ! isset($failedPortDevices[$pcDid]) && ! isset($sqlRejectedModules["{$pcDid}:ports"])) {
                             $pid = (int) $pc['port_id'];
                             $activityObs[] = [
                                 'port_id' => $pid,
-                                'device_id' => (int) $pc['device_id'],
+                                'device_id' => $pcDid,
                                 'oper_status' => (string) ($pc['oper_status'] ?? 'unknown'),
                                 'has_traffic' => isset($trafficPids[$pid]),
                             ];
@@ -597,6 +795,22 @@ final class FastPollerRunner
                 }
             }
 
+            // Suppress Redis success markers for any device:module rejected by SQL fencing/ownership/poll_time
+            if ($sqlRejectedModules !== []) {
+                foreach ($redisStates as &$st) {
+                    $did = $st['device_id'];
+                    foreach ($flagMap as $mod => $flag) {
+                        $rejKey = "{$did}:{$mod}";
+                        if (isset($sqlRejectedModules[$rejKey])) {
+                            // Ownership rejection (moved group or superseded worker): suppress without touching another owner's key.
+                            // Same-owner SQL rejection: invalidate via timestamp-guarded LUA_DEL_IF_NOT_NEWER so standard PHP resumes.
+                            $st[$flag] = $sqlRejectedModules[$rejKey] === 'ownership' ? null : false;
+                        }
+                    }
+                }
+                unset($st);
+            }
+
             // 3. Publish Redis skip markers ONLY while lease is still held AND all configured sinks succeeded.
             // Never invalidate another active owner's Redis markers after losing the lease.
             if (! $leaseGuard->lost) {
@@ -615,6 +829,7 @@ final class FastPollerRunner
             }
         }
 
+        $sqlRejectedCount = count($sqlRejectedModules);
         $finalLeaseStatus = $leaseGuard->lost ? 'lease_lost' : $leaseStatus;
         $cycleOk = self::evaluateCycleSuccess(
             pollResult: $res,
@@ -627,11 +842,12 @@ final class FastPollerRunner
             rrdFailedModules: $rrdFailedModules,
             redisWriteOk: $redisWriteOk,
             leaseStatus: $finalLeaseStatus,
+            sqlRejectedCount: $sqlRejectedCount,
         );
 
         $elapsedMs = (int) round((microtime(true) - $t0) * 1000);
         $invMs = (int) round(($tInv - $t0) * 1000);
-        self::logCycleSummary($finalLeaseStatus, $res, $dbWritten, $redisWritten, $rrdWritten, $tsdbWritten, $invMs, $elapsedMs);
+        self::logCycleSummary($finalLeaseStatus, $res, $dbWritten, $redisWritten, $rrdWritten, $tsdbWritten, $invMs, $elapsedMs, $sqlRejectedCount);
 
         return [
             'ok' => $cycleOk,
@@ -639,6 +855,7 @@ final class FastPollerRunner
             'fence_epoch' => $fenceEpoch,
             'snmp_packets' => (int) ($res['snmp_packets'] ?? 0),
             'db_written' => $dbWritten,
+            'sql_rejected' => $sqlRejectedCount,
             'rrd_written' => $rrdWritten,
             'redis_written' => $redisWritten,
             'tsdb_written' => $tsdbWritten,
@@ -657,10 +874,11 @@ final class FastPollerRunner
         int $tsdbWritten,
         int $invMs,
         int $elapsedMs,
+        int $sqlRejected = 0,
     ): void {
         fprintf(
             STDERR,
-            "INFO completed PHP-8.5-async SNMP cycle lease_status=%s ok_devices=%d partial_devices=%d err_devices=%d skipped_devices=%d ports=%d cpus=%d mems=%d sensors=%d storages=%d bgp=%d snmp_packets=%d snmp_retries=%d db_written=%d redis_written=%d rrd_written=%d tsdb_written=%d inv_ms=%d elapsed_ms=%d\n",
+            "INFO completed PHP-8.5-async SNMP cycle lease_status=%s ok_devices=%d partial_devices=%d err_devices=%d skipped_devices=%d ports=%d cpus=%d mems=%d sensors=%d storages=%d bgp=%d snmp_packets=%d snmp_retries=%d db_written=%d sql_rejected=%d redis_written=%d rrd_written=%d tsdb_written=%d inv_ms=%d elapsed_ms=%d\n",
             $leaseStatus,
             (int) ($res['ok_devices'] ?? 0),
             (int) ($res['partial_devices'] ?? 0),
@@ -675,6 +893,7 @@ final class FastPollerRunner
             (int) ($res['snmp_packets'] ?? 0),
             (int) ($res['snmp_retries'] ?? 0),
             $dbWritten,
+            $sqlRejected,
             $redisWritten,
             $rrdWritten,
             $tsdbWritten,
@@ -689,7 +908,7 @@ final class FastPollerRunner
      * Distinguishes standby/disabled cycles from coordination errors (`error`, `lease_lost`, `config_error`),
      * empty inventory (`attempted_devices === 0`, healthy no-op) from total SNMP outages
      * (`attempted_devices > 0 && succeeded_modules === 0`, failure), and enforces sink write health
-     * when not running in dry-run mode.
+     * and zero SQL fence/freshness rejections when not running in dry-run mode.
      *
      * @param  array<string, mixed>  $pollResult
      * @param  array<string, true>  $rrdFailedModules
@@ -705,6 +924,7 @@ final class FastPollerRunner
         array $rrdFailedModules,
         bool $redisWriteOk,
         string $leaseStatus = 'acquired',
+        int $sqlRejectedCount = 0,
     ): bool {
         if (in_array($leaseStatus, ['error', 'lease_lost', 'config_error'], true)) {
             return false;
@@ -724,7 +944,7 @@ final class FastPollerRunner
             return true;
         }
 
-        if (! $rrdOk || ! $tsdbOk || ! $dbOk || ! $redisWriteOk || $rrdFailedModules !== []) {
+        if (! $rrdOk || ! $tsdbOk || ! $dbOk || ! $redisWriteOk || $rrdFailedModules !== [] || $sqlRejectedCount > 0) {
             return false;
         }
 

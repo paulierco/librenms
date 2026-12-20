@@ -1888,11 +1888,22 @@ PHP;
         $this->assertSame(0, $resDry['rrd_written']);
         $this->assertSame(0, $resDry['redis_written']);
 
-        // 4. evaluateCycleSuccess rejects error/lease_lost/config_error explicitly
+        // 4. evaluateCycleSuccess rejects error/lease_lost/config_error and any SQL fence/freshness rejections explicitly
         $okPoll = ['attempted_devices' => 1, 'succeeded_modules' => 1];
         $this->assertFalse(FastPollerRunner::evaluateCycleSuccess($okPoll, false, true, true, true, true, true, [], true, 'error'));
         $this->assertFalse(FastPollerRunner::evaluateCycleSuccess($okPoll, false, true, true, true, true, true, [], true, 'lease_lost'));
         $this->assertFalse(FastPollerRunner::evaluateCycleSuccess($okPoll, false, true, true, true, true, true, [], true, 'config_error'));
+        $this->assertFalse(FastPollerRunner::evaluateCycleSuccess($okPoll, false, true, true, true, true, true, [], true, 'acquired', 1));
+
+        // 5. In-memory lease helper faithfully drops __fence on whole-hash PEXPIRE (matching real Redis)
+        $expStore = [];
+        $l1 = Sinks::evaluateGroupLeaseInMemory($expStore, [1], 'tokA', 120_000, 0);
+        $this->assertSame(1, $l1['fence']);
+        $l2 = Sinks::evaluateGroupLeaseInMemory($expStore, [1], 'tokB', 120_000, 121_000);
+        $this->assertSame(2, $l2['fence']);
+        Sinks::releaseGroupLeaseInMemory($expStore, 'tokB');
+        $l3 = Sinks::evaluateGroupLeaseInMemory($expStore, [1], 'tokC', 120_000, 302_000);
+        $this->assertSame(1, $l3['fence']);
     }
 
     public function testFormatPortSamplesIgnoresRfc2863IfSpeedOverflowSentinel(): void

@@ -914,10 +914,15 @@ LUA;
         $isAll = $sorted === [];
         $reqFields = $isAll ? ['all'] : array_map(static fn (int $g): string => "g:{$g}", $sorted);
 
+        if (isset($store['__hash_exp']) && (int) $store['__hash_exp'] <= $nowMs) {
+            $store = [];
+        }
+
         $active = [];
         $activeEpoch = [];
+        $maxExp = 0;
         foreach ($store as $f => $v) {
-            if ($f === '__fence') {
+            if ($f === '__fence' || $f === '__hash_exp') {
                 continue;
             }
             $parts = explode('|', $v);
@@ -934,6 +939,9 @@ LUA;
             }
             $active[$f] = $owner;
             $activeEpoch[$f] = $ep;
+            if ($exp > $maxExp) {
+                $maxExp = $exp;
+            }
         }
 
         if ($isAll) {
@@ -985,12 +993,14 @@ LUA;
         foreach ($reqFields as $f) {
             $store[$f] = $newVal;
         }
+        $hashTtlMs = max($ttlMs, $maxExp - $nowMs) + 60_000;
+        $store['__hash_exp'] = (string) ($nowMs + $hashTtlMs);
 
         return ['status' => self::LEASE_ACQUIRED, 'fence' => $epoch];
     }
 
     /**
-     * Release all lease fields owned by `$token` in the in-memory hash while preserving `__fence`.
+     * Release all lease fields owned by `$token` in the in-memory hash while preserving `__fence` and `__hash_exp`.
      *
      * @param  array<string, string>  $store
      */
@@ -999,7 +1009,7 @@ LUA;
         $safeToken = str_replace('|', '_', $token);
         $released = 0;
         foreach ($store as $f => $v) {
-            if ($f === '__fence') {
+            if ($f === '__fence' || $f === '__hash_exp') {
                 continue;
             }
             $sep = strpos($v, '|');
@@ -1097,8 +1107,9 @@ LUA;
             if (class_exists(\Illuminate\Support\Facades\Redis::class)) {
                 $client = \Illuminate\Support\Facades\Redis::connection()->client();
                 if (is_object($client) && method_exists($client, 'executeRaw')) {
-                    $res = $client->executeRaw(array_merge(['EVAL', self::LUA_LEASE_ACQUIRE, '1', $leaseKey], $args));
-                    if ($res === false || ! is_numeric($res)) {
+                    $rawError = false;
+                    $res = $client->executeRaw(array_merge(['EVAL', self::LUA_LEASE_ACQUIRE, '1', $leaseKey], $args), $rawError);
+                    if ($rawError === true || $res === false || ! is_numeric($res)) {
                         return ['status' => self::LEASE_ERROR, 'fence' => 0];
                     }
                     $epoch = (int) $res;

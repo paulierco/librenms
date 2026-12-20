@@ -1163,82 +1163,327 @@ final class Db
     }
 
     /**
-     * Enforce monotonic per-device `(fenceEpoch, sampleTs)` ordering inside an active SQL transaction
-     * using `devices_attribs` (`attrib_type = 'fast_poller_fence'`). Returns the map of accepted `device_id => true`
-     * and advances their persisted fence rows before commit so a stalled older writer cannot overwrite newer state.
+     * Allocate a durable monotonic fencing generation in MariaDB (`devices_attribs` with `device_id = 0`)
+     * that survives Redis lease hash expiration and Redis data loss.
+     *
+     * Records both a global monotonic sequence (`fast_poller_epoch_seq`) and per-scope minimum allowed epochs
+     * (`fast_poller_scope_epoch:all` or `fast_poller_scope_epoch:g:<id>`), and optionally verifies Redis lease
+     * ownership inside the transaction right before commit so a lost lease rolls back cleanly.
+     *
+     * @param  list<int>  $pollerGroups  Empty array = all-groups scope; non-empty = specific poller group IDs
+     * @param  (callable(): bool)|null  $verifyLease
+     */
+    public function allocateDurableFenceEpoch(array $pollerGroups = [], ?callable $verifyLease = null): int
+    {
+        if (! $this->hasDevicesAttribsTable) {
+            return 0;
+        }
+
+        $sortedGroups = array_values(array_unique(array_map(intval(...), $pollerGroups)));
+        sort($sortedGroups, SORT_NUMERIC);
+
+        return $this->withRetry(fn (): int => $this->runInTransaction(function () use ($sortedGroups, $verifyLease): int {
+            // Lock all device_id=0 fence-epoch metadata rows in deterministic attrib_id order to prevent deadlocks
+            $sel = $this->pdo->prepare(
+                "SELECT attrib_id, attrib_type, attrib_value FROM devices_attribs "
+                . "WHERE device_id = 0 AND (attrib_type = 'fast_poller_epoch_seq' OR attrib_type LIKE 'fast_poller_scope_epoch:%') "
+                . 'ORDER BY attrib_id ASC FOR UPDATE'
+            );
+            $sel->execute();
+
+            /** @var array<string, array{primary_id:int, extra_ids:list<int>, val:int}> $meta */
+            $meta = [];
+            while ($row = $sel->fetch()) {
+                $type = (string) ($row['attrib_type'] ?? '');
+                $aid = (int) $row['attrib_id'];
+                $val = (int) ($row['attrib_value'] ?? 0);
+                if (! isset($meta[$type])) {
+                    $meta[$type] = ['primary_id' => $aid, 'extra_ids' => [], 'val' => $val];
+                } else {
+                    $meta[$type]['extra_ids'][] = $aid;
+                    if ($val > $meta[$type]['val']) {
+                        $meta[$type]['val'] = $val;
+                    }
+                }
+            }
+
+            $maxExisting = max(
+                $meta['fast_poller_epoch_seq']['val'] ?? 0,
+                $meta['fast_poller_scope_epoch:all']['val'] ?? 0,
+            );
+
+            if ($sortedGroups === []) {
+                foreach ($meta as $type => $info) {
+                    if (str_starts_with($type, 'fast_poller_scope_epoch:')) {
+                        $maxExisting = max($maxExisting, $info['val']);
+                    }
+                }
+                $maxDevStmt = $this->pdo->query(
+                    "SELECT MAX(CAST(SUBSTRING_INDEX(attrib_value, ':', 1) AS UNSIGNED)) "
+                    . "FROM devices_attribs WHERE attrib_type = 'fast_poller_fence'"
+                );
+                if ($maxDevStmt instanceof \PDOStatement) {
+                    $maxExisting = max($maxExisting, (int) ($maxDevStmt->fetchColumn() ?: 0));
+                }
+                $targetKeys = ['fast_poller_epoch_seq', 'fast_poller_scope_epoch:all'];
+            } else {
+                $targetKeys = ['fast_poller_epoch_seq'];
+                foreach ($sortedGroups as $g) {
+                    $k = "fast_poller_scope_epoch:g:{$g}";
+                    $targetKeys[] = $k;
+                    $maxExisting = max($maxExisting, $meta[$k]['val'] ?? 0);
+                }
+                $inPh = implode(',', array_fill(0, count($sortedGroups), '?'));
+                $maxDevStmt = $this->pdo->prepare(
+                    "SELECT MAX(CAST(SUBSTRING_INDEX(da.attrib_value, ':', 1) AS UNSIGNED)) "
+                    . 'FROM devices_attribs da INNER JOIN devices d ON d.device_id = da.device_id '
+                    . "WHERE da.attrib_type = 'fast_poller_fence' AND d.poller_group IN ({$inPh})"
+                );
+                $maxDevStmt->execute($sortedGroups);
+                $maxExisting = max($maxExisting, (int) ($maxDevStmt->fetchColumn() ?: 0));
+            }
+
+            $newEpoch = $maxExisting + 1;
+            $newEpochStr = (string) $newEpoch;
+            $updStmt = null;
+            $insStmt = null;
+            $delIds = [];
+
+            foreach ($targetKeys as $key) {
+                if (isset($meta[$key])) {
+                    if ($meta[$key]['extra_ids'] !== []) {
+                        array_push($delIds, ...$meta[$key]['extra_ids']);
+                    }
+                    $updStmt ??= $this->pdo->prepare('UPDATE devices_attribs SET attrib_value = ? WHERE attrib_id = ?');
+                    $updStmt->execute([$newEpochStr, $meta[$key]['primary_id']]);
+                } else {
+                    $insStmt ??= $this->pdo->prepare('INSERT INTO devices_attribs (device_id, attrib_type, attrib_value) VALUES (0, ?, ?)');
+                    $insStmt->execute([$key, $newEpochStr]);
+                }
+            }
+
+            if ($delIds !== []) {
+                $delPh = implode(',', array_fill(0, count($delIds), '?'));
+                $delStmt = $this->pdo->prepare("DELETE FROM devices_attribs WHERE attrib_id IN ({$delPh})");
+                $delStmt->execute($delIds);
+            }
+
+            if ($verifyLease !== null && ! $verifyLease()) {
+                throw new \RuntimeException('FastPoller lease lost before durable fence allocation commit');
+            }
+
+            return $newEpoch;
+        }));
+    }
+
+    /**
+     * Read-only transactional fence verification for unchanged polled devices (e.g. unchanged port metadata
+     * under `metadata_changes_only = true`), ensuring active valid owners remain eligible for fresh Redis skip
+     * markers while moved or superseded workers have their markers suppressed without unnecessary SQL writes.
+     *
+     * @param  array<int, int>  $deviceSampleTs  Map of `device_id => sample_ts`
+     * @param  list<int>|null  $leasedGroups
+     * @param  (callable(): bool)|null  $verifyLease
+     * @return array{accepted:array<int, true>, rejected:array<int, 'ownership'|'fence'>}
+     */
+    public function verifyDeviceFences(
+        array $deviceSampleTs,
+        int $fenceEpoch = 0,
+        ?array $leasedGroups = null,
+        ?callable $verifyLease = null,
+    ): array {
+        $deviceIds = array_values(array_filter(array_map(intval(...), array_keys($deviceSampleTs)), static fn (int $d): bool => $d > 0));
+        if ($deviceIds === []) {
+            return ['accepted' => [], 'rejected' => []];
+        }
+
+        return $this->withRetry(fn (): array => $this->runInTransaction(function () use ($deviceIds, $deviceSampleTs, $fenceEpoch, $leasedGroups, $verifyLease): array {
+            $res = $this->filterAndAdvanceFence($deviceIds, $fenceEpoch, $deviceSampleTs, $leasedGroups, false);
+            if ($verifyLease !== null && ! $verifyLease()) {
+                throw new \RuntimeException('FastPoller lease lost before SQL fence verification commit');
+            }
+
+            return $res;
+        }));
+    }
+
+    /**
+     * Enforce device group ownership, durable scope generation, and monotonic per-device `(fenceEpoch, sampleTs)`
+     * ordering inside an active SQL transaction using `devices` and `devices_attribs`.
+     *
+     * Returns both accepted `device_id => true` and rejected `device_id => 'ownership'|'fence'` so callers can
+     * distinguish moved/superseded ownership loss (never clobber another owner's Redis key) from same-owner
+     * rejections (safe timestamp-guarded fallback).
      *
      * @param  list<int>  $deviceIds
-     * @return array<int, true>
+     * @param  int|array<int, int>  $sampleTs  Single timestamp or per-device `device_id => sample_ts` map
+     * @param  list<int>|null  $leasedGroups  `null` = unspecified scope, `[]` = all-groups lease, `[1, 2]` = leased group IDs
+     * @return array{accepted:array<int, true>, rejected:array<int, 'ownership'|'fence'>}
      */
-    private function filterAndAdvanceFence(array $deviceIds, int $fenceEpoch, int $sampleTs): array
-    {
+    private function filterAndAdvanceFence(
+        array $deviceIds,
+        int $fenceEpoch,
+        int|array $sampleTs,
+        ?array $leasedGroups = null,
+        bool $advanceFence = true,
+    ): array {
         $uniqueIds = array_values(array_unique(array_filter($deviceIds, static fn (int $d): bool => $d > 0)));
         sort($uniqueIds, SORT_NUMERIC);
         if ($uniqueIds === []) {
-            return [];
+            return ['accepted' => [], 'rejected' => []];
         }
-        if (! $this->hasDevicesAttribsTable || ($fenceEpoch <= 0 && $sampleTs <= 0)) {
-            return array_fill_keys($uniqueIds, true);
+
+        $normalizedGroups = null;
+        if ($leasedGroups !== null) {
+            $normalizedGroups = array_values(array_unique(array_map(intval(...), $leasedGroups)));
+            sort($normalizedGroups, SORT_NUMERIC);
+        }
+
+        $hasAnySampleTs = is_array($sampleTs)
+            ? ($sampleTs !== [] && max($sampleTs) > 0)
+            : ($sampleTs > 0);
+        if (! $this->hasDevicesAttribsTable || ($fenceEpoch <= 0 && ! $hasAnySampleTs && $normalizedGroups === null)) {
+            return ['accepted' => array_fill_keys($uniqueIds, true), 'rejected' => []];
         }
 
         $inPh = implode(',', array_fill(0, count($uniqueIds), '?'));
+
+        // Read latest committed poller_group for every target device (bypasses REPEATABLE READ snapshot)
+        $devStmt = $this->pdo->prepare(
+            "SELECT device_id, poller_group FROM devices WHERE device_id IN ({$inPh}) ORDER BY device_id ASC LOCK IN SHARE MODE"
+        );
+        $devStmt->execute($uniqueIds);
+        /** @var array<int, int> $deviceGroups */
+        $deviceGroups = [];
+        while ($dRow = $devStmt->fetch()) {
+            $deviceGroups[(int) $dRow['device_id']] = (int) ($dRow['poller_group'] ?? 0);
+        }
+
+        // Read latest committed durable scope epochs for all-groups + every observed poller_group
+        $scopeKeys = ['fast_poller_scope_epoch:all'];
+        $observedGroups = array_values(array_unique(array_values($deviceGroups)));
+        sort($observedGroups, SORT_NUMERIC);
+        foreach ($observedGroups as $g) {
+            $scopeKeys[] = "fast_poller_scope_epoch:g:{$g}";
+        }
+        $scopePh = implode(',', array_fill(0, count($scopeKeys), '?'));
+        $scopeStmt = $this->pdo->prepare(
+            "SELECT attrib_type, attrib_value FROM devices_attribs WHERE device_id = 0 AND attrib_type IN ({$scopePh}) LOCK IN SHARE MODE"
+        );
+        $scopeStmt->execute($scopeKeys);
+        /** @var array<string, int> $scopeEpochs */
+        $scopeEpochs = [];
+        while ($sRow = $scopeStmt->fetch()) {
+            $type = (string) ($sRow['attrib_type'] ?? '');
+            $val = (int) ($sRow['attrib_value'] ?? 0);
+            $scopeEpochs[$type] = max($scopeEpochs[$type] ?? 0, $val);
+        }
+        $allScopeEpoch = $scopeEpochs['fast_poller_scope_epoch:all'] ?? 0;
+
+        $lockClause = $advanceFence ? 'FOR UPDATE' : 'LOCK IN SHARE MODE';
         $sel = $this->pdo->prepare(
-            "SELECT attrib_id, device_id, attrib_value FROM devices_attribs WHERE device_id IN ({$inPh}) AND attrib_type = 'fast_poller_fence' ORDER BY attrib_id ASC FOR UPDATE"
+            "SELECT attrib_id, device_id, attrib_value FROM devices_attribs WHERE device_id IN ({$inPh}) AND attrib_type = 'fast_poller_fence' ORDER BY attrib_id ASC {$lockClause}"
         );
         $sel->execute($uniqueIds);
 
-        /** @var array<int, array{primary_id:int, extra_ids:list<int>, epoch:int, ts:int}> $stored */
+        /** @var array<int, array{primary_id:int, extra_ids:list<int>, epoch:int, ts:int, group:?int, raw:string}> $stored */
         $stored = [];
         while ($row = $sel->fetch()) {
             $did = (int) $row['device_id'];
             $aid = (int) $row['attrib_id'];
-            $parts = explode(':', (string) ($row['attrib_value'] ?? '0:0'), 2);
+            $rawVal = (string) ($row['attrib_value'] ?? '0:0');
+            $parts = explode(':', $rawVal, 3);
             $ep = (int) ($parts[0] ?? 0);
             $ts = (int) ($parts[1] ?? 0);
+            $grp = (isset($parts[2]) && $parts[2] !== '' && is_numeric($parts[2])) ? (int) $parts[2] : null;
             if (! isset($stored[$did])) {
-                $stored[$did] = ['primary_id' => $aid, 'extra_ids' => [], 'epoch' => $ep, 'ts' => $ts];
+                $stored[$did] = ['primary_id' => $aid, 'extra_ids' => [], 'epoch' => $ep, 'ts' => $ts, 'group' => $grp, 'raw' => $rawVal];
             } else {
                 $stored[$did]['extra_ids'][] = $aid;
                 if ($ep > $stored[$did]['epoch'] || ($ep === $stored[$did]['epoch'] && $ts > $stored[$did]['ts'])) {
                     $stored[$did]['epoch'] = $ep;
                     $stored[$did]['ts'] = $ts;
+                    $stored[$did]['group'] = $grp;
+                    $stored[$did]['raw'] = $rawVal;
                 }
             }
         }
 
         $accepted = [];
+        $rejected = [];
         $updStmt = null;
         $insStmt = null;
         $delIds = [];
         foreach ($uniqueIds as $did) {
+            if (! array_key_exists($did, $deviceGroups)) {
+                $rejected[$did] = 'ownership';
+                continue;
+            }
+            $curGroup = $deviceGroups[$did];
+            $devSampleTs = is_array($sampleTs) ? (int) ($sampleTs[$did] ?? 0) : $sampleTs;
+
+            // 1. Verify current device poller_group against caller's leased group scope
+            if ($normalizedGroups !== null && $normalizedGroups !== [] && ! in_array($curGroup, $normalizedGroups, true)) {
+                $rejected[$did] = 'ownership';
+                continue;
+            }
+
+            // 2. Verify durable scope generation so superseded/stalled workers remain blocked even after Redis expiry
+            $minAllowedEpoch = max($allScopeEpoch, $scopeEpochs["fast_poller_scope_epoch:g:{$curGroup}"] ?? 0);
+            if ($fenceEpoch > 0 && $minAllowedEpoch > 0 && $fenceEpoch < $minAllowedEpoch) {
+                $rejected[$did] = 'ownership';
+                continue;
+            }
+
             $cur = $stored[$did] ?? null;
             $curEp = $cur['epoch'] ?? 0;
             $curTs = $cur['ts'] ?? 0;
+            $curStoredGroup = $cur['group'] ?? null;
 
-            if ($fenceEpoch > 0 && $curEp > 0) {
-                if ($fenceEpoch < $curEp) {
+            $isGroupReassignment = $normalizedGroups !== null
+                && $curStoredGroup !== null
+                && $curStoredGroup !== $curGroup;
+
+            if ($isGroupReassignment) {
+                // Device moved from `$curStoredGroup` to `$curGroup`, and this worker proved current `$curGroup`
+                // ownership + durable scope epoch. Reject only samples older than persisted device state.
+                if ($devSampleTs > 0 && $curTs > 0 && $devSampleTs < $curTs) {
+                    $rejected[$did] = 'fence';
                     continue;
                 }
-                if ($fenceEpoch === $curEp && $sampleTs > 0 && $curTs > 0 && $sampleTs < $curTs) {
+                $nextEp = $fenceEpoch > 0 ? $fenceEpoch : max(1, $curEp);
+                $nextTs = max($curTs, $devSampleTs);
+            } elseif ($fenceEpoch > 0 && $curEp > 0) {
+                if ($fenceEpoch < $curEp) {
+                    $rejected[$did] = 'fence';
+                    continue;
+                }
+                if ($fenceEpoch === $curEp && $devSampleTs > 0 && $curTs > 0 && $devSampleTs < $curTs) {
+                    $rejected[$did] = 'fence';
                     continue;
                 }
                 $nextEp = $fenceEpoch;
-                $nextTs = $fenceEpoch > $curEp ? max(0, $sampleTs) : max($curTs, $sampleTs);
+                $nextTs = $fenceEpoch > $curEp ? max(0, $devSampleTs) : max($curTs, $devSampleTs);
             } else {
-                if ($sampleTs > 0 && $curTs > 0 && $sampleTs < $curTs) {
+                if ($devSampleTs > 0 && $curTs > 0 && $devSampleTs < $curTs) {
+                    $rejected[$did] = 'fence';
                     continue;
                 }
                 $nextEp = max($curEp, $fenceEpoch);
-                $nextTs = max($curTs, $sampleTs);
+                $nextTs = max($curTs, $devSampleTs);
             }
 
             $accepted[$did] = true;
-            $val = "{$nextEp}:{$nextTs}";
+            if (! $advanceFence) {
+                continue;
+            }
+
+            $val = "{$nextEp}:{$nextTs}:{$curGroup}";
             if ($cur !== null) {
                 if ($cur['extra_ids'] !== []) {
                     array_push($delIds, ...$cur['extra_ids']);
                 }
-                if ($val !== "{$curEp}:{$curTs}") {
+                if ($val !== $cur['raw']) {
                     $updStmt ??= $this->pdo->prepare('UPDATE devices_attribs SET attrib_value = ? WHERE attrib_id = ?');
                     $updStmt->execute([$val, $cur['primary_id']]);
                 }
@@ -1248,19 +1493,18 @@ final class Db
             }
         }
 
-        if ($delIds !== []) {
+        if ($advanceFence && $delIds !== []) {
             $delPh = implode(',', array_fill(0, count($delIds), '?'));
             $delStmt = $this->pdo->prepare("DELETE FROM devices_attribs WHERE attrib_id IN ({$delPh})");
             $delStmt->execute($delIds);
         }
 
-        return $accepted;
+        return ['accepted' => $accepted, 'rejected' => $rejected];
     }
 
     /**
-     * Ghost-safe sorted batched UPDATE ... INNER JOIN for dirty ports, processors, mempools, sensors, storage, and BGP peers.
-     * Advances `*_prev` link columns on every reported port update (matching Ports v2), enforces monotonic `(fenceEpoch, sampleTs)`
-     * and `poll_time` freshness inside each transaction, and optionally verifies lease ownership right before commit.
+     * Ghost-safe sorted batched UPDATE ... INNER JOIN returning both the written row count and any rejected
+     * `"{device_id}:{module}" => reason` pairs (`ownership`, `fence`, `stale_poll_time`).
      *
      * @param  array<int, array{device_id?:int, port_id:int, ifName?:string, oper:string, prev_oper?:string, admin:string, prev_admin?:string, speed:int, prev_speed?:int, alias:string, sample_ts?:int}>  $portUpdates
      * @param  array<int, array{device_id?:int, id:int, usage:int|float}>  $procUpdates
@@ -1269,6 +1513,64 @@ final class Db
      * @param  array<int, array{device_id?:int, storage_id:int, storage_size:int, storage_used:int, storage_free:int, storage_perc:int}>  $storageUpdates
      * @param  array<int, array{device_id?:int, bgpPeer_id:int, bgpPeerState:string, bgpPeerAdminStatus:string, bgpPeerInUpdates:int, bgpPeerOutUpdates:int, bgpPeerInTotalMessages:int, bgpPeerOutTotalMessages:int, bgpPeerFsmEstablishedTime:int}>  $bgpUpdates
      * @param  (callable(): bool)|null  $verifyLease
+     * @param  list<int>|null  $leasedGroups
+     * @return array{written:int, rejected_modules:array<string, string>}
+     */
+    public function flushBatchedUpdatesDetailed(
+        array $portUpdates,
+        array $procUpdates,
+        array $memUpdates,
+        int $batchSize = 1000,
+        array $sensorUpdates = [],
+        bool $emitEventlog = true,
+        array $storageUpdates = [],
+        array $bgpUpdates = [],
+        int $fenceEpoch = 0,
+        int $sampleTs = 0,
+        ?callable $verifyLease = null,
+        ?array $leasedGroups = null,
+    ): array {
+        /** @var array<string, string> $rejected */
+        $rejected = [];
+        $written = $this->flushBatchedUpdates(
+            $portUpdates,
+            $procUpdates,
+            $memUpdates,
+            $batchSize,
+            $sensorUpdates,
+            $emitEventlog,
+            $storageUpdates,
+            $bgpUpdates,
+            $fenceEpoch,
+            $sampleTs,
+            $verifyLease,
+            $leasedGroups,
+            static function (int $did, string $mod, string $reason) use (&$rejected): void {
+                $k = "{$did}:{$mod}";
+                if (($rejected[$k] ?? null) !== 'ownership') {
+                    $rejected[$k] = $reason;
+                }
+            },
+        );
+
+        return ['written' => $written, 'rejected_modules' => $rejected];
+    }
+
+    /**
+     * Ghost-safe sorted batched UPDATE ... INNER JOIN for dirty ports, processors, mempools, sensors, storage, and BGP peers.
+     * Advances `*_prev` link columns on every reported port update (matching Ports v2), enforces device group ownership,
+     * durable scope epoch, monotonic `(fenceEpoch, sampleTs)`, and `poll_time` freshness inside each transaction,
+     * and notifies `$onRejected(int $deviceId, string $module, string $reason)` for every rejected device/module pair.
+     *
+     * @param  array<int, array{device_id?:int, port_id:int, ifName?:string, oper:string, prev_oper?:string, admin:string, prev_admin?:string, speed:int, prev_speed?:int, alias:string, sample_ts?:int}>  $portUpdates
+     * @param  array<int, array{device_id?:int, id:int, usage:int|float}>  $procUpdates
+     * @param  array<int, array{device_id?:int, id:int, perc:int, used:int, total:int, free:int}>  $memUpdates
+     * @param  array<int, array{device_id?:int, id:int, val:float}>  $sensorUpdates
+     * @param  array<int, array{device_id?:int, storage_id:int, storage_size:int, storage_used:int, storage_free:int, storage_perc:int}>  $storageUpdates
+     * @param  array<int, array{device_id?:int, bgpPeer_id:int, bgpPeerState:string, bgpPeerAdminStatus:string, bgpPeerInUpdates:int, bgpPeerOutUpdates:int, bgpPeerInTotalMessages:int, bgpPeerOutTotalMessages:int, bgpPeerFsmEstablishedTime:int}>  $bgpUpdates
+     * @param  (callable(): bool)|null  $verifyLease
+     * @param  list<int>|null  $leasedGroups
+     * @param  (callable(int, string, string): void)|null  $onRejected
      */
     public function flushBatchedUpdates(
         array $portUpdates,
@@ -1282,15 +1584,28 @@ final class Db
         int $fenceEpoch = 0,
         int $sampleTs = 0,
         ?callable $verifyLease = null,
+        ?array $leasedGroups = null,
+        ?callable $onRejected = null,
     ): int {
         // Stay comfortably below MySQL's 65,535 prepared-statement placeholder limit (worst case: 15 params/row)
         $safeBatch = max(50, min($batchSize, 2000));
         $written = 0;
 
+        $emitRejections = static function (array $txRejected) use ($onRejected): void {
+            if ($onRejected === null) {
+                return;
+            }
+            foreach ($txRejected as $key => $reason) {
+                [$didStr, $mod] = explode(':', $key, 2);
+                $onRejected((int) $didStr, $mod, $reason);
+            }
+        };
+
         if ($portUpdates !== []) {
             usort($portUpdates, fn (array $a, array $b): int => $a['port_id'] <=> $b['port_id']);
             foreach (array_chunk($portUpdates, $safeBatch) as $chunk) {
-                $written += $this->withRetry(fn (): int => $this->runInTransaction(function () use ($chunk, $emitEventlog, $fenceEpoch, $sampleTs, $verifyLease): int {
+                /** @var array{written:int, rejected:array<string, string>} $chunkRes */
+                $chunkRes = $this->withRetry(fn (): array => $this->runInTransaction(function () use ($chunk, $emitEventlog, $fenceEpoch, $sampleTs, $leasedGroups, $verifyLease): array {
                     // Lock and re-read eligible rows inside the transaction so transitions and freshness checks use persisted state
                     $ids = array_column($chunk, 'port_id');
                     $inPh = implode(',', array_fill(0, count($ids), '?'));
@@ -1300,25 +1615,17 @@ final class Db
                     );
                     $selStmt->execute($ids);
                     $persisted = [];
-                    $involvedDevices = [];
-                    $effectiveChunkTs = $sampleTs;
-                    foreach ($chunk as $u) {
-                        if (isset($u['sample_ts']) && (int) $u['sample_ts'] > $effectiveChunkTs) {
-                            $effectiveChunkTs = (int) $u['sample_ts'];
-                        }
-                    }
                     while ($row = $selStmt->fetch()) {
                         $pid = (int) $row['port_id'];
                         $persisted[$pid] = $row;
-                        $involvedDevices[] = (int) $row['device_id'];
                     }
 
-                    $allowedDevices = $this->filterAndAdvanceFence($involvedDevices, $fenceEpoch, $effectiveChunkTs);
-
-                    $union = [];
-                    $params = [];
-                    $events = [];
-                    $eligibleCount = 0;
+                    /** @var array<string, string> $txRejected */
+                    $txRejected = [];
+                    /** @var array<int, int> $deviceSampleTs */
+                    $deviceSampleTs = [];
+                    /** @var list<array{u:array<string, mixed>, cur:array<string, mixed>, did:int}> $freshCandidates */
+                    $freshCandidates = [];
                     foreach ($chunk as $u) {
                         $pid = $u['port_id'];
                         if (! isset($persisted[$pid])) {
@@ -1329,12 +1636,32 @@ final class Db
                         if (isset($u['device_id']) && $u['device_id'] > 0 && $curDid !== $u['device_id']) {
                             continue;
                         }
-                        if (! isset($allowedDevices[$curDid])) {
-                            continue;
-                        }
                         $rowTs = (int) ($u['sample_ts'] ?? $sampleTs);
                         $persistedPollTime = (int) ($cur['poll_time'] ?? 0);
                         if ($rowTs > 0 && $persistedPollTime > $rowTs) {
+                            $txRejected["{$curDid}:ports"] = 'stale_poll_time';
+                            continue;
+                        }
+                        $deviceSampleTs[$curDid] = max($deviceSampleTs[$curDid] ?? 0, $rowTs);
+                        $freshCandidates[] = ['u' => $u, 'cur' => $cur, 'did' => $curDid];
+                    }
+
+                    $fenceRes = $this->filterAndAdvanceFence(array_keys($deviceSampleTs), $fenceEpoch, $deviceSampleTs, $leasedGroups);
+                    $allowedDevices = $fenceRes['accepted'];
+                    foreach ($fenceRes['rejected'] as $rDid => $reason) {
+                        $txRejected["{$rDid}:ports"] = $reason;
+                    }
+
+                    $union = [];
+                    $params = [];
+                    $events = [];
+                    $eligibleCount = 0;
+                    foreach ($freshCandidates as $cand) {
+                        $u = $cand['u'];
+                        $cur = $cand['cur'];
+                        $curDid = $cand['did'];
+                        $pid = (int) $u['port_id'];
+                        if (! isset($allowedDevices[$curDid])) {
                             continue;
                         }
 
@@ -1393,13 +1720,15 @@ final class Db
                         throw new \RuntimeException('FastPoller lease lost before SQL commit');
                     }
 
-                    return $eligibleCount;
+                    return ['written' => $eligibleCount, 'rejected' => $txRejected];
                 }));
+                $written += $chunkRes['written'];
+                $emitRejections($chunkRes['rejected']);
             }
         }
 
-        $filterRowsByFence = function (array $chunk) use ($fenceEpoch, $sampleTs): array {
-            if ($fenceEpoch <= 0 && $sampleTs <= 0) {
+        $filterRowsByFence = function (array $chunk, string $module, array &$txRejected) use ($fenceEpoch, $sampleTs, $leasedGroups): array {
+            if ($fenceEpoch <= 0 && $sampleTs <= 0 && $leasedGroups === null) {
                 return $chunk;
             }
             $dids = [];
@@ -1411,7 +1740,11 @@ final class Db
             if ($dids === []) {
                 return $chunk;
             }
-            $allowed = $this->filterAndAdvanceFence($dids, $fenceEpoch, $sampleTs);
+            $fenceRes = $this->filterAndAdvanceFence($dids, $fenceEpoch, $sampleTs, $leasedGroups);
+            $allowed = $fenceRes['accepted'];
+            foreach ($fenceRes['rejected'] as $rDid => $reason) {
+                $txRejected["{$rDid}:{$module}"] = $reason;
+            }
 
             return array_values(array_filter(
                 $chunk,
@@ -1422,10 +1755,12 @@ final class Db
         if ($procUpdates !== []) {
             usort($procUpdates, fn (array $a, array $b): int => $a['id'] <=> $b['id']);
             foreach (array_chunk($procUpdates, $safeBatch) as $chunk) {
-                $written += $this->withRetry(fn (): int => $this->runInTransaction(function () use ($chunk, $filterRowsByFence, $verifyLease): int {
-                    $eligible = $filterRowsByFence($chunk);
+                /** @var array{written:int, rejected:array<string, string>} $chunkRes */
+                $chunkRes = $this->withRetry(fn (): array => $this->runInTransaction(function () use ($chunk, $filterRowsByFence, $verifyLease): array {
+                    $txRejected = [];
+                    $eligible = $filterRowsByFence($chunk, 'processors', $txRejected);
                     if ($eligible === []) {
-                        return 0;
+                        return ['written' => 0, 'rejected' => $txRejected];
                     }
                     $cases = [];
                     $ids = [];
@@ -1445,18 +1780,22 @@ final class Db
                         throw new \RuntimeException('FastPoller lease lost before SQL commit');
                     }
 
-                    return count($eligible);
+                    return ['written' => count($eligible), 'rejected' => $txRejected];
                 }));
+                $written += $chunkRes['written'];
+                $emitRejections($chunkRes['rejected']);
             }
         }
 
         if ($memUpdates !== []) {
             usort($memUpdates, fn (array $a, array $b): int => $a['id'] <=> $b['id']);
             foreach (array_chunk($memUpdates, $safeBatch) as $chunk) {
-                $written += $this->withRetry(fn (): int => $this->runInTransaction(function () use ($chunk, $filterRowsByFence, $verifyLease): int {
-                    $eligible = $filterRowsByFence($chunk);
+                /** @var array{written:int, rejected:array<string, string>} $chunkRes */
+                $chunkRes = $this->withRetry(fn (): array => $this->runInTransaction(function () use ($chunk, $filterRowsByFence, $verifyLease): array {
+                    $txRejected = [];
+                    $eligible = $filterRowsByFence($chunk, 'mempools', $txRejected);
                     if ($eligible === []) {
-                        return 0;
+                        return ['written' => 0, 'rejected' => $txRejected];
                     }
                     $cPerc = [];
                     $cUsed = [];
@@ -1496,8 +1835,10 @@ final class Db
                         throw new \RuntimeException('FastPoller lease lost before SQL commit');
                     }
 
-                    return count($eligible);
+                    return ['written' => count($eligible), 'rejected' => $txRejected];
                 }));
+                $written += $chunkRes['written'];
+                $emitRejections($chunkRes['rejected']);
             }
         }
 
@@ -1508,10 +1849,12 @@ final class Db
             ));
             usort($sensorUpdates, fn (array $a, array $b): int => $a['id'] <=> $b['id']);
             foreach (array_chunk($sensorUpdates, $safeBatch) as $chunk) {
-                $written += $this->withRetry(fn (): int => $this->runInTransaction(function () use ($chunk, $filterRowsByFence, $verifyLease): int {
-                    $eligible = $filterRowsByFence($chunk);
+                /** @var array{written:int, rejected:array<string, string>} $chunkRes */
+                $chunkRes = $this->withRetry(fn (): array => $this->runInTransaction(function () use ($chunk, $filterRowsByFence, $verifyLease): array {
+                    $txRejected = [];
+                    $eligible = $filterRowsByFence($chunk, 'sensors', $txRejected);
                     if ($eligible === []) {
-                        return 0;
+                        return ['written' => 0, 'rejected' => $txRejected];
                     }
                     $union = [];
                     $params = [];
@@ -1534,8 +1877,10 @@ final class Db
                         throw new \RuntimeException('FastPoller lease lost before SQL commit');
                     }
 
-                    return count($eligible);
+                    return ['written' => count($eligible), 'rejected' => $txRejected];
                 }));
+                $written += $chunkRes['written'];
+                $emitRejections($chunkRes['rejected']);
             }
         }
 
@@ -1550,10 +1895,12 @@ final class Db
             ));
             usort($storageUpdates, fn (array $a, array $b): int => $a['storage_id'] <=> $b['storage_id']);
             foreach (array_chunk($storageUpdates, $safeBatch) as $chunk) {
-                $written += $this->withRetry(fn (): int => $this->runInTransaction(function () use ($chunk, $filterRowsByFence, $verifyLease): int {
-                    $eligible = $filterRowsByFence($chunk);
+                /** @var array{written:int, rejected:array<string, string>} $chunkRes */
+                $chunkRes = $this->withRetry(fn (): array => $this->runInTransaction(function () use ($chunk, $filterRowsByFence, $verifyLease): array {
+                    $txRejected = [];
+                    $eligible = $filterRowsByFence($chunk, 'storage', $txRejected);
                     if ($eligible === []) {
-                        return 0;
+                        return ['written' => 0, 'rejected' => $txRejected];
                     }
                     $union = [];
                     $params = [];
@@ -1572,8 +1919,10 @@ final class Db
                         throw new \RuntimeException('FastPoller lease lost before SQL commit');
                     }
 
-                    return count($eligible);
+                    return ['written' => count($eligible), 'rejected' => $txRejected];
                 }));
+                $written += $chunkRes['written'];
+                $emitRejections($chunkRes['rejected']);
             }
         }
 
@@ -1589,7 +1938,8 @@ final class Db
             ));
             usort($bgpUpdates, fn (array $a, array $b): int => $a['bgpPeer_id'] <=> $b['bgpPeer_id']);
             foreach (array_chunk($bgpUpdates, $safeBatch) as $chunk) {
-                $written += $this->withRetry(fn (): int => $this->runInTransaction(function () use ($chunk, $emitEventlog, $fenceEpoch, $sampleTs, $verifyLease): int {
+                /** @var array{written:int, rejected:array<string, string>} $chunkRes */
+                $chunkRes = $this->withRetry(fn (): array => $this->runInTransaction(function () use ($chunk, $emitEventlog, $fenceEpoch, $sampleTs, $leasedGroups, $verifyLease): array {
                     $ids = array_map(static fn (array $u): int => (int) $u['bgpPeer_id'], $chunk);
                     $ph = implode(',', array_fill(0, count($ids), '?'));
                     $lockStmt = $this->pdo->prepare(
@@ -1603,7 +1953,12 @@ final class Db
                         $involvedDevices[] = (int) $row['device_id'];
                     }
 
-                    $allowedDevices = $this->filterAndAdvanceFence($involvedDevices, $fenceEpoch, $sampleTs);
+                    $txRejected = [];
+                    $fenceRes = $this->filterAndAdvanceFence($involvedDevices, $fenceEpoch, $sampleTs, $leasedGroups);
+                    $allowedDevices = $fenceRes['accepted'];
+                    foreach ($fenceRes['rejected'] as $rDid => $reason) {
+                        $txRejected["{$rDid}:bgp-peers"] = $reason;
+                    }
 
                     $events = [];
                     $union = [];
@@ -1684,8 +2039,10 @@ final class Db
                         throw new \RuntimeException('FastPoller lease lost before SQL commit');
                     }
 
-                    return $eligibleCount;
+                    return ['written' => $eligibleCount, 'rejected' => $txRejected];
                 }));
+                $written += $chunkRes['written'];
+                $emitRejections($chunkRes['rejected']);
             }
         }
 
@@ -1693,13 +2050,52 @@ final class Db
     }
 
     /**
+     * Detailed wrapper around `flushPortRateUpdates()` returning both written count and rejected `"{did}:ports" => reason` map.
+     *
+     * @param  array<int, array{device_id?:int, port_id:int, sample_ts?:int, in_oct_rate:int, out_oct_rate:int, in_pkt_rate:?int, out_pkt_rate:?int, in_err_rate:?int, out_err_rate:?int}>  $rateUpdates
+     * @param  (callable(): bool)|null  $verifyLease
+     * @param  list<int>|null  $leasedGroups
+     * @return array{written:int, rejected_modules:array<string, string>}
+     */
+    public function flushPortRateUpdatesDetailed(
+        array $rateUpdates,
+        int $batchSize = 500,
+        int $fenceEpoch = 0,
+        int $sampleTs = 0,
+        ?callable $verifyLease = null,
+        ?array $leasedGroups = null,
+    ): array {
+        /** @var array<string, string> $rejected */
+        $rejected = [];
+        $written = $this->flushPortRateUpdates(
+            $rateUpdates,
+            $batchSize,
+            $fenceEpoch,
+            $sampleTs,
+            $verifyLease,
+            $leasedGroups,
+            static function (int $did, string $mod, string $reason) use (&$rejected): void {
+                $k = "{$did}:{$mod}";
+                if (($rejected[$k] ?? null) !== 'ownership') {
+                    $rejected[$k] = $reason;
+                }
+            },
+        );
+
+        return ['written' => $written, 'rejected_modules' => $rejected];
+    }
+
+    /**
      * Persist refreshed per-second rates ONLY (without mutating `ports.poll_time` or raw counters),
      * so full PHP port polls always compute exact deltas across both `ports` and `ports_statistics`
      * and octet rates still update even when optional packet/error counters are absent.
-     * Enforces monotonic per-device fencing and `poll_time` freshness inside the transaction.
+     * Enforces per-port sample timestamps (`sample_ts`) against `ports.poll_time`, device group ownership,
+     * and monotonic per-device fencing inside each transaction.
      *
-     * @param  array<int, array{port_id:int, in_oct_rate:int, out_oct_rate:int, in_pkt_rate:?int, out_pkt_rate:?int, in_err_rate:?int, out_err_rate:?int}>  $rateUpdates
+     * @param  array<int, array{device_id?:int, port_id:int, sample_ts?:int, in_oct_rate:int, out_oct_rate:int, in_pkt_rate:?int, out_pkt_rate:?int, in_err_rate:?int, out_err_rate:?int}>  $rateUpdates
      * @param  (callable(): bool)|null  $verifyLease
+     * @param  list<int>|null  $leasedGroups
+     * @param  (callable(int, string, string): void)|null  $onRejected
      */
     public function flushPortRateUpdates(
         array $rateUpdates,
@@ -1707,6 +2103,8 @@ final class Db
         int $fenceEpoch = 0,
         int $sampleTs = 0,
         ?callable $verifyLease = null,
+        ?array $leasedGroups = null,
+        ?callable $onRejected = null,
     ): int {
         $rateUpdates = array_values(array_filter(
             $rateUpdates,
@@ -1719,7 +2117,8 @@ final class Db
         $safeBatch = max(50, min($batchSize, 2000));
         $written = 0;
         foreach (array_chunk($rateUpdates, $safeBatch) as $chunk) {
-            $written += $this->withRetry(fn (): int => $this->runInTransaction(function () use ($chunk, $fenceEpoch, $sampleTs, $verifyLease): int {
+            /** @var array{written:int, rejected:array<string, string>} $chunkRes */
+            $chunkRes = $this->withRetry(fn (): array => $this->runInTransaction(function () use ($chunk, $fenceEpoch, $sampleTs, $leasedGroups, $verifyLease): array {
                 $ids = array_column($chunk, 'port_id');
                 $inPh = implode(',', array_fill(0, count($ids), '?'));
                 $selStmt = $this->pdo->prepare(
@@ -1727,27 +2126,50 @@ final class Db
                 );
                 $selStmt->execute($ids);
                 $persisted = [];
-                $involvedDevices = [];
                 while ($row = $selStmt->fetch()) {
                     $persisted[(int) $row['port_id']] = $row;
-                    $involvedDevices[] = (int) $row['device_id'];
                 }
 
-                $allowedDevices = $this->filterAndAdvanceFence($involvedDevices, $fenceEpoch, $sampleTs);
-
-                $union = [];
-                $params = [];
-                $eligibleCount = 0;
+                /** @var array<string, string> $txRejected */
+                $txRejected = [];
+                /** @var array<int, int> $deviceSampleTs */
+                $deviceSampleTs = [];
+                /** @var list<array{u:array<string, mixed>, did:int}> $freshCandidates */
+                $freshCandidates = [];
                 foreach ($chunk as $u) {
                     $pid = $u['port_id'];
                     if (! isset($persisted[$pid])) {
                         continue;
                     }
                     $cur = $persisted[$pid];
-                    if (! isset($allowedDevices[(int) $cur['device_id']])) {
+                    $curDid = (int) $cur['device_id'];
+                    if (isset($u['device_id']) && $u['device_id'] > 0 && $curDid !== $u['device_id']) {
                         continue;
                     }
-                    if ($sampleTs > 0 && (int) ($cur['poll_time'] ?? 0) > $sampleTs) {
+                    // Compare each port's own per-device sample timestamp (not end-of-cycle time) against locked poll_time
+                    $rowTs = (int) ($u['sample_ts'] ?? $sampleTs);
+                    if ($rowTs > 0 && (int) ($cur['poll_time'] ?? 0) > $rowTs) {
+                        $txRejected["{$curDid}:ports"] = 'stale_poll_time';
+                        continue;
+                    }
+                    $deviceSampleTs[$curDid] = max($deviceSampleTs[$curDid] ?? 0, $rowTs);
+                    $freshCandidates[] = ['u' => $u, 'did' => $curDid];
+                }
+
+                $fenceRes = $this->filterAndAdvanceFence(array_keys($deviceSampleTs), $fenceEpoch, $deviceSampleTs, $leasedGroups);
+                $allowedDevices = $fenceRes['accepted'];
+                foreach ($fenceRes['rejected'] as $rDid => $reason) {
+                    $txRejected["{$rDid}:ports"] = $reason;
+                }
+
+                $union = [];
+                $params = [];
+                $eligibleCount = 0;
+                foreach ($freshCandidates as $cand) {
+                    $u = $cand['u'];
+                    $curDid = $cand['did'];
+                    $pid = (int) $u['port_id'];
+                    if (! isset($allowedDevices[$curDid])) {
                         continue;
                     }
                     $union[] = $eligibleCount === 0
@@ -1786,8 +2208,15 @@ final class Db
                     throw new \RuntimeException('FastPoller lease lost before SQL commit');
                 }
 
-                return $eligibleCount;
+                return ['written' => $eligibleCount, 'rejected' => $txRejected];
             }));
+            $written += $chunkRes['written'];
+            if ($onRejected !== null) {
+                foreach ($chunkRes['rejected'] as $key => $reason) {
+                    [$didStr, $mod] = explode(':', $key, 2);
+                    $onRejected((int) $didStr, $mod, $reason);
+                }
+            }
         }
 
         return $written;
