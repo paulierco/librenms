@@ -1603,7 +1603,10 @@ final class AsyncSnmpPoller
             if (
                 ! isset($excluded['ifSpeed'])
                 && ! isset($walked[self::OID_IF_SPEED])
-                && (! isset($cols[self::OID_IF_HIGH_SPEED]) || (int) $cols[self::OID_IF_HIGH_SPEED] <= 0)
+                && (
+                    ! isset($cols[self::OID_IF_HIGH_SPEED])
+                    || ((int) $cols[self::OID_IF_HIGH_SPEED] <= 0 && (int) ($cols['.1.3.6.1.2.1.2.2.1.8'] ?? 0) === 1)
+                )
             ) {
                 $fullOid = self::OID_IF_SPEED . ".{$idx}";
                 if (! isset($seen[$fullOid])) {
@@ -1765,7 +1768,12 @@ final class AsyncSnmpPoller
                 && (int) $cols[self::OID_IF_HIGH_SPEED] <= 2147483647
             ) {
                 $hs = ((int) $cols[self::OID_IF_HIGH_SPEED]) * 1000000;
-            } elseif (! isset($excludedSet['ifSpeed']) && isset($cols[self::OID_IF_SPEED]) && (int) $cols[self::OID_IF_SPEED] > 0) {
+            } elseif (
+                ! isset($excludedSet['ifSpeed'])
+                && isset($cols[self::OID_IF_SPEED])
+                && (int) $cols[self::OID_IF_SPEED] > 0
+                && (int) $cols[self::OID_IF_SPEED] < 4294967295
+            ) {
                 $hs = (int) $cols[self::OID_IF_SPEED];
             } else {
                 $hs = (int) $inv['ifSpeed'];

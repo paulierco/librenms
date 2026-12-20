@@ -1894,4 +1894,53 @@ PHP;
         $this->assertFalse(FastPollerRunner::evaluateCycleSuccess($okPoll, false, true, true, true, true, true, [], true, 'lease_lost'));
         $this->assertFalse(FastPollerRunner::evaluateCycleSuccess($okPoll, false, true, true, true, true, true, [], true, 'config_error'));
     }
+
+    public function testFormatPortSamplesIgnoresRfc2863IfSpeedOverflowSentinel(): void
+    {
+        // RFC 2863 Gauge32 max (4294967295) means speed overflows 32 bits and must defer to ifHighSpeed,
+        // not trigger a false RRD speed-upgrade deferral when ifHighSpeed and stored ifSpeed are 0.
+        $inv = [
+            40000020 => [
+                'port_id' => 9001,
+                'ifName' => '0/20',
+                'ifDescr' => '0/20',
+                'ifAlias' => 'LAG',
+                'ifOperStatus' => 'up',
+                'ifOperStatus_prev' => 'up',
+                'ifAdminStatus' => 'up',
+                'ifAdminStatus_prev' => 'up',
+                'ifSpeed' => 0,
+                'ifSpeed_prev' => 0,
+            ],
+        ];
+        $portData = [
+            40000020 => [
+                '.1.3.6.1.2.1.2.2.1.7' => 1,
+                '.1.3.6.1.2.1.2.2.1.8' => 1,
+                '.1.3.6.1.2.1.31.1.1.1.15' => 0,
+                '.1.3.6.1.2.1.2.2.1.5' => 4294967295,
+                '.1.3.6.1.2.1.31.1.1.1.6' => '123456',
+                '.1.3.6.1.2.1.31.1.1.1.10' => '654321',
+            ],
+        ];
+
+        $res = AsyncSnmpPoller::formatPortSamples(
+            deviceId: 42,
+            hostname: 'switch.example',
+            portsInventory: $inv,
+            portData: $portData,
+            devTs: 1_750_000_000,
+            rrdEnabled: true,
+            rrdActive: true,
+            rrdDir: sys_get_temp_dir(),
+            rrdOnlyExisting: false,
+            tsdbEnabled: false,
+            metaOnly: true,
+            narrowCountersChecked: true,
+        );
+
+        $this->assertTrue($res['ports_ok']);
+        $this->assertFalse($res['needs_php_tune']);
+        $this->assertSame(1, $res['complete_ports']);
+    }
 }
