@@ -74,8 +74,10 @@ final class PollDeviceTest extends DBTestCase
         /** @var array<string, array<string, string>> $store */
         $store = [];
         $now = 1000.0;
-        $state = new \stdClass;
-        $state->phase = 'timeout';
+        $state = new class
+        {
+            public string $phase = 'timeout';
+        };
 
         try {
             LibrenmsConfig::set('rrd.enable', false);
