@@ -376,9 +376,7 @@ final class DispatcherPhpTest extends TestCase
         // Exercise both local mode and distributed Redis test double
         $sharedStore = $this->makeFakeRedisStore();
 
-        $makeRedisConn = function () use ($sharedStore): Connection {
-            return $this->makeFakeRedisConnection($sharedStore);
-        };
+        $makeRedisConn = fn (): Connection => $this->makeFakeRedisConnection($sharedStore);
 
         /** @var array<string, array{0: RedisLock, 1: ?RedisLock}> $backends */
         $backends = [
@@ -704,20 +702,30 @@ final class DispatcherPhpTest extends TestCase
         $cmd = $this->makeDispatcherCommand();
         $lock = new RedisLock('test:', 'node-a');
         $pool = new WorkerPool(4);
-        $queue = [99, 100];
-        $deferred = [];
-        $pending = [];
-        $spawnFailures = [];
-        $inFlight = [];
         $state = new class
         {
+            /** @var list<int> */
+            public array $queue = [99, 100];
+
+            /** @var list<array{device_id: int, retry_at: float}> */
+            public array $deferred = [];
+
+            /** @var array<string, array{claim_token: string, exec_token: string, expires_at: float}> */
+            public array $pending = [];
+
+            /** @var array<string, int> */
+            public array $spawnFailures = [];
+
+            /** @var array<string, array{lock: RedisLock, claim_key: string, claim_token: string, exec_key: string, exec_token: string}> */
+            public array $inFlight = [];
+
             public int $permanentFailures = 0;
         };
 
-        $drain = static function () use ($cmd, &$queue, &$deferred, $pool, $lock, &$pending, &$spawnFailures, &$inFlight, $state): void {
+        $drain = static function () use ($cmd, $pool, $lock, $state): void {
             $cmd->drainDeviceQueue(
-                queue: $queue,
-                deferred: $deferred,
+                queue: $state->queue,
+                deferred: $state->deferred,
                 pool: $pool,
                 lock: $lock,
                 buildClaimKey: static fn (int $id): string => "{poll:dev:{$id}}:once",
@@ -729,9 +737,9 @@ final class DispatcherPhpTest extends TestCase
                 buildCmd: static fn (int $id): array => $id === 99
                     ? ['/nonexistent_dispatcher_binary_xyz_99999']
                     : [PHP_BINARY, '-r', 'usleep(20000); exit(0);'],
-                pendingReservations: $pending,
-                spawnFailures: $spawnFailures,
-                inFlightClaims: $inFlight,
+                pendingReservations: $state->pending,
+                spawnFailures: $state->spawnFailures,
+                inFlightClaims: $state->inFlight,
                 onPermanentSpawnFailure: static function () use ($state): void {
                     $state->permanentFailures++;
                 },
@@ -740,27 +748,27 @@ final class DispatcherPhpTest extends TestCase
 
         // Pass 1: device 99 fails spawn (attempt 1/3 -> deferred), device 100 STILL dispatches without starvation!
         $drain();
-        $this->assertSame([], $queue);
-        $this->assertCount(1, $deferred);
-        $this->assertSame(99, $deferred[0]['device_id']);
+        $this->assertSame([], $state->queue);
+        $this->assertCount(1, $state->deferred);
+        $this->assertSame(99, $state->deferred[0]['device_id']);
         $this->assertSame(1, $pool->activeCount());
         $this->assertSame(0, $state->permanentFailures);
         $this->waitForPool($pool);
         $this->assertSame(1, $pool->stats()['completed']);
 
         // Pass 2: attempt 2/3 -> deferred again
-        $queue = [99];
-        $deferred = [];
+        $state->queue = [99];
+        $state->deferred = [];
         $drain();
-        $this->assertCount(1, $deferred);
+        $this->assertCount(1, $state->deferred);
         $this->assertSame(0, $state->permanentFailures);
 
         // Pass 3: attempt 3/3 -> hits MAX_SPAWN_RETRIES, drops cleanly, invokes permanent failure callback
-        $queue = [99];
-        $deferred = [];
+        $state->queue = [99];
+        $state->deferred = [];
         $drain();
-        $this->assertSame([], $queue);
-        $this->assertSame([], $deferred);
+        $this->assertSame([], $state->queue);
+        $this->assertSame([], $state->deferred);
         $this->assertSame(1, $state->permanentFailures);
         // Claims must also be released on failed spawn
         $this->assertSame(RedisLock::STATUS_ACQUIRED, $lock->acquireStatus('{poll:dev:99}:once', 60));
@@ -870,7 +878,7 @@ final class DispatcherPhpTest extends TestCase
 
     private function makeDispatcherCommand(?BufferedOutput $buffer = null): DispatcherRun
     {
-        $cmd = (new \ReflectionClass(DispatcherRun::class))->newInstanceWithoutConstructor();
+        $cmd = new \ReflectionClass(DispatcherRun::class)->newInstanceWithoutConstructor();
         $cmd->setOutput(new OutputStyle(new ArrayInput([]), $buffer ?? new BufferedOutput()));
 
         return $cmd;

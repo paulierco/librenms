@@ -53,6 +53,9 @@ final class WorkerPool
         return array_keys($this->active);
     }
 
+    /**
+     * @phpstan-impure
+     */
     public function hasCapacity(): bool
     {
         if (count($this->active) >= $this->maxWorkers) {

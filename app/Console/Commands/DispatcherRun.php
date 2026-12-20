@@ -294,7 +294,6 @@ class DispatcherRun extends LnmsCommand
             }
         };
 
-        /** @var \Closure(string, array<string, mixed>): void $recordResult */
         $recordResult = function (string $bucket, array $res) use (&$intervalDevices, &$intervalSeconds, &$summary, &$onceInfraFailures, $runOnce): void {
             $duration = (float) ($res['duration'] ?? 0.0);
             $intervalSeconds[$bucket] += $duration;
@@ -975,13 +974,13 @@ class DispatcherRun extends LnmsCommand
             return $nodeEnabled !== null ? (bool) $nodeEnabled : $globalEnabled;
         };
 
-        $pollerFreq = max(10, (int) ($cliOverrides['interval'] ?? $nodeConfig?->poller_frequency ?? $defaultPollerFreq));
+        $pollerFreq = max(10, (int) ($cliOverrides['interval'] ?? $nodeConfig->poller_frequency ?? $defaultPollerFreq));
 
         $cliGroupRaw = $cliOverrides['poller_group'] ?? null;
         if ($cliGroupRaw !== null) {
             $groupSource = '--poller-group';
             $pollerGroupRaw = (string) $cliGroupRaw;
-        } elseif ($nodeConfig !== null && trim((string) $nodeConfig->poller_groups) !== '') {
+        } elseif ($nodeConfig instanceof PollerCluster && trim((string) $nodeConfig->poller_groups) !== '') {
             $groupSource = 'poller_cluster.poller_groups';
             $pollerGroupRaw = (string) $nodeConfig->poller_groups;
         } else {
@@ -1000,24 +999,24 @@ class DispatcherRun extends LnmsCommand
 
         return [
             'poller_enabled' => $isTaskEnabled('poller', $nodeConfig?->poller_enabled, true),
-            'poller_workers' => max(1, (int) ($cliOverrides['workers'] ?? $nodeConfig?->poller_workers ?? LibrenmsConfig::get('service_poller_workers', 24))),
+            'poller_workers' => max(1, (int) ($cliOverrides['workers'] ?? $nodeConfig->poller_workers ?? LibrenmsConfig::get('service_poller_workers', 24))),
             'poller_frequency' => $pollerFreq,
             'poller_timeout' => max(10.0, (float) ($cliOverrides['timeout'] ?? max(30, $pollerFreq - 10))),
             'discovery_enabled' => $isTaskEnabled('discovery', $nodeConfig?->discovery_enabled, true),
-            'discovery_workers' => max(0, (int) ($cliOverrides['discovery_workers'] ?? $nodeConfig?->discovery_workers ?? LibrenmsConfig::get('service_discovery_workers', 4))),
-            'discovery_frequency' => max(60, (int) ($nodeConfig?->discovery_frequency ?? LibrenmsConfig::get('service_discovery_frequency', 21600))),
+            'discovery_workers' => max(0, (int) ($cliOverrides['discovery_workers'] ?? $nodeConfig->discovery_workers ?? LibrenmsConfig::get('service_discovery_workers', 4))),
+            'discovery_frequency' => max(60, (int) ($nodeConfig->discovery_frequency ?? LibrenmsConfig::get('service_discovery_frequency', 21600))),
             'services_enabled' => $isTaskEnabled('services', $nodeConfig?->services_enabled, true),
-            'services_workers' => max(0, (int) ($cliOverrides['services_workers'] ?? $nodeConfig?->services_workers ?? LibrenmsConfig::get('service_services_workers', 4))),
-            'services_frequency' => max(30, (int) ($nodeConfig?->services_frequency ?? LibrenmsConfig::get('service_services_frequency', 300))),
+            'services_workers' => max(0, (int) ($cliOverrides['services_workers'] ?? $nodeConfig->services_workers ?? LibrenmsConfig::get('service_services_workers', 4))),
+            'services_frequency' => max(30, (int) ($nodeConfig->services_frequency ?? LibrenmsConfig::get('service_services_frequency', 300))),
             'alerting_enabled' => $isTaskEnabled('alerting', $nodeConfig?->alerting_enabled, true),
-            'alerting_frequency' => max(15, (int) ($nodeConfig?->alerting_frequency ?? LibrenmsConfig::get('service_alerting_frequency', 60))),
+            'alerting_frequency' => max(15, (int) ($nodeConfig->alerting_frequency ?? LibrenmsConfig::get('service_alerting_frequency', 60))),
             'billing_enabled' => $isTaskEnabled('billing', $nodeConfig?->billing_enabled, true),
-            'billing_frequency' => max(60, (int) ($nodeConfig?->billing_frequency ?? LibrenmsConfig::get('service_billing_frequency', 300))),
-            'billing_calculate_frequency' => max(60, (int) ($nodeConfig?->billing_calculate_frequency ?? LibrenmsConfig::get('service_billing_calculate_frequency', 60))),
+            'billing_frequency' => max(60, (int) ($nodeConfig->billing_frequency ?? LibrenmsConfig::get('service_billing_frequency', 300))),
+            'billing_calculate_frequency' => max(60, (int) ($nodeConfig->billing_calculate_frequency ?? LibrenmsConfig::get('service_billing_calculate_frequency', 60))),
             'ping_enabled' => $isTaskEnabled('ping', $nodeConfig?->ping_enabled, false),
-            'ping_frequency' => max(15, (int) ($nodeConfig?->ping_frequency ?? LibrenmsConfig::get('service_ping_frequency', 60))),
-            'update_enabled' => (bool) ($nodeConfig?->update_enabled ?? LibrenmsConfig::get('service_update_enabled', false)),
-            'update_frequency' => max(3600, (int) ($nodeConfig?->update_frequency ?? LibrenmsConfig::get('service_update_frequency', 86400))),
+            'ping_frequency' => max(15, (int) ($nodeConfig->ping_frequency ?? LibrenmsConfig::get('service_ping_frequency', 60))),
+            'update_enabled' => (bool) ($nodeConfig->update_enabled ?? LibrenmsConfig::get('service_update_enabled', false)),
+            'update_frequency' => max(3600, (int) ($nodeConfig->update_frequency ?? LibrenmsConfig::get('service_update_frequency', 86400))),
             'poller_groups' => $pollerGroups,
         ];
     }
@@ -1121,9 +1120,7 @@ class DispatcherRun extends LnmsCommand
         $graceDeadline = microtime(true) + max(0.0, $graceSeconds);
         while ($hasActive() && microtime(true) < $graceDeadline) {
             $reapAll();
-            if ($hasActive()) {
-                usleep(50_000);
-            }
+            usleep(50_000);
         }
         $reapAll();
 

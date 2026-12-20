@@ -279,16 +279,7 @@ LUA;
         if ($this->redis instanceof Connection) {
             try {
                 /** @phpstan-ignore arguments.count, argument.type, argument.type */
-                $res = $this->redis->eval(
-                    self::LUA_ACQUIRE_PAIR,
-                    2,
-                    $claimKey,
-                    $execKey,
-                    $cToken,
-                    (string) $claimTtl,
-                    $eToken,
-                    (string) $execTtl,
-                );
+                $res = $this->redis->eval(self::LUA_ACQUIRE_PAIR, 2, $claimKey, $execKey, $cToken, (string) $claimTtl, $eToken, (string) $execTtl);
                 if (! is_numeric($res)) {
                     throw new \RuntimeException('Unexpected Redis EVAL reply while acquiring claim+exec lock pair');
                 }

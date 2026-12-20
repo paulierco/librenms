@@ -82,6 +82,9 @@ final class PersistentWorkerPool
         }
     }
 
+    /**
+     * @phpstan-impure
+     */
     public function hasCapacity(): bool
     {
         if (($this->activeCount() + count($this->terminating)) >= $this->maxWorkers) {
