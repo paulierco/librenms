@@ -47,8 +47,11 @@ final class FastPingRunTest extends DBTestCase
             $dev2 = $this->createPingableDevice('192.0.2.102', 2);
             $dev3 = $this->createPingableDevice('192.0.2.103', 3);
 
-            /** @var array<string, array<string, string>> $store */
-            $store = [];
+            $storeBox = new class
+            {
+                /** @var array<string, array<string, string>> */
+                public array $items = [];
+            };
             FastPingRun::setTestHooks(
                 sweepHook: static fn (array $targets): array => array_map(
                     static fn (array $t): array => [
@@ -68,39 +71,39 @@ final class FastPingRunTest extends DBTestCase
                     ],
                     $targets
                 ),
-                redisSyncHook: static function (array $updates, array $invalidations, int $ttl, string $writer, int $gen) use (&$store): array {
-                    return FastPingRun::applyRedisSyncToArray($store, $updates, $invalidations, $writer, $gen);
+                redisSyncHook: static function (array $updates, array $invalidations, int $ttl, string $writer, int $gen) use ($storeBox): array {
+                    return FastPingRun::applyRedisSyncToArray($storeBox->items, $updates, $invalidations, $writer, $gen);
                 },
                 writerId: 'writer-group-test',
             );
 
             // 1. Stored group "2": publishes ONLY group 2 device
             $this->artisan('fast-ping:run', ['--once' => true])->assertExitCode(0);
-            $this->assertArrayHasKey("librenms:fastping:device:{$dev2->device_id}:icmp", $store);
-            $this->assertArrayNotHasKey("librenms:fastping:device:{$dev0->device_id}:icmp", $store);
-            $this->assertArrayNotHasKey("librenms:fastping:device:{$dev3->device_id}:icmp", $store);
+            $this->assertArrayHasKey("librenms:fastping:device:{$dev2->device_id}:icmp", $storeBox->items);
+            $this->assertArrayNotHasKey("librenms:fastping:device:{$dev0->device_id}:icmp", $storeBox->items);
+            $this->assertArrayNotHasKey("librenms:fastping:device:{$dev3->device_id}:icmp", $storeBox->items);
 
             // 2. Stored group becomes malformed "2,abc": must NOT fall back to group 0, writes nothing, exits nonzero under --once
-            $store = [];
+            $storeBox->items = [];
             $cluster->poller_groups = '2,abc';
             $cluster->save();
 
             $this->artisan('fast-ping:run', ['--once' => true])->assertExitCode(1);
-            $this->assertSame([], $store);
+            $this->assertSame([], $storeBox->items);
 
             // 3. Stored group repaired to "3": publishes ONLY group 3 device
             $cluster->poller_groups = '3';
             $cluster->save();
 
             $this->artisan('fast-ping:run', ['--once' => true])->assertExitCode(0);
-            $this->assertArrayHasKey("librenms:fastping:device:{$dev3->device_id}:icmp", $store);
-            $this->assertArrayNotHasKey("librenms:fastping:device:{$dev0->device_id}:icmp", $store);
-            $this->assertArrayNotHasKey("librenms:fastping:device:{$dev2->device_id}:icmp", $store);
+            $this->assertArrayHasKey("librenms:fastping:device:{$dev3->device_id}:icmp", $storeBox->items);
+            $this->assertArrayNotHasKey("librenms:fastping:device:{$dev0->device_id}:icmp", $storeBox->items);
+            $this->assertArrayNotHasKey("librenms:fastping:device:{$dev2->device_id}:icmp", $storeBox->items);
 
             // 4. Blank/whitespace CLI override is rejected cleanly as INVALID with zero writes
-            $store = [];
+            $storeBox->items = [];
             $this->artisan('fast-ping:run', ['--once' => true, '--poller-group' => '   '])->assertExitCode(2);
-            $this->assertSame([], $store);
+            $this->assertSame([], $storeBox->items);
         } finally {
             config(['librenms.node_id' => $origNodeId]);
             LibrenmsConfig::set('distributed_poller_group', $origGlobalGroup);

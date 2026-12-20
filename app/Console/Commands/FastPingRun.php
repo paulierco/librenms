@@ -214,6 +214,7 @@ class FastPingRun extends LnmsCommand
             if ($runOnce) {
                 return $publishFailed ? self::FAILURE : self::SUCCESS;
             }
+            // @phpstan-ignore booleanNot.alwaysFalse (mutated asynchronously by POSIX signal handler)
             if (! $this->running) {
                 break;
             }
