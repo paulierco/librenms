@@ -54,6 +54,7 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
 use LibreNMS\Discovery\DiscoversSensors;
 use LibreNMS\Enum\SensorType;
+use LibreNMS\Exceptions\SnmpConnectionException;
 use LibreNMS\Interfaces\Discovery\BgpAddressFamilyDiscovery;
 use LibreNMS\Interfaces\Discovery\MacAccountingDiscovery;
 use LibreNMS\Interfaces\Discovery\MempoolsDiscovery;
@@ -1115,7 +1116,13 @@ class Cisco extends OS implements
 
                 $ifIndexes = $this->bridgePortIfIndexes((string) $vlan);
 
-                foreach ($this->dot1dTpFdbPorts((string) $vlan) as $mac => $bridgePort) {
+                try {
+                    $fdbPorts = $this->dot1dTpFdbPorts((string) $vlan);
+                } catch (SnmpConnectionException) {
+                    continue;
+                }
+
+                foreach ($fdbPorts as $mac => $bridgePort) {
                     $port_id = PortCache::getIdFromIfIndex($ifIndexes[$bridgePort] ?? null, $this->getDeviceId());
                     if ($port_id) {
                         $fdb[] = new PortsFdb([
