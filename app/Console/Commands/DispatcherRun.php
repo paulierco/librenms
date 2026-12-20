@@ -169,6 +169,7 @@ class DispatcherRun extends LnmsCommand
         $lastUpdateStart = microtime(true);
         $lastClusterCheckin = 0.0;
         $lastClusterConfigReload = microtime(true);
+        $lastGcAt = microtime(true);
         $lastRedisReconnect = 0.0;
         $wasMaster = false;
         $masterToken = null;
@@ -550,6 +551,12 @@ class DispatcherRun extends LnmsCommand
 
             if ($runOnce && $pollQueue === [] && $pollDeferred === [] && $pollerPool->activeCount() === 0) {
                 break;
+            }
+
+            if (($now - $lastGcAt) >= 60.0) {
+                $lastGcAt = $now;
+                gc_collect_cycles();
+                gc_mem_caches();
             }
 
             usleep(50_000);
