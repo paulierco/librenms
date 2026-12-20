@@ -222,7 +222,9 @@ final class PerDeviceMethodResults
 
         $icmpResult = $this->result(PollingMethodType::Icmp);
 
-        return $icmpResult instanceof ProbeResult && ! $icmpResult->isSuccess();
+        return $icmpResult instanceof ProbeResult
+            && ! $icmpResult->isSuccess()
+            && $icmpResult->stat('fast_ping_down') === true;
     }
 
     /**

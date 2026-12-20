@@ -15,6 +15,7 @@ use LibreNMS\Enum\PollingMethodType;
 use LibreNMS\Polling\AsyncIcmpPinger;
 use LibreNMS\Tests\DBTestCase;
 use Mockery;
+use Predis\Connection\Cluster\ClusterInterface;
 
 final class FastPingRunTest extends DBTestCase
 {
@@ -212,6 +213,192 @@ final class FastPingRunTest extends DBTestCase
             $this->assertSame('1', $store["librenms:fastping:device:{$v6Dev->device_id}:icmp"]['up']);
             // Healthy UP written by a different writer survived untouched
             $this->assertSame('1', $store["librenms:fastping:device:{$otherWriterDev->device_id}:icmp"]['up']);
+        } finally {
+            LibrenmsConfig::set('fast_ping.redis_prefix', $origPrefix);
+        }
+    }
+
+    public function testRedisRejectedEvalNonThrowingRawWriteErrorAndPartialPipelineReturnNonZero(): void
+    {
+        $origPrefix = LibrenmsConfig::get('fast_ping.redis_prefix');
+
+        try {
+            LibrenmsConfig::set('fast_ping.redis_prefix', 'librenms:fastping');
+            $devA = $this->createPingableDevice('192.0.2.130', 6);
+            $devB = $this->createPingableDevice('192.0.2.131', 6);
+
+            // 1. Denied EVAL returning error string via Predis executeRaw($args, &$error) must fail nonzero & preserve peer key
+            FastPingRun::setTestHooks(
+                sweepHook: static fn (array $targets): array => array_map(
+                    static fn (array $t): array => [
+                        'device_id' => $t['device_id'],
+                        'hostname' => $t['hostname'],
+                        'ip' => $t['ip'],
+                        'xmt' => 3,
+                        'rcv' => 0,
+                        'duplicates' => 0,
+                        'up' => false,
+                        'unknown' => true,
+                        'min_ms' => 0.0,
+                        'avg_ms' => 0.0,
+                        'max_ms' => 0.0,
+                        'jitter_ms' => 0.0,
+                        'loss_pct' => 100.0,
+                    ],
+                    $targets
+                ),
+                writerId: 'writer-denied-eval',
+            );
+
+            $evalDeniedClient = new class
+            {
+                /** @var array<string, string> */
+                public array $peerStore = ['peer_key' => 'healthy'];
+
+                /**
+                 * @param  list<string>  $args
+                 */
+                public function executeRaw(array $args, ?bool &$error = null): string
+                {
+                    $error = true;
+
+                    return "NOPERM this user has no permissions to run the 'eval' command";
+                }
+            };
+            $evalDeniedConn = new class($evalDeniedClient)
+            {
+                public function __construct(private readonly object $client)
+                {
+                }
+
+                public function client(): object
+                {
+                    return $this->client;
+                }
+            };
+            Redis::shouldReceive('connection')->once()->andReturn($evalDeniedConn);
+
+            $this->artisan('fast-ping:run', ['--once' => true, '--poller-group' => '6'])
+                ->expectsOutputToContain('measured=0, up=0, published=0, unknown=2')
+                ->assertExitCode(1);
+            $this->assertSame('healthy', $evalDeniedClient->peerStore['peer_key']);
+
+            // 2. Non-throwing Predis executeRaw write error (sets &$error = true) must fail nonzero with accurate counts
+            FastPingRun::setTestHooks(
+                sweepHook: static fn (array $targets): array => array_map(
+                    static fn (array $t): array => [
+                        'device_id' => $t['device_id'],
+                        'hostname' => $t['hostname'],
+                        'ip' => $t['ip'],
+                        'xmt' => 3,
+                        'rcv' => 3,
+                        'duplicates' => 0,
+                        'up' => true,
+                        'unknown' => false,
+                        'min_ms' => 1.0,
+                        'avg_ms' => 1.0,
+                        'max_ms' => 1.0,
+                        'jitter_ms' => 0.0,
+                        'loss_pct' => 0.0,
+                    ],
+                    $targets
+                ),
+            );
+
+            $rawWriteErrClient = new class
+            {
+                /**
+                 * @param  callable(object): void  $cb
+                 * @return list<mixed>
+                 */
+                public function pipeline(callable $cb): array
+                {
+                    // Simulate partial pipeline failure: key 1 succeeds (HSET=0 existing field update, EXPIRE=1), key 2 fails (HSET error)
+                    return [0, 1, 'READONLY You cannot write against a read only replica.', 1];
+                }
+
+                /**
+                 * @param  list<string>  $args
+                 */
+                public function executeRaw(array $args, ?bool &$error = null): string
+                {
+                    $error = true;
+
+                    return 'ERR write denied';
+                }
+            };
+            $partialPipeConn = new class($rawWriteErrClient)
+            {
+                public function __construct(private readonly object $client)
+                {
+                }
+
+                public function client(): object
+                {
+                    return $this->client;
+                }
+            };
+            Redis::shouldReceive('connection')->once()->andReturn($partialPipeConn);
+
+            $this->artisan('fast-ping:run', ['--once' => true, '--poller-group' => '6'])
+                ->expectsOutputToContain('measured=2, up=2, published=1, unknown=0')
+                ->assertExitCode(1);
+
+            // 3. Non-throwing direct executeRaw write error (e.g. Predis cluster path) and non-pipeline partial failure
+            $clusterConn = $this->createStub(ClusterInterface::class);
+            $rawDirectErrClient = new class($clusterConn, $devA->device_id)
+            {
+                public function __construct(
+                    private readonly object $conn,
+                    private readonly int $okDeviceId,
+                ) {
+                }
+
+                public function getConnection(): object
+                {
+                    return $this->conn;
+                }
+
+                /**
+                 * @param  callable(object): void  $cb
+                 * @return list<mixed>
+                 */
+                public function pipeline(callable $cb): array
+                {
+                    return [];
+                }
+
+                /**
+                 * @param  list<string>  $args
+                 */
+                public function executeRaw(array $args, ?bool &$error = null): int|string
+                {
+                    $key = $args[1] ?? '';
+                    if (str_ends_with($key, ":{$this->okDeviceId}:icmp")) {
+                        return $args[0] === 'EXPIRE' ? 1 : 0;
+                    }
+                    $error = true;
+
+                    return 'ERR write rejected';
+                }
+            };
+            $rawDirectConn = new class($rawDirectErrClient)
+            {
+                public function __construct(private readonly object $client)
+                {
+                }
+
+                public function client(): object
+                {
+                    return $this->client;
+                }
+            };
+            Redis::shouldReceive('connection')->once()->andReturn($rawDirectConn);
+
+            $this->artisan('fast-ping:run', ['--once' => true, '--poller-group' => '6'])
+                ->expectsOutputToContain('measured=2, up=2, published=1, unknown=0')
+                ->assertExitCode(1);
+            $this->assertGreaterThan(0, $devB->device_id);
         } finally {
             LibrenmsConfig::set('fast_ping.redis_prefix', $origPrefix);
         }

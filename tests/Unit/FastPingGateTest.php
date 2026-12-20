@@ -10,6 +10,7 @@ use App\Models\Device;
 use App\Models\DevicePollingMethod;
 use App\Models\Secret;
 use Illuminate\Database\Eloquent\Collection;
+use LibreNMS\Data\Source\Icmp\Fping;
 use LibreNMS\Data\Source\Icmp\FpingResponse;
 use LibreNMS\Data\Source\Snmp\SnmpBackendInterface;
 use LibreNMS\Data\Source\Snmp\SnmpResponse;
@@ -17,10 +18,12 @@ use LibreNMS\Enum\AddressFamily;
 use LibreNMS\Enum\FpingExitCode;
 use LibreNMS\Enum\PollingMethodType;
 use LibreNMS\Enum\SecretType;
+use LibreNMS\Exceptions\FpingUnparsableLine;
 use LibreNMS\Polling\FastPingGate;
 use LibreNMS\Polling\Method\Config\IcmpConfig;
 use LibreNMS\Polling\Method\Methods\IcmpPollingMethod;
 use LibreNMS\Polling\Method\Methods\SnmpPollingMethod;
+use LibreNMS\Polling\Method\ProbeResult;
 use LibreNMS\Polling\PerDeviceMethodResults;
 use LibreNMS\Tests\TestCase;
 
@@ -198,12 +201,16 @@ final class FastPingGateTest extends TestCase
         $icmpEnabled = $this->makeDeviceWithIcmp(53, enabled: true, affectsAvailability: true);
         $icmpDisabled = $this->makeDeviceWithIcmp(54, enabled: false, affectsAvailability: true);
 
-        // Stale timestamp (90s > 45s) -> falls back to null / never skips SNMP
+        // Stale timestamp (90s > 45s) with complete valid hash -> expires on timestamp check and falls back to null / never skips SNMP
         FastPingGate::setTestHashReader(fn (): array => [
             'up' => '0',
             'xmt' => '3',
             'rcv' => '0',
             'loss_pct' => '100',
+            'target' => '192.0.2.53',
+            'min_ms' => '0',
+            'avg_ms' => '0',
+            'max_ms' => '0',
             'ts' => (string) ($now - 90),
         ]);
         $this->assertNull(FastPingGate::readFpingResponse($icmpEnabled, $now));
@@ -215,9 +222,140 @@ final class FastPingGateTest extends TestCase
             'xmt' => '3',
             'rcv' => '0',
             'loss_pct' => '100',
+            'target' => '192.0.2.54',
             'ts' => (string) ($now - 5),
         ]);
         $this->assertFalse(FastPingGate::shouldSkipSnmpProbe($icmpDisabled, $now));
+    }
+
+    public function testCoordinatorOnlySkipsSnmpForValidatedCachedFastPingDownInBothOrders(): void
+    {
+        LibrenmsConfig::set('fast_ping.enable', true);
+        LibrenmsConfig::set('fast_ping.skip_snmp_when_down', true);
+        LibrenmsConfig::set('fast_ping.stale_seconds', 45);
+
+        $now = time();
+        $freshDown = [
+            'up' => '0',
+            'xmt' => '3',
+            'rcv' => '0',
+            'loss_pct' => '100',
+            'target' => '192.0.2.60',
+            'min_ms' => '0',
+            'avg_ms' => '0',
+            'max_ms' => '0',
+            'ts' => (string) ($now - 5),
+        ];
+        $freshUp = [
+            'up' => '1',
+            'xmt' => '3',
+            'rcv' => '3',
+            'loss_pct' => '0',
+            'target' => '192.0.2.60',
+            'min_ms' => '1.1',
+            'avg_ms' => '1.4',
+            'max_ms' => '1.8',
+            'ts' => (string) ($now - 5),
+        ];
+        $staleDown = [
+            'up' => '0',
+            'xmt' => '3',
+            'rcv' => '0',
+            'loss_pct' => '100',
+            'target' => '192.0.2.60',
+            'min_ms' => '0',
+            'avg_ms' => '0',
+            'max_ms' => '0',
+            'ts' => (string) ($now - 120),
+        ];
+
+        $cases = [
+            'fresh_down' => [
+                'reader' => static fn (): array => $freshDown,
+                'fping' => 'never',
+                'expect_snmp' => 0,
+                'expect_skipped' => [PollingMethodType::Snmp],
+            ],
+            'fresh_up' => [
+                'reader' => static fn (): array => $freshUp,
+                'fping' => 'never',
+                'expect_snmp' => 1,
+                'expect_skipped' => [],
+            ],
+            'stale_local_error' => [
+                'reader' => static fn (): array => $staleDown,
+                'fping' => 'local_error',
+                'expect_snmp' => 1,
+                'expect_skipped' => [],
+            ],
+            'redis_unavailable_parser_throws' => [
+                'reader' => static function (): never {
+                    throw new \RuntimeException('Redis unavailable');
+                },
+                'fping' => 'parser_throws',
+                'expect_snmp' => 1,
+                'expect_skipped' => [],
+            ],
+            'missing_live_unreachable' => [
+                'reader' => static fn (): array => [],
+                'fping' => 'live_down',
+                'expect_snmp' => 1,
+                'expect_skipped' => [],
+            ],
+        ];
+
+        foreach ($cases as $name => $case) {
+            foreach (['icmp_first', 'snmp_first'] as $order) {
+                FastPingGate::setTestHashReader($case['reader']);
+
+                $fpingMock = $this->createMock(Fping::class);
+                if ($case['fping'] === 'never') {
+                    $fpingMock->expects($this->never())->method('ping');
+                } elseif ($case['fping'] === 'local_error') {
+                    $fpingMock->expects($this->once())->method('ping')
+                        ->willReturn(FpingResponse::createError(FpingExitCode::Error, '192.0.2.60'));
+                } elseif ($case['fping'] === 'parser_throws') {
+                    $fpingMock->expects($this->once())->method('ping')
+                        ->willThrowException(new FpingUnparsableLine('garbled output'));
+                } else {
+                    $fpingMock->expects($this->once())->method('ping')
+                        ->willReturn(FpingResponse::artificialDown('192.0.2.60'));
+                }
+                $this->app->instance(Fping::class, $fpingMock);
+
+                $snmpBackend = $this->createMock(SnmpBackendInterface::class);
+                $snmpBackend->expects($this->exactly($case['expect_snmp']))
+                    ->method('get')
+                    ->willReturn(new SnmpResponse(['SNMPv2-MIB::sysObjectID.0' => '.1.3.6.1.4.1.9.1.1']));
+                $this->app->instance(SnmpBackendInterface::class, $snmpBackend);
+                $this->app->instance(SnmpPollingMethod::class, new SnmpPollingMethod($snmpBackend));
+
+                $device = $this->makeDeviceWithIcmpAndSnmp(60, snmpLastCheck: true);
+                $results = new PerDeviceMethodResults($device);
+
+                if ($order === 'icmp_first') {
+                    $results->result(PollingMethodType::Icmp);
+                    $snmpRes = $results->result(PollingMethodType::Snmp);
+                } else {
+                    $snmpRes = $results->result(PollingMethodType::Snmp);
+                    $results->result(PollingMethodType::Icmp);
+                }
+
+                $this->assertSame(
+                    $case['expect_skipped'],
+                    $results->skippedMethods(),
+                    "Unexpected skipped methods for {$name} ({$order})"
+                );
+                $this->assertInstanceOf(ProbeResult::class, $snmpRes);
+                if ($case['expect_snmp'] === 1) {
+                    $this->assertTrue($snmpRes->isSuccess(), "Expected SNMP probe to succeed for {$name} ({$order})");
+                    $this->assertNull($snmpRes->stat('skip_reason'));
+                } else {
+                    $this->assertFalse($snmpRes->isSuccess());
+                    $this->assertSame('fast_ping_down', $snmpRes->stat('skip_reason'));
+                }
+            }
+        }
     }
 
     public function testHighLossLiveHostStaysAliveAndAddressFamilyOrReIpFallsBack(): void

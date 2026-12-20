@@ -694,8 +694,12 @@ class FastPingRun extends LnmsCommand
 
         foreach (array_chunk($updates, self::REDIS_PIPELINE_CHUNK) as $chunk) {
             try {
-                $this->writeRedisChunk($redis, $rawClient, $chunk, $redisTtl);
-                $published += count($chunk);
+                $chunkStats = $this->writeRedisChunk($redis, $rawClient, $chunk, $redisTtl);
+                $published += $chunkStats['published'];
+                $failed += $chunkStats['failed'];
+                if ($chunkStats['failed'] > 0) {
+                    $this->error(sprintf('Redis publish chunk had %d failed key(s) out of %d', $chunkStats['failed'], count($chunk)));
+                }
             } catch (\Throwable $throwable) {
                 $failed += count($chunk);
                 $this->error('Redis publish chunk failed: ' . $throwable->getMessage());
@@ -722,16 +726,20 @@ class FastPingRun extends LnmsCommand
 
     /**
      * @param  list<array{key: string, fields: array<string, string>}>  $chunk
+     * @return array{published: int, failed: int}
      */
-    private function writeRedisChunk(object $redis, mixed $rawClient, array $chunk, int $redisTtl): void
+    private function writeRedisChunk(object $redis, mixed $rawClient, array $chunk, int $redisTtl): array
     {
+        $published = 0;
+        $failed = 0;
+
         if (is_object($rawClient) && method_exists($rawClient, 'pipeline') && method_exists($rawClient, 'executeRaw')) {
             $isPredisCluster = method_exists($rawClient, 'getConnection')
                 && interface_exists(\Predis\Connection\Cluster\ClusterInterface::class)
                 && $rawClient->getConnection() instanceof \Predis\Connection\Cluster\ClusterInterface;
             if (! $isPredisCluster && class_exists(\Predis\Command\RawCommand::class)) {
                 // Predis pipelined RawCommand (bypasses Laravel REDIS_PREFIX; Pipeline has no executeRaw())
-                $rawClient->pipeline(static function ($pipe) use ($chunk, $redisTtl): void {
+                $replies = $rawClient->pipeline(static function ($pipe) use ($chunk, $redisTtl): void {
                     foreach ($chunk as $item) {
                         $hsetArgs = [$item['key']];
                         foreach ($item['fields'] as $f => $v) {
@@ -742,6 +750,18 @@ class FastPingRun extends LnmsCommand
                         $pipe->executeCommand(new \Predis\Command\RawCommand('EXPIRE', [$item['key'], (string) $redisTtl]));
                     }
                 });
+                if (! is_array($replies)) {
+                    return ['published' => 0, 'failed' => count($chunk)];
+                }
+                foreach (array_keys($chunk) as $i) {
+                    $hsetOk = array_key_exists($i * 2, $replies) && self::isRedisWriteOk($replies[$i * 2]);
+                    $expOk = array_key_exists($i * 2 + 1, $replies) && self::isRedisExpireOk($replies[$i * 2 + 1]);
+                    if ($hsetOk && $expOk) {
+                        $published++;
+                    } else {
+                        $failed++;
+                    }
+                }
             } else {
                 foreach ($chunk as $item) {
                     $hsetArgs = ['HSET', $item['key']];
@@ -749,8 +769,19 @@ class FastPingRun extends LnmsCommand
                         $hsetArgs[] = $f;
                         $hsetArgs[] = $v;
                     }
-                    $rawClient->executeRaw($hsetArgs);
-                    $rawClient->executeRaw(['EXPIRE', $item['key'], (string) $redisTtl]);
+                    $hsetErr = false;
+                    $hsetReply = $rawClient->executeRaw($hsetArgs, $hsetErr);
+                    if (! self::isRedisWriteOk($hsetReply, $hsetErr)) {
+                        $failed++;
+                        continue;
+                    }
+                    $expErr = false;
+                    $expReply = $rawClient->executeRaw(['EXPIRE', $item['key'], (string) $redisTtl], $expErr);
+                    if (! self::isRedisExpireOk($expReply, $expErr)) {
+                        $failed++;
+                        continue;
+                    }
+                    $published++;
                 }
             }
         } elseif ($rawClient instanceof \Redis) {
@@ -764,8 +795,17 @@ class FastPingRun extends LnmsCommand
                     $pipe->expire($item['key'], $redisTtl);
                 }
                 $execResult = $pipe->exec();
-                if ($execResult === false) {
+                if (! is_array($execResult)) {
                     throw new \RuntimeException('PhpRedis pipeline exec() returned false');
+                }
+                foreach (array_keys($chunk) as $i) {
+                    $hsetOk = array_key_exists($i * 2, $execResult) && self::isRedisWriteOk($execResult[$i * 2]);
+                    $expOk = array_key_exists($i * 2 + 1, $execResult) && self::isRedisExpireOk($execResult[$i * 2 + 1]);
+                    if ($hsetOk && $expOk) {
+                        $published++;
+                    } else {
+                        $failed++;
+                    }
                 }
             } finally {
                 $rawClient->setOption(\Redis::OPT_PREFIX, is_string($origPrefix) ? $origPrefix : '');
@@ -777,15 +817,35 @@ class FastPingRun extends LnmsCommand
                     $args[] = $f;
                     $args[] = $v;
                 }
-                $rawClient->rawcommand(...$args);
-                $rawClient->rawcommand($item['key'], 'EXPIRE', $item['key'], (string) $redisTtl);
+                $hsetReply = $rawClient->rawcommand(...$args);
+                if (! self::isRedisWriteOk($hsetReply)) {
+                    $failed++;
+                    continue;
+                }
+                $expReply = $rawClient->rawcommand($item['key'], 'EXPIRE', $item['key'], (string) $redisTtl);
+                if (! self::isRedisExpireOk($expReply)) {
+                    $failed++;
+                    continue;
+                }
+                $published++;
             }
         } else {
             foreach ($chunk as $item) {
-                $redis->hMset($item['key'], $item['fields']);
-                $redis->expire($item['key'], $redisTtl);
+                $hsetReply = $redis->hMset($item['key'], $item['fields']);
+                if (! self::isRedisWriteOk($hsetReply)) {
+                    $failed++;
+                    continue;
+                }
+                $expReply = $redis->expire($item['key'], $redisTtl);
+                if (! self::isRedisExpireOk($expReply)) {
+                    $failed++;
+                    continue;
+                }
+                $published++;
             }
         }
+
+        return ['published' => $published, 'failed' => $failed];
     }
 
     private function invalidateOwnedKey(object $redis, mixed $rawClient, string $key, string $writerId, int $generation): bool
@@ -793,24 +853,97 @@ class FastPingRun extends LnmsCommand
         $genStr = (string) $generation;
 
         if (is_object($rawClient) && method_exists($rawClient, 'executeRaw')) {
-            return (int) $rawClient->executeRaw(['EVAL', self::INVALIDATE_OWNED_LUA, '1', $key, $writerId, $genStr]) > 0;
+            $rawError = false;
+            $reply = $rawClient->executeRaw(['EVAL', self::INVALIDATE_OWNED_LUA, '1', $key, $writerId, $genStr], $rawError);
+
+            return self::parseInvalidationReply($reply, $rawError);
         }
 
         if ($rawClient instanceof \Redis) {
             $origPrefix = $rawClient->getOption(\Redis::OPT_PREFIX);
             try {
                 $rawClient->setOption(\Redis::OPT_PREFIX, '');
+                $reply = $rawClient->eval(self::INVALIDATE_OWNED_LUA, [$key, $writerId, $genStr], 1);
 
-                return (int) $rawClient->eval(self::INVALIDATE_OWNED_LUA, [$key, $writerId, $genStr], 1) > 0;
+                return self::parseInvalidationReply($reply);
             } finally {
                 $rawClient->setOption(\Redis::OPT_PREFIX, is_string($origPrefix) ? $origPrefix : '');
             }
         }
 
         if (is_object($rawClient) && is_a($rawClient, 'RedisCluster')) {
-            return (int) $rawClient->rawcommand($key, 'EVAL', self::INVALIDATE_OWNED_LUA, '1', $key, $writerId, $genStr) > 0;
+            $reply = $rawClient->rawcommand($key, 'EVAL', self::INVALIDATE_OWNED_LUA, '1', $key, $writerId, $genStr);
+
+            return self::parseInvalidationReply($reply);
         }
 
-        return (int) $redis->eval(self::INVALIDATE_OWNED_LUA, 1, $key, $writerId, $genStr) > 0;
+        $reply = $redis->eval(self::INVALIDATE_OWNED_LUA, 1, $key, $writerId, $genStr);
+
+        return self::parseInvalidationReply($reply);
+    }
+
+    private static function isRedisErrorObject(mixed $reply): bool
+    {
+        if (! is_object($reply)) {
+            return false;
+        }
+        if (interface_exists(\Predis\Response\ErrorInterface::class) && $reply instanceof \Predis\Response\ErrorInterface) {
+            return true;
+        }
+
+        return method_exists($reply, 'getErrorType');
+    }
+
+    private static function isRedisWriteOk(mixed $reply, bool $rawError = false): bool
+    {
+        if ($rawError || $reply === false || $reply === null || self::isRedisErrorObject($reply)) {
+            return false;
+        }
+        if ($reply === true || (is_int($reply) && $reply >= 0)) {
+            return true;
+        }
+        if (is_string($reply)) {
+            return $reply === 'OK' || ctype_digit($reply);
+        }
+        if ($reply instanceof \Stringable) {
+            return (string) $reply === 'OK';
+        }
+
+        return false;
+    }
+
+    private static function isRedisExpireOk(mixed $reply, bool $rawError = false): bool
+    {
+        if ($rawError || $reply === false || $reply === null || self::isRedisErrorObject($reply)) {
+            return false;
+        }
+        if ($reply === true || $reply === 1) {
+            return true;
+        }
+        if (is_string($reply)) {
+            return $reply === '1' || $reply === 'OK';
+        }
+        if ($reply instanceof \Stringable) {
+            return (string) $reply === 'OK';
+        }
+
+        return false;
+    }
+
+    private static function parseInvalidationReply(mixed $reply, bool $rawError = false): bool
+    {
+        if ($rawError || $reply === false || $reply === null || self::isRedisErrorObject($reply)) {
+            $detail = is_string($reply) ? $reply : ($reply instanceof \Stringable ? (string) $reply : get_debug_type($reply));
+
+            throw new \RuntimeException('Redis EVAL invalidation rejected: ' . $detail);
+        }
+        if (is_int($reply)) {
+            return $reply > 0;
+        }
+        if (is_string($reply) && ctype_digit($reply)) {
+            return ((int) $reply) > 0;
+        }
+
+        throw new \RuntimeException('Unexpected Redis EVAL invalidation reply: ' . (is_string($reply) ? $reply : get_debug_type($reply)));
     }
 }
