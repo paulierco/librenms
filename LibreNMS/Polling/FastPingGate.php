@@ -164,16 +164,22 @@ final class FastPingGate
      */
     private static function readRawHash(string $key): ?array
     {
-        if (self::$hashReader !== null) {
-            return (self::$hashReader)($key);
-        }
-
         try {
+            if (self::$hashReader !== null) {
+                return (self::$hashReader)($key);
+            }
+
             $client = Redis::connection()->client();
 
             // Bypass Laravel's automatic REDIS_PREFIX so raw keys written by `librenms-fast-ping` match
             if (is_object($client) && method_exists($client, 'executeRaw')) {
-                return self::normalizeHashResult($client->executeRaw(['HGETALL', $key]));
+                $rawError = false;
+                $raw = $client->executeRaw(['HGETALL', $key], $rawError);
+                if ($rawError === true) {
+                    return null;
+                }
+
+                return self::normalizeHashResult($raw);
             }
             if (is_object($client) && method_exists($client, 'rawCommand')) {
                 // PhpRedis \RedisCluster requires the routing key as the first argument to rawCommand()
