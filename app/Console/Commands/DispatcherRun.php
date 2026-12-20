@@ -40,6 +40,7 @@ class DispatcherRun extends LnmsCommand
         $this->addOption('timeout', 't', InputOption::VALUE_REQUIRED, 'Per-device poll timeout in seconds');
         $this->addOption('memory-limit-pct', null, InputOption::VALUE_REQUIRED, 'Pause new spawns above this memory %', '85');
         $this->addOption('once', null, InputOption::VALUE_NONE, 'Run a single poller dispatch cycle and exit');
+        $this->addOption('once-stall-timeout', null, InputOption::VALUE_REQUIRED, 'Maximum seconds --once waits without progress before failing', '60');
         $this->addOption('dry-run', null, InputOption::VALUE_NONE, 'Log due jobs without spawning child processes');
         $this->addOption('no-persistent-workers', null, InputOption::VALUE_NONE, 'Spawn a fresh PHP process per device instead of keeping warm OPcache+JIT workers');
     }
@@ -50,6 +51,7 @@ class DispatcherRun extends LnmsCommand
         $pollerName = (string) (LibrenmsConfig::get('distributed_poller_name') ?: (gethostname() ?: 'librenms'));
         $memLimitPct = (float) $this->option('memory-limit-pct');
         $runOnce = (bool) $this->option('once');
+        $onceStallTimeout = max(1.0, (float) $this->option('once-stall-timeout'));
         $dryRun = (bool) $this->option('dry-run');
         $requireDistributed = (bool) LibrenmsConfig::get('distributed_poller', false);
 
@@ -189,6 +191,9 @@ class DispatcherRun extends LnmsCommand
         $lastServicesFetchErr = 0.0;
         $onceFetchFailed = false;
         $onceInfraFailures = 0;
+        $lastOnceProgressAt = microtime(true);
+        $lastOncePendingCount = -1;
+        $expiredUnservedIntervals = 0;
         $reloadAfterDaily = false;
         $lastDiscoverStart = 0.0;
         $lastServicesBucket = -1;
@@ -196,6 +201,10 @@ class DispatcherRun extends LnmsCommand
         $lastBillingPollBucket = -1;
         $lastBillingCalcBucket = -1;
         $lastPingBucket = -1;
+        $cachedPingBucket = -1;
+        /** @var list<int> $cachedPingGroups */
+        $cachedPingGroups = [];
+        $lastPingGroupsErr = 0.0;
         /** @var array<int, array<int, true>> $pingHandledGroups */
         $pingHandledGroups = [];
         /** @var array<string, float> $schedRetryAt */
@@ -228,7 +237,7 @@ class DispatcherRun extends LnmsCommand
         $discoverDeferred = [];
         /** @var list<array{device_id: int, retry_at: float}> $servicesDeferred */
         $servicesDeferred = [];
-        /** @var array<string, array{claim_token: string, exec_token: string, expires_at: float}> $pendingReservations */
+        /** @var array<string, array{claim_key: string, claim_token: string, exec_token: string, expires_at: float}> $pendingReservations */
         $pendingReservations = [];
         /** @var array<string, int> $spawnFailures */
         $spawnFailures = [];
@@ -360,6 +369,8 @@ class DispatcherRun extends LnmsCommand
             &$lastHealthBucket,
             &$lastServicesBucket,
             &$lastPingBucket,
+            &$cachedPingBucket,
+            &$cachedPingGroups,
             &$pingHandledGroups,
             &$schedRetryAt,
             $pollerPool,
@@ -439,6 +450,8 @@ class DispatcherRun extends LnmsCommand
                 $lastPollBucket = -1;
                 $lastServicesBucket = -1;
                 $lastPingBucket = -1;
+                $cachedPingBucket = -1;
+                $cachedPingGroups = [];
                 $pingHandledGroups = [];
                 $schedRetryAt = [];
             } else {
@@ -512,7 +525,7 @@ class DispatcherRun extends LnmsCommand
                 }
             }
 
-            // If startup poller_cluster lookup failed, retry with bounded backoff BEFORE admitting any work
+            // If startup poller_cluster lookup failed or returned invalid settings, retry with bounded backoff BEFORE admitting any work
             if (! $nodeScopeResolved) {
                 if ($now >= $nextNodeLookupAt) {
                     $lookup = self::lookupNodeConfig($nodeId);
@@ -526,6 +539,15 @@ class DispatcherRun extends LnmsCommand
                                 $nodeId,
                                 $pollerGroups === [] ? 'all' : implode(',', $pollerGroups),
                                 $pollerEnabled ? 'on' : 'off',
+                            ));
+                        } else {
+                            $nodeLookupFailures++;
+                            $backoff = min(30.0, 2.0 * (2 ** min($nodeLookupFailures - 1, 4)));
+                            $nextNodeLookupAt = $now + $backoff;
+                            $this->warn(sprintf(
+                                'Withholding work for node %s due to invalid poller_cluster settings (retry in %.0fs)',
+                                $nodeId,
+                                $backoff,
                             ));
                         }
                     } else {
@@ -624,6 +646,7 @@ class DispatcherRun extends LnmsCommand
                     },
                     lockTtl: $runOnce ? null : max(20, $pollerFreq + 15),
                     releaseOnComplete: $runOnce,
+                    expiredUnservedIntervals: $expiredUnservedIntervals,
                 );
             }
 
@@ -662,6 +685,7 @@ class DispatcherRun extends LnmsCommand
                         },
                         lockTtl: max(300, min($discoveryFreq, 1800)),
                         releaseOnComplete: false,
+                        expiredUnservedIntervals: $expiredUnservedIntervals,
                     );
                 }
 
@@ -705,6 +729,7 @@ class DispatcherRun extends LnmsCommand
                         },
                         lockTtl: $servicesFreq + 15,
                         releaseOnComplete: false,
+                        expiredUnservedIntervals: $expiredUnservedIntervals,
                     );
                 }
 
@@ -725,6 +750,7 @@ class DispatcherRun extends LnmsCommand
                             baseDir: $baseDir,
                             pendingReservations: $pendingReservations,
                             inFlightClaims: $inFlightClaims,
+                            expiredUnservedIntervals: $expiredUnservedIntervals,
                         );
                         if ($outcome === self::DISPATCH_HANDLED) {
                             $lastAlertBucket = $alertBucket;
@@ -749,6 +775,7 @@ class DispatcherRun extends LnmsCommand
                             baseDir: $baseDir,
                             pendingReservations: $pendingReservations,
                             inFlightClaims: $inFlightClaims,
+                            expiredUnservedIntervals: $expiredUnservedIntervals,
                         );
                         if ($outcome === self::DISPATCH_HANDLED) {
                             $lastBillingPollBucket = $billingPollBucket;
@@ -771,6 +798,7 @@ class DispatcherRun extends LnmsCommand
                             baseDir: $baseDir,
                             pendingReservations: $pendingReservations,
                             inFlightClaims: $inFlightClaims,
+                            expiredUnservedIntervals: $expiredUnservedIntervals,
                         );
                         if ($outcome === self::DISPATCH_HANDLED) {
                             $lastBillingCalcBucket = $billingCalcBucket;
@@ -783,8 +811,29 @@ class DispatcherRun extends LnmsCommand
                 if ($pingEnabled) {
                     $pingBucket = intdiv((int) $now, $pingFreq) * $pingFreq;
                     if ($pingBucket !== $lastPingBucket) {
-                        try {
-                            $pingGroups = $pollerGroups !== [] ? $pollerGroups : self::fetchActivePollerGroups();
+                        $pingGroupsReady = true;
+                        if ($pollerGroups !== []) {
+                            $pingGroups = $pollerGroups;
+                        } elseif ($cachedPingBucket === $pingBucket) {
+                            $pingGroups = $cachedPingGroups;
+                        } elseif (($now - $lastPingGroupsErr) >= 5.0) {
+                            try {
+                                $cachedPingGroups = self::fetchActivePollerGroups();
+                                $cachedPingBucket = $pingBucket;
+                                $lastPingGroupsErr = 0.0;
+                                $pingGroups = $cachedPingGroups;
+                            } catch (\Throwable $throwable) {
+                                $lastPingGroupsErr = $now;
+                                $pingGroupsReady = false;
+                                $pingGroups = [];
+                                $this->warn('Failed to resolve active poller groups for ping (retrying in 5s): ' . $throwable->getMessage());
+                            }
+                        } else {
+                            $pingGroupsReady = false;
+                            $pingGroups = [];
+                        }
+
+                        if ($pingGroupsReady) {
                             $allHandled = true;
                             foreach ($pingGroups as $groupId) {
                                 if (isset($pingHandledGroups[$pingBucket][$groupId])) {
@@ -807,6 +856,7 @@ class DispatcherRun extends LnmsCommand
                                     baseDir: $baseDir,
                                     pendingReservations: $pendingReservations,
                                     inFlightClaims: $inFlightClaims,
+                                    expiredUnservedIntervals: $expiredUnservedIntervals,
                                 );
                                 if ($outcome === self::DISPATCH_HANDLED) {
                                     $pingHandledGroups[$pingBucket][$groupId] = true;
@@ -820,8 +870,6 @@ class DispatcherRun extends LnmsCommand
                                 $lastPingBucket = $pingBucket;
                                 $pingHandledGroups = [];
                             }
-                        } catch (\Throwable $throwable) {
-                            $this->warn('Failed to resolve active poller groups for ping: ' . $throwable->getMessage());
                         }
                     }
                 }
@@ -856,8 +904,28 @@ class DispatcherRun extends LnmsCommand
                 $emitClusterHealth($now, flushStats: ! $pollerEnabled || $lastClusterCheckin === 0.0);
             }
 
-            if ($runOnce && $pollQueue === [] && $pollDeferred === [] && $pollerPool->activeCount() === 0) {
-                break;
+            if ($runOnce) {
+                $pendingCount = count($pollQueue) + count($pollDeferred);
+                $activeWorkers = $pollerPool->activeCount();
+                if ($pendingCount === 0 && $activeWorkers === 0) {
+                    break;
+                }
+                if ($activeWorkers > 0 || $pendingCount !== $lastOncePendingCount) {
+                    $lastOnceProgressAt = $now;
+                    $lastOncePendingCount = $pendingCount;
+                } elseif (($now - $lastOnceProgressAt) >= $onceStallTimeout) {
+                    $reason = $lock->coordinationMode() === 'unavailable'
+                        ? 'redis=unavailable'
+                        : ($memGate->isUnderPressure() ? 'memory_pressure' : 'pool_capacity');
+                    $this->error(sprintf(
+                        'One-shot dispatch stalled for %.1fs with %d pending device(s) (%s); exiting.',
+                        $now - $lastOnceProgressAt,
+                        $pendingCount,
+                        $reason,
+                    ));
+                    $onceFetchFailed = true;
+                    break;
+                }
             }
 
             if (($now - $lastGcAt) >= 60.0) {
@@ -876,7 +944,8 @@ class DispatcherRun extends LnmsCommand
             $this->info('Draining active workers naturally before post-update reload...');
         }
 
-        $graceSeconds = min(30.0, max(5.0, $pollerTimeout));
+        $graceSeconds = min(20.0, max(5.0, $pollerTimeout));
+        $unresolvedIds = [];
         $interruptedIds = self::drainPoolsGracefully(
             pollerPool: $pollerPool,
             discoveryPool: $discoveryPool,
@@ -886,18 +955,26 @@ class DispatcherRun extends LnmsCommand
             recordResult: $recordResult,
             graceSeconds: $graceSeconds,
             forceKillWaitSeconds: 5.0,
+            unresolvedIds: $unresolvedIds,
         );
         if ($interruptedIds !== []) {
             $this->warn(sprintf(
-                'Terminated %d straggler job(s) after %.0fs drain deadline and released their cycle claims: %s',
+                'Terminated %d straggler job(s) after %.0fs drain deadline: %s',
                 count($interruptedIds),
                 $graceSeconds,
                 implode(', ', $interruptedIds),
             ));
         }
+        if ($unresolvedIds !== []) {
+            $this->error(sprintf(
+                'Shutdown deadline expired with %d job(s) still running (locks retained): %s',
+                count($unresolvedIds),
+                implode(', ', $unresolvedIds),
+            ));
+        }
 
         $this->info(sprintf(
-            'Pure-PHP dispatcher stopped (poll=%d/down=%d/fail=%d/to=%d, discover=%d/fail=%d/to=%d, services=%d/fail=%d/to=%d, sched=%d/fail=%d/to=%d)',
+            'Pure-PHP dispatcher stopped (poll=%d/down=%d/fail=%d/to=%d, discover=%d/fail=%d/to=%d, services=%d/fail=%d/to=%d, sched=%d/fail=%d/to=%d, expired=%d)',
             $summary['poller']['ok'],
             $summary['poller']['down'],
             $summary['poller']['failed'],
@@ -911,6 +988,7 @@ class DispatcherRun extends LnmsCommand
             $summary['sched']['ok'],
             $summary['sched']['failed'],
             $summary['sched']['timed_out'],
+            $expiredUnservedIntervals,
         ));
 
         return ($onceFetchFailed || ($runOnce && $onceInfraFailures > 0)) ? self::FAILURE : self::SUCCESS;
@@ -1065,12 +1143,14 @@ class DispatcherRun extends LnmsCommand
     }
 
     /**
-     * Drain all worker pools naturally up to `$graceSeconds`, then terminate remaining stragglers
-     * and release both their execution locks and cycle claims so replacement work is never blocked.
+     * Drain all worker pools naturally up to `$graceSeconds`, escalate stragglers from SIGTERM
+     * to SIGKILL, confirm child exit before releasing execution and cycle claims, and report
+     * any still-running jobs in `$unresolvedIds` with their locks protected.
      *
      * @param  array<string, array{lock: RedisLock, claim_key: string, claim_token: string, exec_key: string, exec_token: string}>  $inFlightClaims
      * @param  callable(string, array<string, mixed>): void  $recordResult
-     * @return list<string> Interrupted job IDs terminated after the grace deadline.
+     * @param  list<string>|null  $unresolvedIds
+     * @return list<string> Interrupted job IDs that exceeded the natural grace deadline.
      */
     public static function drainPoolsGracefully(
         WorkerPool|PersistentWorkerPool $pollerPool,
@@ -1081,6 +1161,7 @@ class DispatcherRun extends LnmsCommand
         callable $recordResult,
         float $graceSeconds = 15.0,
         float $forceKillWaitSeconds = 5.0,
+        ?array &$unresolvedIds = null,
     ): array {
         if ($pollerPool instanceof PersistentWorkerPool) {
             $pollerPool->beginDrain();
@@ -1146,22 +1227,56 @@ class DispatcherRun extends LnmsCommand
         $servicesPool->terminateAll();
         $schedPool->terminateAll();
 
-        $killDeadline = microtime(true) + max(0.5, $forceKillWaitSeconds);
-        while (
-            microtime(true) < $killDeadline
-            && (
-                $pollerPool->activeCount() > 0
-                || $discoveryPool->activeCount() > 0
-                || $servicesPool->activeCount() > 0
-                || $schedPool->activeCount() > 0
-            )
-        ) {
+        $hasRunningJobs = static fn (): bool => $pollerPool->activeCount() > 0
+            || $discoveryPool->activeCount() > 0
+            || $servicesPool->activeCount() > 0
+            || $schedPool->activeCount() > 0;
+
+        if ($forceKillWaitSeconds > 0.0) {
+            $sigtermWait = min(2.5, max(0.2, $forceKillWaitSeconds / 2.0));
+            $sigtermDeadline = microtime(true) + $sigtermWait;
+            while ($hasRunningJobs() && microtime(true) < $sigtermDeadline) {
+                $reapAll();
+                usleep(50_000);
+            }
             $reapAll();
-            usleep(50_000);
+
+            // Explicitly escalate any remaining WorkerPool stragglers to SIGKILL and wait for exit
+            if ($hasRunningJobs()) {
+                if ($pollerPool instanceof WorkerPool) {
+                    $pollerPool->forceKillAll();
+                }
+                $discoveryPool->forceKillAll();
+                $servicesPool->forceKillAll();
+                $schedPool->forceKillAll();
+
+                $sigkillDeadline = microtime(true) + max(0.5, $forceKillWaitSeconds - $sigtermWait);
+                while ($hasRunningJobs() && microtime(true) < $sigkillDeadline) {
+                    $reapAll();
+                    usleep(50_000);
+                }
+                $reapAll();
+            }
+        } else {
+            $reapAll();
         }
 
-        // Release both exec and cycle claim locks for any interrupted job whose worker did not complete naturally
+        // Only release locks for interrupted jobs confirmed exited; keep still-running jobs protected
+        $stillAliveIds = array_values(array_unique(array_merge(
+            $pollerPool->activeJobIds(),
+            $discoveryPool->activeJobIds(),
+            $servicesPool->activeJobIds(),
+            $schedPool->activeJobIds(),
+        )));
+        $stillAliveSet = array_fill_keys($stillAliveIds, true);
+        if ($unresolvedIds !== null) {
+            $unresolvedIds = $stillAliveIds;
+        }
+
         foreach ($stragglerClaims as $jobId => $claim) {
+            if (isset($stillAliveSet[$jobId])) {
+                continue;
+            }
             $claim['lock']->release($claim['exec_key'], $claim['exec_token']);
             $claim['lock']->release($claim['claim_key'], $claim['claim_token']);
             unset($inFlightClaims[$jobId]);
@@ -1193,7 +1308,7 @@ class DispatcherRun extends LnmsCommand
     }
 
     /**
-     * @param  array<string, array{claim_token: string, exec_token: string, expires_at: float}>  $pendingReservations
+     * @param  array<string, array{claim_key: string, claim_token: string, exec_token: string, expires_at: float}>  $pendingReservations
      */
     private static function prunePendingReservations(array &$pendingReservations, float $now): void
     {
@@ -1210,7 +1325,7 @@ class DispatcherRun extends LnmsCommand
      * @param  callable(int): string  $buildClaimKey
      * @param  callable(int): string  $buildExecKey
      * @param  callable(int): list<string>  $buildCmd
-     * @param  array<string, array{claim_token: string, exec_token: string, expires_at: float}>  $pendingReservations
+     * @param  array<string, array{claim_key: string, claim_token: string, exec_token: string, expires_at: float}>  $pendingReservations
      * @param  array<string, int>  $spawnFailures
      * @param  array<string, array{lock: RedisLock, claim_key: string, claim_token: string, exec_key: string, exec_token: string}>  $inFlightClaims
      * @param  (callable(): void)|null  $onPermanentSpawnFailure
@@ -1233,6 +1348,7 @@ class DispatcherRun extends LnmsCommand
         ?callable $onPermanentSpawnFailure = null,
         ?int $lockTtl = null,
         bool $releaseOnComplete = true,
+        int &$expiredUnservedIntervals = 0,
     ): void {
         // Print dry-run plan immediately regardless of memory-pressure capacity gates and without touching locks
         if ($dryRun) {
@@ -1257,30 +1373,35 @@ class DispatcherRun extends LnmsCommand
             $claimName = $buildClaimKey($deviceId);
             $execName = $buildExecKey($deviceId);
             $jobId = $jobPrefix . $deviceId;
-            $pending = $pendingReservations[$claimName] ?? null;
+            $pending = $pendingReservations[$execName] ?? null;
+            $rolledOver = $pending !== null && $pending['claim_key'] !== $claimName;
+            if ($rolledOver) {
+                $expiredUnservedIntervals++;
+            }
 
             $pair = $lock->acquireClaimAndExecLease(
                 $claimName,
                 $effectiveTtl,
                 $execName,
                 $execTtl,
-                $pending['claim_token'] ?? null,
+                $rolledOver ? null : ($pending['claim_token'] ?? null),
                 $pending['exec_token'] ?? null,
             );
             if ($pair['status'] === RedisLock::STATUS_UNAVAILABLE) {
-                // Keep our reservation tokens so reconnect reconciles ownership idempotently even after an ambiguous disconnect
+                // Index unlaunched reservations by stable exec key so recovery survives both same-interval retries and interval rollovers
                 if ($pair['claim_token'] !== null && $pair['exec_token'] !== null) {
-                    $pendingReservations[$claimName] = [
+                    $pendingReservations[$execName] = [
+                        'claim_key' => $claimName,
                         'claim_token' => $pair['claim_token'],
                         'exec_token' => $pair['exec_token'],
-                        'expires_at' => microtime(true) + $effectiveTtl,
+                        'expires_at' => microtime(true) + max($effectiveTtl, $execTtl),
                     ];
                 }
                 array_unshift($queue, $deviceId);
                 $lock->reconnect();
                 break;
             }
-            unset($pendingReservations[$claimName]);
+            unset($pendingReservations[$execName]);
 
             if ($pair['status'] === RedisLock::STATUS_CLAIM_BUSY) {
                 continue;
@@ -1365,7 +1486,7 @@ class DispatcherRun extends LnmsCommand
      * the pool is full, Redis is unavailable, or process spawning fails.
      *
      * @param  list<string>  $cmd
-     * @param  array<string, array{claim_token: string, exec_token: string, expires_at: float}>  $pendingReservations
+     * @param  array<string, array{claim_key: string, claim_token: string, exec_token: string, expires_at: float}>  $pendingReservations
      * @param  array<string, array{lock: RedisLock, claim_key: string, claim_token: string, exec_key: string, exec_token: string}>  $inFlightClaims
      * @return self::DISPATCH_HANDLED|self::DISPATCH_RETRY
      */
@@ -1381,6 +1502,7 @@ class DispatcherRun extends LnmsCommand
         string $baseDir,
         array &$pendingReservations,
         array &$inFlightClaims,
+        int &$expiredUnservedIntervals = 0,
     ): string {
         if ($dryRun) {
             $this->line("DRY-RUN {$claimName}");
@@ -1392,29 +1514,36 @@ class DispatcherRun extends LnmsCommand
             return self::DISPATCH_RETRY;
         }
 
-        $pending = $pendingReservations[$claimName] ?? null;
+        $execTtl = $execTimeoutSeconds + 15;
+        $pending = $pendingReservations[$execName] ?? null;
+        $rolledOver = $pending !== null && $pending['claim_key'] !== $claimName;
+        if ($rolledOver) {
+            $expiredUnservedIntervals++;
+        }
+
         $pair = $lock->acquireClaimAndExecLease(
             $claimName,
             $claimTtlSeconds,
             $execName,
-            $execTimeoutSeconds + 15,
-            $pending['claim_token'] ?? null,
+            $execTtl,
+            $rolledOver ? null : ($pending['claim_token'] ?? null),
             $pending['exec_token'] ?? null,
         );
 
         if ($pair['status'] === RedisLock::STATUS_UNAVAILABLE) {
             if ($pair['claim_token'] !== null && $pair['exec_token'] !== null) {
-                $pendingReservations[$claimName] = [
+                $pendingReservations[$execName] = [
+                    'claim_key' => $claimName,
                     'claim_token' => $pair['claim_token'],
                     'exec_token' => $pair['exec_token'],
-                    'expires_at' => microtime(true) + $claimTtlSeconds,
+                    'expires_at' => microtime(true) + max($claimTtlSeconds, $execTtl),
                 ];
             }
             $lock->reconnect();
 
             return self::DISPATCH_RETRY;
         }
-        unset($pendingReservations[$claimName]);
+        unset($pendingReservations[$execName]);
 
         if ($pair['status'] === RedisLock::STATUS_CLAIM_BUSY) {
             return self::DISPATCH_HANDLED;

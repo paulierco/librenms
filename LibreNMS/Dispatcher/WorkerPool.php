@@ -178,6 +178,19 @@ final class WorkerPool
     }
 
     /**
+     * Immediately escalate all remaining active child processes to SIGKILL.
+     */
+    public function forceKillAll(): void
+    {
+        $now = microtime(true);
+        foreach ($this->active as &$job) {
+            @proc_terminate($job['proc'], 9);
+            $job['killed_at'] ??= $now;
+        }
+        unset($job);
+    }
+
+    /**
      * @return array{active: int, completed: int, failed: int, timed_out: int}
      */
     public function stats(): array

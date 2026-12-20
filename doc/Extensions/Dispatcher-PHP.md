@@ -14,15 +14,17 @@
 | `-t, --timeout` | `max(30, interval - 10)` | `290` | Per-device poll subprocess timeout in seconds before termination. |
 | `--memory-limit-pct` | — | `85` | Pause spawning new workers when host memory usage exceeds this percentage (`MemoryPressureGate`). |
 | `--no-persistent-workers` | — | `false` | Spawn a fresh PHP process per device instead of reusing persistent warm OPcache+JIT `lnms poller:worker` processes. |
-| `--once` | — | `false` | Execute a single polling dispatch cycle and exit cleanly. |
-| `--dry-run` | — | `false` | Log due devices and verify Redis locks without spawning poller subprocesses. |
+| `--once` | — | `false` | Execute a single polling dispatch cycle and exit cleanly (or exit nonzero if stalled past `--once-stall-timeout`). |
+| `--once-stall-timeout` | — | `60` | Maximum seconds `--once` will wait with zero progress (e.g. Redis unavailable or sustained memory pressure) before exiting nonzero. |
+| `--dry-run` | — | `false` | Validate config/DB queries and print due jobs without acquiring Redis locks, updating cluster health, or spawning subprocesses. |
 
 ## Redis Distributed Locking
 
-`LibreNMS\Dispatcher\RedisLock` uses atomic `SET key owner EX ttl NX` with Lua-based owner-checked `renew()` and `release()`. Both **Predis** (LibreNMS default `REDIS_CLIENT=predis`) and **PhpRedis** (`REDIS_CLIENT=phpredis`) are supported.
+`LibreNMS\Dispatcher\RedisLock` uses atomic single-slot Lua acquisition (`{hash_tag}` claim + execution key pairs) with owner-checked `renew()` and `release()`. Both **Predis** (LibreNMS default `REDIS_CLIENT=predis`) and **PhpRedis** (`REDIS_CLIENT=phpredis`) are supported.
 
-- **Distributed mode (`distributed_poller = true`):** Requires Redis coordination (`redis=enabled`). If Redis is unavailable at startup or mid-cycle, locking reports `unavailable`, queued devices are retained (never silently dropped or split-brained onto local locks), and the main loop automatically reconnects with bounded backoff (including on alert-only or billing-only nodes).
+- **Distributed mode (`distributed_poller = true`):** Requires Redis coordination (`redis=enabled`). If Redis is unavailable at startup or mid-cycle, locking reports `unavailable`, work is withheld (never split-brained onto local locks), and the main loop reconnects with bounded backoff (including on alert-only or billing-only nodes). Unacknowledged, never-launched reservations reconcile idempotently after reconnect — including across interval rollovers, where an expired unserved interval is counted explicitly and the next due interval launches once without touching peer leases.
 - **Standalone single-node mode (`distributed_poller = false`):** Uses Redis when reachable and automatically falls back to local in-process locking (`redis=local`) with periodic expiry pruning.
+- **Upgrading from pre-hash-tag lock keys:** Revisions prior to `{poll:dev:<id>}:exec` used `poll:exec:device:<id>`. Do not mix both key formats on nodes sharing devices or scheduled tasks: stop old dispatchers, wait for active child workers to exit, and start the new revision at a clean interval boundary (the same applies to rollback). Unrelated Redis keys do not need to be flushed.
 
 ## Running Manually or via Systemd
 
