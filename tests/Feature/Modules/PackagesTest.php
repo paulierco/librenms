@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace LibreNMS\Tests\Feature\Modules;
 
+use App\Facades\LibrenmsConfig;
 use App\Models\Package;
 use LibreNMS\Data\Source\Snmp\RawSnmpResponse;
 use LibreNMS\Data\Source\Snmp\SnmpBackendInterface;
@@ -13,6 +14,7 @@ use LibreNMS\Interfaces\Data\DataStorageInterface;
 use LibreNMS\Modules\Packages;
 use LibreNMS\Polling\Method\Methods\SnmpPollingMethod;
 use LibreNMS\Polling\Method\Methods\UnixAgentPollingMethod;
+use LibreNMS\Polling\ModuleThrottle;
 use LibreNMS\Tests\InMemoryDbTestCase;
 use LibreNMS\Tests\Traits\FakesPollingMethods;
 use LibreNMS\Util\ModuleList;
@@ -440,6 +442,148 @@ final class PackagesTest extends InMemoryDbTestCase
         $this->assertSame(2, (new Packages)->cleanup($os->getDevice()));
 
         $this->assertSame(0, Package::where('device_id', $os->getDeviceId())->count());
+    }
+
+    public function testPackageThrottleRetriesAfterAgentUnavailableAndTimeoutFailures(): void
+    {
+        /** @var array<string, array<string, string>> $store */
+        $store = [];
+
+        try {
+            LibrenmsConfig::set('poller_module_throttle.enable', true);
+            LibrenmsConfig::set('poller_module_throttle.intervals', ['packages' => 3600]);
+            ModuleThrottle::setTestHooks(
+                static function (string $k, string $f) use (&$store): mixed {
+                    return $store[$k][$f] ?? null;
+                },
+                static function (string $k, string $f, string $v) use (&$store): void {
+                    $store[$k][$f] = $v;
+                },
+            );
+
+            // 1. Preferred agent unavailable while SNMP is reachable -> incomplete, retry next cycle
+            $osUnavailable = $this->makeOs([PollingMethodType::UnixAgent, PollingMethodType::Snmp]);
+            $this->fakeMethod(UnixAgentPollingMethod::class, false);
+            $snmpReachable = Mockery::mock(SnmpBackendInterface::class);
+            $snmpReachable->shouldReceive('get')->zeroOrMoreTimes()->andReturnUsing(fn (): RawSnmpResponse => $this->snmpProbeResponse());
+            $snmpReachable->shouldReceive('walk')->never();
+            $this->app->instance(SnmpBackendInterface::class, $snmpReachable);
+            $this->app->instance(SnmpPollingMethod::class, new SnmpPollingMethod($snmpReachable));
+
+            $moduleUnavailable = new Packages;
+            $moduleUnavailable->poll($osUnavailable, $this->datastore());
+            $completedUnavailable = $moduleUnavailable->lastRefreshCompleted();
+            if ($completedUnavailable) {
+                ModuleThrottle::recordPolled($osUnavailable->getDeviceId(), 'packages', 1000);
+            }
+            $this->assertFalse($completedUnavailable);
+            $this->assertFalse(ModuleThrottle::shouldSkip($osUnavailable->getDeviceId(), 'packages', false, 1300));
+
+            // 2. Agent connects then read times out (DataSourceUnavailable) -> keep inventory, retry next cycle
+            $osAgentTimeout = $this->makeOs([PollingMethodType::UnixAgent, PollingMethodType::Snmp]);
+            Package::factory()->create([
+                'device_id' => $osAgentTimeout->getDeviceId(),
+                'name' => 'bash',
+                'manager' => 'rpm',
+                'arch' => 'x86_64',
+                'version' => '5.2.0',
+                'polling_method' => PollingMethodType::UnixAgent,
+            ]);
+            $this->fakeMethod(UnixAgentPollingMethod::class, true, [
+                'output' => "<<<rpm>>>\nbash 5.2.0 3 x86_64 12345\n",
+                'time' => 15,
+                'timed_out' => true,
+            ]);
+            $snmpUnused = Mockery::mock(SnmpBackendInterface::class);
+            $snmpUnused->shouldReceive('get')->zeroOrMoreTimes()->andReturnUsing(fn (): RawSnmpResponse => $this->snmpProbeResponse());
+            $snmpUnused->shouldReceive('walk')->never();
+            $this->app->instance(SnmpBackendInterface::class, $snmpUnused);
+            $this->app->instance(SnmpPollingMethod::class, new SnmpPollingMethod($snmpUnused));
+
+            $moduleAgentTimeout = new Packages;
+            $moduleAgentTimeout->poll($osAgentTimeout, $this->datastore());
+            $completedAgentTimeout = $moduleAgentTimeout->lastRefreshCompleted();
+            if ($completedAgentTimeout) {
+                ModuleThrottle::recordPolled($osAgentTimeout->getDeviceId(), 'packages', 1000);
+            }
+            $this->assertFalse($completedAgentTimeout);
+            $this->assertSame(['bash'], Package::where('device_id', $osAgentTimeout->getDeviceId())->pluck('name')->all());
+            $this->assertFalse(ModuleThrottle::shouldSkip($osAgentTimeout->getDeviceId(), 'packages', false, 1300));
+
+            // 3. SNMP availability probe succeeds, then hrSWInstalledTable walk times out -> keep inventory, retry next cycle
+            $osSnmpTimeout = $this->makeOs([PollingMethodType::Snmp]);
+            Package::factory()->create([
+                'device_id' => $osSnmpTimeout->getDeviceId(),
+                'name' => 'bash',
+                'manager' => 'host-res',
+                'arch' => 'amd64',
+                'version' => '5.2.0',
+                'polling_method' => PollingMethodType::Snmp,
+            ]);
+            $snmpTimeout = Mockery::mock(SnmpBackendInterface::class);
+            $snmpTimeout->shouldReceive('get')->zeroOrMoreTimes()->andReturnUsing(fn (): RawSnmpResponse => $this->snmpProbeResponse());
+            $snmpTimeout->shouldReceive('walk')
+                ->once()
+                ->withArgs(fn (string $target, string $oid): bool => $oid === 'HOST-RESOURCES-MIB::hrSWInstalledTable')
+                ->andReturn(new RawSnmpResponse('', 'Timeout: No Response from 10.0.0.1', 1));
+            $this->app->instance(SnmpBackendInterface::class, $snmpTimeout);
+            $this->app->instance(SnmpPollingMethod::class, new SnmpPollingMethod($snmpTimeout));
+
+            $moduleSnmpTimeout = new Packages;
+            $moduleSnmpTimeout->poll($osSnmpTimeout, $this->datastore());
+            $completedSnmpTimeout = $moduleSnmpTimeout->lastRefreshCompleted();
+            if ($completedSnmpTimeout) {
+                ModuleThrottle::recordPolled($osSnmpTimeout->getDeviceId(), 'packages', 1000);
+            }
+            $this->assertFalse($completedSnmpTimeout);
+            $this->assertSame(['bash'], Package::where('device_id', $osSnmpTimeout->getDeviceId())->pluck('name')->all());
+            $this->assertFalse(ModuleThrottle::shouldSkip($osSnmpTimeout->getDeviceId(), 'packages', false, 1300));
+        } finally {
+            ModuleThrottle::setTestHooks();
+            LibrenmsConfig::set('poller_module_throttle.enable', false);
+        }
+    }
+
+    public function testPackageThrottleSkipsAfterCompletedNonEmptyAndEmptyRefreshes(): void
+    {
+        /** @var array<string, array<string, string>> $store */
+        $store = [];
+
+        try {
+            LibrenmsConfig::set('poller_module_throttle.enable', true);
+            LibrenmsConfig::set('poller_module_throttle.intervals', ['packages' => 3600]);
+            ModuleThrottle::setTestHooks(
+                static function (string $k, string $f) use (&$store): mixed {
+                    return $store[$k][$f] ?? null;
+                },
+                static function (string $k, string $f, string $v) use (&$store): void {
+                    $store[$k][$f] = $v;
+                },
+            );
+
+            // Nonempty inventory synchronized -> cooldown starts
+            $osNonEmpty = $this->makeOs([PollingMethodType::Snmp]);
+            $this->fakeSnmpInstalledPackages([
+                ['index' => 1, 'name' => 'bash_5.2.0_amd64'],
+            ]);
+            $moduleNonEmpty = new Packages;
+            $moduleNonEmpty->poll($osNonEmpty, $this->datastore());
+            $this->assertTrue($moduleNonEmpty->lastRefreshCompleted());
+            ModuleThrottle::recordPolled($osNonEmpty->getDeviceId(), 'packages', 1000);
+            $this->assertTrue(ModuleThrottle::shouldSkip($osNonEmpty->getDeviceId(), 'packages', false, 1300));
+
+            // Successful empty inventory (table unsupported/empty without connection error) -> cooldown starts
+            $osEmpty = $this->makeOs([PollingMethodType::Snmp]);
+            $this->fakeSnmpInstalledPackages([]);
+            $moduleEmpty = new Packages;
+            $moduleEmpty->poll($osEmpty, $this->datastore());
+            $this->assertTrue($moduleEmpty->lastRefreshCompleted());
+            ModuleThrottle::recordPolled($osEmpty->getDeviceId(), 'packages', 1000);
+            $this->assertTrue(ModuleThrottle::shouldSkip($osEmpty->getDeviceId(), 'packages', false, 1300));
+        } finally {
+            ModuleThrottle::setTestHooks();
+            LibrenmsConfig::set('poller_module_throttle.enable', false);
+        }
     }
 
     /**

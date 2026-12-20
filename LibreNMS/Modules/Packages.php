@@ -14,14 +14,22 @@ use LibreNMS\Interfaces\Data\DataStorageInterface;
 use LibreNMS\Interfaces\Discovery\PackagesDiscovery;
 use LibreNMS\Interfaces\Module;
 use LibreNMS\Interfaces\RemovesMethodData;
+use LibreNMS\Interfaces\ReportsRefreshCompletion;
 use LibreNMS\OS;
 
 /**
  * Collect the installed software packages of a device.
  */
-class Packages implements Module, RemovesMethodData
+class Packages implements Module, RemovesMethodData, ReportsRefreshCompletion
 {
     use SyncsModels;
+
+    private bool $lastRefreshCompleted = false;
+
+    public function lastRefreshCompleted(): bool
+    {
+        return $this->lastRefreshCompleted;
+    }
 
     /**
      * @return string[]
@@ -54,9 +62,12 @@ class Packages implements Module, RemovesMethodData
     public function discover(OS $os): void
     {
         $device = $os->getDevice();
+        $this->lastRefreshCompleted = false;
+        $incomplete = false;
 
         foreach ($this->enabledMethods($device) as $type) {
             if (! $os->getMethodResults()->isAvailable($type)) {
+                $incomplete = true;
                 break;
             }
 
@@ -64,17 +75,28 @@ class Packages implements Module, RemovesMethodData
                 $packages = $os->dataSource($type, PackagesDiscovery::class)?->discoverPackages() ?? new Collection;
             } catch (DataSourceUnavailable $e) {
                 Log::warning("{$type->value}: {$e->getMessage()}");
+                $incomplete = true;
                 break;
             }
 
             if ($packages->isNotEmpty()) {
                 ModuleModelObserver::observe(Package::class);
                 $this->syncModelsFromMethod($device, 'packages', $type, $packages);
+                $this->lastRefreshCompleted = true;
 
                 Log::info("{$type->value}: {$packages->count()} packages");
 
                 return;
             }
+            // a timed-out fetch is incomplete, so do not fall back to the next method — keep the existing inventory
+            if ($os->getMethodResults()->result($type)?->stat('timed_out')) {
+                $incomplete = true;
+                break;
+            }
+        }
+
+        if (! $incomplete) {
+            $this->lastRefreshCompleted = true;
         }
 
         Log::info('No packages found, keeping existing packages');

@@ -64,6 +64,7 @@ class SnmpQueryOptions
         public bool $valueOnly = false,
         public bool $extendedIndex = false,
         public bool $allowUnderscores = false,
+        public bool $noMibs = false,
     ) {
     }
 

@@ -44,14 +44,14 @@ trait QBridgeMib
      */
     protected function dot1qTpFdbPorts(): array
     {
-        $table = SnmpQuery::walk('Q-BRIDGE-MIB::dot1qTpFdbPort')->table(1);
+        $table = SnmpQuery::walk('Q-BRIDGE-MIB::dot1qTpFdbPort')->throwIfConnectionError()->table(1);
         if (empty($table)) {
             return [];
         }
 
         if (! is_array(array_first($table)['Q-BRIDGE-MIB::dot1qTpFdbPort'] ?? null)) {
             $byMac = [];
-            foreach (SnmpQuery::walk('Q-BRIDGE-MIB::dot1qTpFdbAddress')->pluck() as $row => $mac) {
+            foreach (SnmpQuery::walk('Q-BRIDGE-MIB::dot1qTpFdbAddress')->throwIfConnectionError()->pluck() as $row => $mac) {
                 $byMac[$mac] = $table[$row]['Q-BRIDGE-MIB::dot1qTpFdbPort'] ?? 0;
             }
 
@@ -60,7 +60,7 @@ trait QBridgeMib
 
         // The table is indexed by dot1qVlanFdbId, which is indexed by dot1qVlanTimeMark (ignored) and VLAN number
         $fdbIdToVlan = [];
-        foreach (SnmpQuery::walk('Q-BRIDGE-MIB::dot1qVlanFdbId')->table(2) as $timeMark) {
+        foreach (SnmpQuery::walk('Q-BRIDGE-MIB::dot1qVlanFdbId')->throwIfConnectionError()->table(2) as $timeMark) {
             foreach ((array) $timeMark as $vlan => $data) {
                 // Skip if $data is not an array (can happen with malformed SNMP responses)
                 if (is_array($data) && isset($data['Q-BRIDGE-MIB::dot1qVlanFdbId'])) {
