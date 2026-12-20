@@ -1022,7 +1022,7 @@ final class FastPollerReviewRegressionTest extends DBTestCase
             'write_redis' => $writeRedisSim,
         ]);
         $this->assertFalse($resNewerGuard['ok']);
-        $this->assertSame((string) ($ts + 30), $sim->redisHashes["librenms:fastpoller:device:{$rejectedDev->device_id}:processors"]['ts'] ?? null);
+        $this->assertSame(['ts' => (string) ($ts + 30)], $sim->redisHashes["librenms:fastpoller:device:{$rejectedDev->device_id}:processors"]);
     }
 
     public function testPortRateFlushChecksPerPortSampleTimestampInBothDirections(): void

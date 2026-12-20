@@ -999,6 +999,11 @@ LUA;
         return ['status' => self::LEASE_ACQUIRED, 'fence' => $epoch];
     }
 
+    private static function isRawRedisError(bool $error): bool
+    {
+        return $error;
+    }
+
     /**
      * Release all lease fields owned by `$token` in the in-memory hash while preserving `__fence` and `__hash_exp`.
      *
@@ -1109,7 +1114,7 @@ LUA;
                 if (is_object($client) && method_exists($client, 'executeRaw')) {
                     $rawError = false;
                     $res = $client->executeRaw(array_merge(['EVAL', self::LUA_LEASE_ACQUIRE, '1', $leaseKey], $args), $rawError);
-                    if ($rawError === true || $res === false || ! is_numeric($res)) {
+                    if (self::isRawRedisError($rawError) || $res === false || ! is_numeric($res)) {
                         return ['status' => self::LEASE_ERROR, 'fence' => 0];
                     }
                     $epoch = (int) $res;

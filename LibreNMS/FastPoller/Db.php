@@ -1185,7 +1185,7 @@ final class Db
         return $this->withRetry(fn (): int => $this->runInTransaction(function () use ($sortedGroups, $verifyLease): int {
             // Lock all device_id=0 fence-epoch metadata rows in deterministic attrib_id order to prevent deadlocks
             $sel = $this->pdo->prepare(
-                "SELECT attrib_id, attrib_type, attrib_value FROM devices_attribs "
+                'SELECT attrib_id, attrib_type, attrib_value FROM devices_attribs '
                 . "WHERE device_id = 0 AND (attrib_type = 'fast_poller_epoch_seq' OR attrib_type LIKE 'fast_poller_scope_epoch:%') "
                 . 'ORDER BY attrib_id ASC FOR UPDATE'
             );

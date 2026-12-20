@@ -714,13 +714,7 @@ final class FastPollerRunner
                             if ($did <= 0 || isset($checkedDevices[$did])) {
                                 continue;
                             }
-                            $hasOk = false;
-                            foreach ($flagMap as $flag) {
-                                if (($st[$flag] ?? null) === true) {
-                                    $hasOk = true;
-                                    break;
-                                }
-                            }
+                            $hasOk = array_any($flagMap, fn (string $flag): bool => ($st[$flag] ?? null) === true);
                             if ($hasOk) {
                                 $unchangedToVerify[$did] = max($unchangedToVerify[$did] ?? 0, (int) ($st['ts'] ?? $cycleTs));
                             }
