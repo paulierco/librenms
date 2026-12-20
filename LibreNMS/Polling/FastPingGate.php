@@ -175,7 +175,7 @@ final class FastPingGate
             if (is_object($client) && method_exists($client, 'executeRaw')) {
                 $rawError = false;
                 $raw = $client->executeRaw(['HGETALL', $key], $rawError);
-                if ($rawError === true) {
+                if (self::isRawRedisError($rawError)) {
                     return null;
                 }
 
@@ -273,5 +273,10 @@ final class FastPingGate
         }
 
         return $out;
+    }
+
+    private static function isRawRedisError(bool $error): bool
+    {
+        return $error;
     }
 }
