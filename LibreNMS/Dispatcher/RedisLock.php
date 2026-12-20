@@ -39,7 +39,7 @@ LUA;
     /** @var array<string, string> Last acquired token per lock name (fallback when caller omits explicit token). */
     private array $lastTokens = [];
 
-    /** @var array<string, float> Expiration timestamps for $lastTokens so TTL-only claim leases never leak memory. */
+    /** @var array<string, float> Expiration timestamps for lastTokens so TTL-only claim leases never leak memory. */
     private array $lastTokenExpiry = [];
 
     private float $lastLocalPrune = 0.0;
