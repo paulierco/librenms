@@ -1155,7 +1155,7 @@ final class FastPollerReviewRegressionTest extends DBTestCase
         $rateCfg = Config::fromToml(
             "[general]\npoller_groups = [911]\nrequire_lease = true\n"
             . "[polling]\nsnmp_interval_secs = 60\n"
-            . "[database]\nwrite_back_enabled = true\nrate_flush_interval_secs = 0\n"
+            . "[database]\nwrite_back_enabled = true\nrate_flush_interval_secs = 1\n"
             . "[redis]\nenabled = true\n"
             . "[rrdcached]\nenabled = true\n"
         );
