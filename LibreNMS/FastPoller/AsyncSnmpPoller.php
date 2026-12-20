@@ -1502,6 +1502,7 @@ final class AsyncSnmpPoller
         };
 
         $groups = [];
+        /** @var array<string, bool> $walked */
         $walked = [];
         foreach (self::PORT_GROUPS as $group) {
             $filtered = [];

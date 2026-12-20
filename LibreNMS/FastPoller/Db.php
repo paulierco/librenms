@@ -7,19 +7,19 @@ namespace LibreNMS\FastPoller;
 final class Db
 {
     public \PDO $pdo;
-    private string $dsn = '';
-    private string $dbUser = '';
-    private string $dbPass = '';
+    private string $dsn;
+    private string $dbUser;
+    private string $dbPass;
     private string $appKeyRaw = '';
     private int $savepointSeq = 0;
-    public bool $hasPollingMethodsSecrets = false;
-    public bool $hasLegacySnmpCols = false;
-    public bool $hasMempoolPollingMethod = false;
-    public bool $hasDevicesAttribsTable = false;
-    public bool $hasStorageTable = false;
-    public bool $hasBgpPeersTable = false;
-    public bool $hasBgpPeersCbgpTable = false;
-    public bool $hasConfigTable = false;
+    public bool $hasPollingMethodsSecrets;
+    public bool $hasLegacySnmpCols;
+    public bool $hasMempoolPollingMethod;
+    public bool $hasDevicesAttribsTable;
+    public bool $hasStorageTable;
+    public bool $hasBgpPeersTable;
+    public bool $hasBgpPeersCbgpTable;
+    public bool $hasConfigTable;
 
     /**
      * @param  array<int, mixed>  $pdoOptions  Optional PDO driver options (e.g. TLS/SSL CA settings from Laravel DB config).

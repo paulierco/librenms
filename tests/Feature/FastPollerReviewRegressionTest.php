@@ -28,7 +28,7 @@ final class FastPollerReviewRegressionTest extends DBTestCase
 
     protected function tearDown(): void
     {
-        Sinks::setTestLeaseHandler(null, null);
+        Sinks::setTestLeaseHandler(null);
         parent::tearDown();
     }
 
@@ -383,7 +383,6 @@ final class FastPollerReviewRegressionTest extends DBTestCase
 
         DB::table('processors')->insert([
             'device_id' => $device->device_id,
-            'entPhysicalIndex' => 1,
             'processor_oid' => '.1.3.6.1.2.1.25.3.3.1.2.1',
             'processor_index' => '1',
             'processor_type' => 'hr',
@@ -403,6 +402,7 @@ final class FastPollerReviewRegressionTest extends DBTestCase
             {
             }
 
+            /** @param  array<int, mixed>  $options */
             public function prepare(string $query, array $options = []): \PDOStatement|false
             {
                 if (str_contains($query, 'devices_attribs')) {

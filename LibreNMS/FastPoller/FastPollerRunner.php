@@ -33,6 +33,7 @@ final class FastPollerRunner
         $leaseToken = (gethostname() ?: 'node') . ':' . getmypid() . ':' . bin2hex(random_bytes(6));
 
         $poller = new AsyncSnmpPoller();
+        /** @var array<string, mixed> $state */
         $state = [
             'prev_port_counters' => [],
             'held_lease_groups' => null,
@@ -77,12 +78,12 @@ final class FastPollerRunner
             return $res['ok'] ? 0 : 1;
         }
 
-        while (self::$running) {
+        while (self::isRunning()) {
             $start = microtime(true);
             self::executeCycle($cfg, $state, $ops);
             $intervalSecs = max(5, (int) ($state['interval_secs'] ?? 60));
             $sleep = $intervalSecs - (microtime(true) - $start);
-            while (self::$running && $sleep > 0) {
+            while (self::isRunning() && $sleep > 0) {
                 $chunk = min($sleep, 0.5);
                 usleep((int) ($chunk * 1_000_000));
                 $sleep = $intervalSecs - (microtime(true) - $start);
@@ -91,6 +92,11 @@ final class FastPollerRunner
         $releaseHeld();
 
         return 0;
+    }
+
+    private static function isRunning(): bool
+    {
+        return self::$running;
     }
 
     /**
@@ -109,7 +115,6 @@ final class FastPollerRunner
         if (! ($state['hot_path'] ?? null) instanceof HotPathEngine) {
             $state['hot_path'] = new HotPathEngine();
         }
-        /** @var HotPathEngine $hotPath */
         $hotPath = $state['hot_path'];
         if (! is_array($state['prev_port_counters'] ?? null)) {
             $state['prev_port_counters'] = [];

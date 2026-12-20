@@ -28,7 +28,7 @@ final class FastPollerTest extends TestCase
     protected function tearDown(): void
     {
         FastPoller::setTestReaders(null);
-        Sinks::setTestLeaseHandler(null, null);
+        Sinks::setTestLeaseHandler(null);
         parent::tearDown();
     }
 
@@ -333,12 +333,12 @@ final class FastPollerTest extends TestCase
     public function testDbResolveModuleEnabledRespectsDeviceOsAndGlobalPrecedence(): void
     {
         LibrenmsConfig::set('poller_modules.processors', true);
-        $this->assertTrue(\LibreNMS\FastPoller\Db::resolveModuleEnabled(1, 'testos_policy', 'processors', []));
-        $this->assertFalse(\LibreNMS\FastPoller\Db::resolveModuleEnabled(1, 'testos_policy', 'processors', ['processors' => false]));
+        $this->assertTrue(Db::resolveModuleEnabled(1, 'testos_policy', 'processors', []));
+        $this->assertFalse(Db::resolveModuleEnabled(1, 'testos_policy', 'processors', ['processors' => false]));
 
         LibrenmsConfig::set('os.testos_policy.poller_modules.processors', false);
-        $this->assertFalse(\LibreNMS\FastPoller\Db::resolveModuleEnabled(1, 'testos_policy', 'processors', []));
-        $this->assertTrue(\LibreNMS\FastPoller\Db::resolveModuleEnabled(1, 'testos_policy', 'processors', ['processors' => true]));
+        $this->assertFalse(Db::resolveModuleEnabled(1, 'testos_policy', 'processors', []));
+        $this->assertTrue(Db::resolveModuleEnabled(1, 'testos_policy', 'processors', ['processors' => true]));
     }
 
     public function testHotPathEngineNegativeScalingRolloverNonFiniteAndPrune(): void
@@ -462,16 +462,10 @@ final class FastPollerTest extends TestCase
         );
 
         $now = 1_750_000_000;
-        $redisMap = ['librenms:fastpoller:device:42:ports_php_sync:ts' => (string) ($now - 10)];
-        FastPoller::setTestReaders(
-            static function (string $key, string $field) use (&$redisMap): ?string {
-                return $redisMap["{$key}:{$field}"] ?? null;
-            },
-        );
-        $genericDevice = ['device_id' => 42, 'os' => 'generic', 'hardware' => 'SwitchX'];
-
         $log = new class
         {
+            /** @var array<string, string> */
+            public array $redisMap = [];
             /** @var list<array{ports:bool, procs:bool}> */
             public array $polled = [];
             /** @var list<int> */
@@ -479,6 +473,11 @@ final class FastPollerTest extends TestCase
             /** @var list<int> */
             public array $procWrites = [];
         };
+        $log->redisMap['librenms:fastpoller:device:42:ports_php_sync:ts'] = (string) ($now - 10);
+        FastPoller::setTestReaders(
+            static fn (string $key, string $field): ?string => $log->redisMap["{$key}:{$field}"] ?? null,
+        );
+        $genericDevice = ['device_id' => 42, 'os' => 'generic', 'hardware' => 'SwitchX'];
 
         $reloadCb = static fn (): Config => Config::fromToml(FastPollerRun::renderRuntimeToml([0], 60, 32, false, false));
         $makeOps = static fn (int $cycleTs): array => [
@@ -523,15 +522,15 @@ final class FastPollerTest extends TestCase
 
                 return count($pu) + count($pru);
             },
-            'write_redis' => static function (Config $c, array $states) use (&$redisMap): int {
+            'write_redis' => static function (Config $c, array $states) use ($log): int {
                 $count = 0;
                 foreach ($states as $st) {
                     if (($st['ports_ok'] ?? null) === true) {
-                        $redisMap["librenms:fastpoller:device:{$st['device_id']}:ports:ts"] = (string) $st['ts'];
+                        $log->redisMap["librenms:fastpoller:device:{$st['device_id']}:ports:ts"] = (string) $st['ts'];
                         $count++;
                     }
                     if (($st['procs_ok'] ?? null) === true) {
-                        $redisMap["librenms:fastpoller:device:{$st['device_id']}:processors:ts"] = (string) $st['ts'];
+                        $log->redisMap["librenms:fastpoller:device:{$st['device_id']}:processors:ts"] = (string) $st['ts'];
                         $count++;
                     }
                 }
@@ -604,7 +603,7 @@ final class FastPollerTest extends TestCase
         // Non-SNMP method auto-enablement overrides OS=false, while device=false still wins over method
         LibrenmsConfig::set('poller_modules.mempools', true);
         LibrenmsConfig::set('os.testos_mth.poller_modules.mempools', false);
-        $this->assertFalse(Db::resolveModuleEnabled(1, 'testos_mth', 'mempools', [], null));
+        $this->assertFalse(Db::resolveModuleEnabled(1, 'testos_mth', 'mempools', []));
         $this->assertTrue(Db::resolveModuleEnabled(1, 'testos_mth', 'mempools', [], true));
         $this->assertFalse(Db::resolveModuleEnabled(1, 'testos_mth', 'mempools', ['mempools' => false], true));
 

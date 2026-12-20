@@ -19,7 +19,7 @@ final class FastPollerEngineTest extends TestCase
 {
     protected function tearDown(): void
     {
-        Sinks::setTestLeaseHandler(null, null);
+        Sinks::setTestLeaseHandler(null);
         parent::tearDown();
     }
 
@@ -1371,7 +1371,7 @@ while (microtime(true) < $deadline) {
     $inVal = $pollNum >= 2 ? 160000 : 100000;
     $outVal = $pollNum >= 2 ? 80000 : 50000;
     $vbl = '';
-    if ($p['tag'] === Ber::PDU_GET_BULK) {
+    if ($p['tag'] === Ber::PDU_GETBULK) {
         foreach (array_column($p['varbinds'], 0) as $oid) {
             if (str_ends_with($oid, '.1')) {
                 $next = preg_replace('/\.1$/', '.2', $oid);
@@ -1556,6 +1556,13 @@ PHP;
             public array $rrdWritersByDev = [];
             /** @var array<int, list<string>> */
             public array $sqlWritersByDev = [];
+
+            public function reset(): void
+            {
+                $this->store = [];
+                $this->rrdWritersByDev = [];
+                $this->sqlWritersByDev = [];
+            }
         };
 
         Sinks::setTestLeaseHandler(
@@ -1651,9 +1658,7 @@ PHP;
         $this->assertSame(['workerC'], $clock->sqlWritersByDev[4]);
 
         // 4. Reverse: all-groups [] acquires after release, then explicit [2] must stand by
-        $clock->store = [];
-        $clock->rrdWritersByDev = [];
-        $clock->sqlWritersByDev = [];
+        $clock->reset();
         $resAll2 = $runWorker('workerAll2', $makeCfg('[]'));
         $resExplicit = $runWorker('worker2', $makeCfg('[2]'));
         $this->assertSame('acquired', $resAll2['lease_status']);
@@ -1802,7 +1807,7 @@ PHP;
         );
 
         // 1. Real unreachable Redis server returns LEASE_ERROR (not contention) and fails cycle without polling SNMP
-        Sinks::setTestLeaseHandler(null, null);
+        Sinks::setTestLeaseHandler(null);
         $realErr = Sinks::acquireGroupLeaseDetailed($writeCfg, [1], 'tok-err', 60);
         $this->assertSame(Sinks::LEASE_ERROR, $realErr['status']);
 
