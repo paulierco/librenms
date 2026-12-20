@@ -1227,22 +1227,17 @@ class DispatcherRun extends LnmsCommand
         $servicesPool->terminateAll();
         $schedPool->terminateAll();
 
-        $hasRunningJobs = static fn (): bool => $pollerPool->activeCount() > 0
-            || $discoveryPool->activeCount() > 0
-            || $servicesPool->activeCount() > 0
-            || $schedPool->activeCount() > 0;
-
         if ($forceKillWaitSeconds > 0.0) {
             $sigtermWait = min(2.5, max(0.2, $forceKillWaitSeconds / 2.0));
             $sigtermDeadline = microtime(true) + $sigtermWait;
-            while ($hasRunningJobs() && microtime(true) < $sigtermDeadline) {
+            while (self::poolsHaveRunningJobs($pollerPool, $discoveryPool, $servicesPool, $schedPool) && microtime(true) < $sigtermDeadline) {
                 $reapAll();
                 usleep(50_000);
             }
             $reapAll();
 
             // Explicitly escalate any remaining WorkerPool stragglers to SIGKILL and wait for exit
-            if ($hasRunningJobs()) {
+            if (self::poolsHaveRunningJobs($pollerPool, $discoveryPool, $servicesPool, $schedPool)) {
                 if ($pollerPool instanceof WorkerPool) {
                     $pollerPool->forceKillAll();
                 }
@@ -1251,7 +1246,7 @@ class DispatcherRun extends LnmsCommand
                 $schedPool->forceKillAll();
 
                 $sigkillDeadline = microtime(true) + max(0.5, $forceKillWaitSeconds - $sigtermWait);
-                while ($hasRunningJobs() && microtime(true) < $sigkillDeadline) {
+                while (self::poolsHaveRunningJobs($pollerPool, $discoveryPool, $servicesPool, $schedPool) && microtime(true) < $sigkillDeadline) {
                     $reapAll();
                     usleep(50_000);
                 }
@@ -1283,6 +1278,21 @@ class DispatcherRun extends LnmsCommand
         }
 
         return $interruptedIds;
+    }
+
+    /**
+     * @phpstan-impure
+     */
+    private static function poolsHaveRunningJobs(
+        WorkerPool|PersistentWorkerPool $pollerPool,
+        WorkerPool $discoveryPool,
+        WorkerPool $servicesPool,
+        WorkerPool $schedPool,
+    ): bool {
+        return $pollerPool->activeCount() > 0
+            || $discoveryPool->activeCount() > 0
+            || $servicesPool->activeCount() > 0
+            || $schedPool->activeCount() > 0;
     }
 
     /**
