@@ -163,24 +163,33 @@ trait BridgeMib
 
     public function pollStpInstances(Collection $stpInstances): Collection
     {
-        return $stpInstances->each(function (Stp $instance): void {
-            $data = SnmpQuery::context("$instance->vlan", 'vlan-')->enumStrings()->get([
+        $updates = [];
+
+        foreach ($stpInstances as $key => $instance) {
+            $updates[$key] = SnmpQuery::context("$instance->vlan", 'vlan-')->enumStrings()->get([
                 'BRIDGE-MIB::dot1dStpTimeSinceTopologyChange.0',
                 'BRIDGE-MIB::dot1dStpTopChanges.0',
                 'BRIDGE-MIB::dot1dStpDesignatedRoot.0',
-            ])->values();
+            ])->throwIfConnectionError()->values();
+        }
 
+        foreach ($stpInstances as $key => $instance) {
+            $data = $updates[$key];
             $instance->timeSinceTopologyChange = substr($data['BRIDGE-MIB::dot1dStpTimeSinceTopologyChange.0'] ?? '', 0, -2) ?: 0;
             if (isset($data['BRIDGE-MIB::dot1dStpTopChanges.0'])) {
                 $instance->topChanges = $data['BRIDGE-MIB::dot1dStpTopChanges.0'];
             }
             $instance->designatedRoot = Mac::parseBridge($data['BRIDGE-MIB::dot1dStpDesignatedRoot.0'] ?? '')->hex();
             $instance->rootBridge = $instance->bridgeAddress == $instance->designatedRoot; // dr might have changed
-        });
+        }
+
+        return $stpInstances;
     }
 
     public function pollStpPorts(Collection $stpPorts): Collection
     {
+        $responses = [];
+
         foreach ($stpPorts->groupBy('vlan') as $vlan => $vlan_ports) {
             $vlan_ports = $vlan_ports->keyBy('port_index');
             $oids = $vlan_ports->keys()->sort()->reduce(function ($carry, $base_port) {
@@ -192,17 +201,24 @@ trait BridgeMib
                 return $carry;
             }, []);
 
-            SnmpQuery::context("$vlan", 'vlan-')->enumStrings()->get($oids)
-                ->mapTable(function ($data, $base_port) use ($vlan, $vlan_ports) {
-                    $port = $vlan_ports->get($base_port);
-                    $port->vlan = $vlan;
-                    $port->state = $data['BRIDGE-MIB::dot1dStpPortState'] ?? 'unknown';
-                    $port->enable = $data['BRIDGE-MIB::dot1dStpPortEnable'] ?? 'unknown';
-                    $port->designatedRoot = Mac::parseBridge($data['BRIDGE-MIB::dot1dStpPortDesignatedRoot'] ?? '')->hex();
-                    $port->designatedBridge = Mac::parseBridge($data['BRIDGE-MIB::dot1dStpPortDesignatedBridge'] ?? '')->hex();
+            $responses[$vlan] = [
+                'ports' => $vlan_ports,
+                'response' => SnmpQuery::context("$vlan", 'vlan-')->enumStrings()->get($oids)->throwIfConnectionError(),
+            ];
+        }
 
-                    return $port;
-                });
+        foreach ($responses as $vlan => $entry) {
+            $vlan_ports = $entry['ports'];
+            $entry['response']->mapTable(function ($data, $base_port) use ($vlan, $vlan_ports) {
+                $port = $vlan_ports->get($base_port);
+                $port->vlan = $vlan;
+                $port->state = $data['BRIDGE-MIB::dot1dStpPortState'] ?? 'unknown';
+                $port->enable = $data['BRIDGE-MIB::dot1dStpPortEnable'] ?? 'unknown';
+                $port->designatedRoot = Mac::parseBridge($data['BRIDGE-MIB::dot1dStpPortDesignatedRoot'] ?? '')->hex();
+                $port->designatedBridge = Mac::parseBridge($data['BRIDGE-MIB::dot1dStpPortDesignatedBridge'] ?? '')->hex();
+
+                return $port;
+            });
         }
 
         return $stpPorts;
@@ -287,7 +303,7 @@ trait BridgeMib
      */
     protected function dot1dTpFdbPorts(string $vlanContext = ''): array
     {
-        $table = SnmpQuery::context($vlanContext, 'vlan-')->walk('BRIDGE-MIB::dot1dTpFdbPort')->table();
+        $table = SnmpQuery::context($vlanContext, 'vlan-')->walk('BRIDGE-MIB::dot1dTpFdbPort')->throwIfConnectionError()->table();
         $ports = $table['BRIDGE-MIB::dot1dTpFdbPort'] ?? [];
 
         if (str_contains((string) array_key_first($ports), ':')) {
@@ -295,7 +311,7 @@ trait BridgeMib
         }
 
         $byMac = [];
-        foreach (SnmpQuery::context($vlanContext, 'vlan-')->walk('BRIDGE-MIB::dot1dTpFdbAddress')->pluck() as $row => $mac) {
+        foreach (SnmpQuery::context($vlanContext, 'vlan-')->walk('BRIDGE-MIB::dot1dTpFdbAddress')->throwIfConnectionError()->pluck() as $row => $mac) {
             $byMac[$mac] = $ports[$row] ?? 0;
         }
 

@@ -60,6 +60,9 @@ final class ModuleThrottle
     /** @var (callable(string, string, string, int): void)|null */
     private static $redisHashWriter;
 
+    /** @var (callable(): float)|null */
+    private static $clock;
+
     public static function isEnabled(): bool
     {
         return (bool) LibrenmsConfig::get('poller_module_throttle.enable', false);
@@ -103,7 +106,7 @@ final class ModuleThrottle
             return false;
         }
 
-        $nowTs = $now !== null ? (float) $now : microtime(true);
+        $nowTs = $now !== null ? (float) $now : self::now();
         $prefix = self::redisPrefix();
 
         try {
@@ -142,7 +145,7 @@ final class ModuleThrottle
             return;
         }
 
-        $nowStr = $timestamp !== null ? sprintf('%.6f', $timestamp) : sprintf('%.6f', microtime(true));
+        $nowStr = $timestamp !== null ? sprintf('%.6f', $timestamp) : sprintf('%.6f', self::now());
         $prefix = self::redisPrefix();
         $ttl = max($interval * 2, 3600);
 
@@ -159,22 +162,29 @@ final class ModuleThrottle
             return;
         }
 
-        $nowStr = $now !== null ? (string) $now : sprintf('%.6f', microtime(true));
+        $nowStr = $now !== null ? (string) $now : sprintf('%.6f', self::now());
         $prefix = self::redisPrefix();
 
         self::writeHashField("{$prefix}:device:{$deviceId}:force", 'ts', $nowStr, 86400);
     }
 
+    public static function now(): float
+    {
+        return self::$clock !== null ? (self::$clock)() : microtime(true);
+    }
+
     /**
-     * Test hook to inject fake Redis hash reader/writer closures.
+     * Test hook to inject fake Redis hash reader/writer and clock closures.
      *
      * @param  (callable(string, string): mixed)|null  $reader
      * @param  (callable(string, string, string, int): void)|null  $writer
+     * @param  (callable(): float)|null  $clock
      */
-    public static function setTestHooks(?callable $reader = null, ?callable $writer = null): void
+    public static function setTestHooks(?callable $reader = null, ?callable $writer = null, ?callable $clock = null): void
     {
         self::$redisHashReader = $reader;
         self::$redisHashWriter = $writer;
+        self::$clock = $clock;
     }
 
     private static function redisPrefix(): string

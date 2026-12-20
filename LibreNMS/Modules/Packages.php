@@ -14,12 +14,13 @@ use LibreNMS\Interfaces\Data\DataStorageInterface;
 use LibreNMS\Interfaces\Discovery\PackagesDiscovery;
 use LibreNMS\Interfaces\Module;
 use LibreNMS\Interfaces\RemovesMethodData;
+use LibreNMS\Interfaces\ReportsRefreshCompletion;
 use LibreNMS\OS;
 
 /**
  * Collect the installed software packages of a device.
  */
-class Packages implements Module, RemovesMethodData
+class Packages implements Module, RemovesMethodData, ReportsRefreshCompletion
 {
     use SyncsModels;
 

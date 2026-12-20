@@ -9,14 +9,23 @@ use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\Log;
 use LibreNMS\DB\BulkTableSync;
 use LibreNMS\Enum\PollingMethodType;
+use LibreNMS\Exceptions\DataSourceUnavailable;
 use LibreNMS\Interfaces\Data\DataStorageInterface;
 use LibreNMS\Interfaces\Module;
+use LibreNMS\Interfaces\ReportsRefreshCompletion;
 use LibreNMS\OS;
 use LibreNMS\Traits\RequiresPollingMethod;
 
-class FdbTable implements Module
+class FdbTable implements Module, ReportsRefreshCompletion
 {
     use RequiresPollingMethod;
+
+    private bool $lastRefreshCompleted = false;
+
+    public function lastRefreshCompleted(): bool
+    {
+        return $this->lastRefreshCompleted;
+    }
 
     /**
      * @return string[]
@@ -40,9 +49,17 @@ class FdbTable implements Module
     public function discover(OS $os): void
     {
         $device = $os->getDevice();
+        $this->lastRefreshCompleted = false;
 
-        $rows = $os->discoverFdbTable()
-            ->filter(fn (PortsFdb $fdb): bool => strlen((string) $fdb->mac_address) === 12);
+        try {
+            $rows = $os->discoverFdbTable()
+                ->filter(fn (PortsFdb $fdb): bool => strlen((string) $fdb->mac_address) === 12);
+        } catch (DataSourceUnavailable $e) {
+            Log::warning("fdb-table: {$e->getMessage()}");
+
+            return;
+        }
+
         $sync = new BulkTableSync($device->portsFdb(), 'mac_address');
         // Retain history, refresh last-seen time, and preserve known ports when
         // an agent returns an incomplete bridge port table.
@@ -51,6 +68,7 @@ class FdbTable implements Module
 
             return $row;
         });
+        $this->lastRefreshCompleted = true;
         Log::info("FDB: {$counts['inserted']} added, {$counts['updated']} updated, {$counts['unchanged']} unchanged, {$counts['deleted']} duplicates removed");
     }
 

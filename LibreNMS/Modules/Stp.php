@@ -29,17 +29,27 @@ namespace LibreNMS\Modules;
 use App\Models\Device;
 use App\Models\PortStp;
 use App\Observers\ModuleModelObserver;
+use Illuminate\Support\Facades\Log;
 use LibreNMS\DB\SyncsModels;
 use LibreNMS\Enum\PollingMethodType;
+use LibreNMS\Exceptions\DataSourceUnavailable;
 use LibreNMS\Interfaces\Data\DataStorageInterface;
 use LibreNMS\Interfaces\Module;
+use LibreNMS\Interfaces\ReportsRefreshCompletion;
 use LibreNMS\OS;
 use LibreNMS\Traits\RequiresPollingMethod;
 
-class Stp implements Module
+class Stp implements Module, ReportsRefreshCompletion
 {
     use SyncsModels;
     use RequiresPollingMethod;
+
+    private bool $lastRefreshCompleted = false;
+
+    public function lastRefreshCompleted(): bool
+    {
+        return $this->lastRefreshCompleted;
+    }
 
     /**
      * @inheritDoc
@@ -75,9 +85,18 @@ class Stp implements Module
     public function poll(OS $os, DataStorageInterface $datastore): void
     {
         $device = $os->getDevice();
+        $this->lastRefreshCompleted = false;
 
         $instances = $device->stpInstances;
-        $instances = $os->pollStpInstances($instances);
+
+        try {
+            $instances = $os->pollStpInstances($instances);
+        } catch (DataSourceUnavailable $e) {
+            Log::warning("stp: {$e->getMessage()}");
+
+            return;
+        }
+
         ModuleModelObserver::observe(\App\Models\Stp::class, 'Instances');
         $this->syncModels($device, 'stpInstances', $instances);
         ModuleModelObserver::done();
@@ -86,6 +105,8 @@ class Stp implements Module
         ModuleModelObserver::observe(PortStp::class, 'Ports');
         $this->syncModels($device, 'stpPorts', $ports);
         ModuleModelObserver::done();
+
+        $this->lastRefreshCompleted = true;
     }
 
     public function dataExists(Device $device): bool
