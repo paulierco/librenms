@@ -42,7 +42,7 @@ class FastPingRun extends LnmsCommand
     /** @var (callable(list<int>): list<array{device_id:int, hostname:string, ip:string}>)|null */
     private static $targetLoaderHook;
 
-    private static ?string $testWriterId;
+    private static ?string $testWriterId = null;
 
     private static int $testGeneration = 0;
 
