@@ -628,6 +628,9 @@ final class FastPollerReviewRegressionTest extends DBTestCase
     {
         $group1 = 906;
         $group2 = 907;
+        LibrenmsConfig::set('rrd.enable', true);
+        LibrenmsConfig::set('rrdcached', 'unix:/run/rrdcached/rrdcached.sock');
+        LibrenmsConfig::set('fast_poller.redis_prefix', 'librenms:fastpoller');
         LibrenmsConfig::set('fast_poller.enable', true);
         LibrenmsConfig::set('fast_poller.skip_php_processors', true);
         LibrenmsConfig::set('fast_poller.stale_seconds', 180);
@@ -826,6 +829,9 @@ final class FastPollerReviewRegressionTest extends DBTestCase
     public function testMixedBatchSuppressesOnlyRejectedSqlMarkerAndPreservesUnchangedPortEligibility(): void
     {
         $group = 908;
+        LibrenmsConfig::set('rrd.enable', true);
+        LibrenmsConfig::set('rrdcached', 'unix:/run/rrdcached/rrdcached.sock');
+        LibrenmsConfig::set('fast_poller.redis_prefix', 'librenms:fastpoller');
         LibrenmsConfig::set('fast_poller.enable', true);
         LibrenmsConfig::set('fast_poller.skip_php_ports', true);
         LibrenmsConfig::set('fast_poller.skip_php_processors', true);
