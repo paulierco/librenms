@@ -51,6 +51,8 @@ final class PersistentWorkerPool
 
     private int $spawnedWorkers = 0;
 
+    private bool $draining = false;
+
     public function __construct(
         private int $maxWorkers,
         private readonly MemoryPressureGate $memGate,
@@ -105,6 +107,35 @@ final class PersistentWorkerPool
         }
 
         return $busy;
+    }
+
+    /**
+     * @return list<string>
+     */
+    public function activeJobIds(): array
+    {
+        $ids = [];
+        foreach ($this->workers as $worker) {
+            if ($worker['busy'] && $worker['job_id'] !== null) {
+                $ids[] = $worker['job_id'];
+            }
+        }
+
+        return $ids;
+    }
+
+    /**
+     * Stop keeping idle workers alive and allow busy workers to finish naturally before shutdown.
+     */
+    public function beginDrain(): void
+    {
+        $this->draining = true;
+        foreach (array_keys($this->workers) as $slotId) {
+            if (! $this->workers[$slotId]['busy']) {
+                @fwrite($this->workers[$slotId]['stdin'], "quit\n");
+                $this->destroyWorker($slotId, forceKill: false);
+            }
+        }
     }
 
     public function poolSize(): int
@@ -312,8 +343,8 @@ final class PersistentWorkerPool
                     'error' => $error,
                 ];
 
-                // Retire recycling or surplus workers immediately before another job can be written to their stdin
-                if ($recycling || count($this->workers) > $this->maxWorkers) {
+                // Retire draining, recycling, or surplus workers immediately before another job can be written to their stdin
+                if ($this->draining || $recycling || count($this->workers) > $this->maxWorkers) {
                     if (! $recycling) {
                         @fwrite($this->workers[$slotId]['stdin'], "quit\n");
                     }

@@ -5,10 +5,15 @@ declare(strict_types=1);
 namespace LibreNMS\Tests\Unit;
 
 use App\Console\Commands\DispatcherRun;
+use Illuminate\Console\OutputStyle;
+use Illuminate\Redis\Connections\Connection;
 use LibreNMS\Dispatcher\MemoryPressureGate;
+use LibreNMS\Dispatcher\PersistentWorkerPool;
 use LibreNMS\Dispatcher\RedisLock;
 use LibreNMS\Dispatcher\WorkerPool;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Console\Input\ArrayInput;
+use Symfony\Component\Console\Output\BufferedOutput;
 
 final class DispatcherPhpTest extends TestCase
 {
@@ -145,7 +150,7 @@ final class DispatcherPhpTest extends TestCase
         file_put_contents($tmpScript, "<?php\n\$line = fgets(STDIN);\nusleep(50000);\nexit(0);\n");
         try {
             $gate = new MemoryPressureGate(99.0, '/nonexistent', '/nonexistent', '/nonexistent');
-            $pool = new \LibreNMS\Dispatcher\PersistentWorkerPool(2, $gate, $tmpScript, sys_get_temp_dir());
+            $pool = new PersistentWorkerPool(2, $gate, $tmpScript, sys_get_temp_dir());
             $this->assertTrue($pool->dispatch('poll:17', 17, 5.0));
             $this->assertTrue($pool->isDeviceInFlight(17));
             // Must reject dispatching the same device while it is still in flight
@@ -172,7 +177,7 @@ final class DispatcherPhpTest extends TestCase
 
     public function testRedisLockDropsConnectionWithoutLocalFallbackAndRequestsReconnect(): void
     {
-        $conn = $this->createStub(\Illuminate\Redis\Connections\Connection::class);
+        $conn = $this->createStub(Connection::class);
         $conn->method('__call')->willReturnCallback(static function (string $method): never {
             throw new \RuntimeException("Redis down on {$method}");
         });
@@ -364,5 +369,622 @@ final class DispatcherPhpTest extends TestCase
             @unlink($dir . '/memory.stat');
             @rmdir($dir);
         }
+    }
+
+    public function testDispatchIntervalSingletonRetriesOnBusyExecAndDeduplicatesPeers(): void
+    {
+        // Exercise both local mode and distributed Redis test double
+        $sharedStore = $this->makeFakeRedisStore();
+
+        $makeRedisConn = function () use ($sharedStore): Connection {
+            return $this->makeFakeRedisConnection($sharedStore);
+        };
+
+        /** @var array<string, array{0: RedisLock, 1: ?RedisLock}> $backends */
+        $backends = [
+            'local' => [
+                new RedisLock('test:', 'node-a'),
+                null,
+            ],
+            'redis' => [
+                new RedisLock('test:', 'node-a', $makeRedisConn(), requireDistributed: true),
+                new RedisLock('test:', 'node-b', $makeRedisConn(), requireDistributed: true),
+            ],
+        ];
+
+        foreach ($backends as $mode => [$lockA, $lockB]) {
+            $sharedStore->keys = [];
+            $sharedStore->failNext = null;
+            $cmd = $this->makeDispatcherCommand();
+            $pool = new WorkerPool(4);
+            $pending = [];
+            $inFlight = [];
+
+            // 00:55: previous cycle (bucket 0) acquires claim+exec and is still running
+            $prev = $lockA->acquireClaimAndExecLease('{alerts}:cycle:0', 75, '{alerts}:exec', 75);
+            $this->assertSame(RedisLock::STATUS_ACQUIRED, $prev['status'], "Failed prev acquire in {$mode}");
+
+            // 01:00: new cycle (bucket 60) sees busy exec lock -> must return DISPATCH_RETRY and NOT retain cycle:60 claim
+            $outcomeBusy = $cmd->dispatchIntervalSingleton(
+                pool: $pool,
+                lock: $lockA,
+                claimName: '{alerts}:cycle:60',
+                execName: '{alerts}:exec',
+                claimTtlSeconds: 75,
+                execTimeoutSeconds: 55,
+                cmd: [PHP_BINARY, '-r', 'usleep(40000); exit(0);'],
+                dryRun: false,
+                baseDir: sys_get_temp_dir(),
+                pendingReservations: $pending,
+                inFlightClaims: $inFlight,
+            );
+            $this->assertSame(DispatcherRun::DISPATCH_RETRY, $outcomeBusy, "Busy exec must retry in {$mode}");
+            $this->assertSame(0, $pool->activeCount());
+
+            // 01:01: old job finishes and releases exec lock
+            $this->assertTrue($lockA->release('{alerts}:exec', $prev['exec_token']));
+
+            // Retry within the same interval must acquire claim+exec and launch ONCE
+            $outcomeRetry = $cmd->dispatchIntervalSingleton(
+                pool: $pool,
+                lock: $lockA,
+                claimName: '{alerts}:cycle:60',
+                execName: '{alerts}:exec',
+                claimTtlSeconds: 75,
+                execTimeoutSeconds: 55,
+                cmd: [PHP_BINARY, '-r', 'usleep(40000); exit(0);'],
+                dryRun: false,
+                baseDir: sys_get_temp_dir(),
+                pendingReservations: $pending,
+                inFlightClaims: $inFlight,
+            );
+            $this->assertSame(DispatcherRun::DISPATCH_HANDLED, $outcomeRetry, "Retry after exec finish must handle in {$mode}");
+            $this->assertSame(1, $pool->activeCount());
+
+            $this->waitForPool($pool);
+            $this->assertSame(1, $pool->stats()['completed']);
+
+            // 01:20: staggered second node (or same node) sees peer's retained cycle:60 claim -> HANDLED with zero duplicate launch
+            $peerLock = $lockB ?? $lockA;
+            $peerPool = new WorkerPool(4);
+            $peerPending = [];
+            $peerInFlight = [];
+            $outcomePeer = $cmd->dispatchIntervalSingleton(
+                pool: $peerPool,
+                lock: $peerLock,
+                claimName: '{alerts}:cycle:60',
+                execName: '{alerts}:exec',
+                claimTtlSeconds: 75,
+                execTimeoutSeconds: 55,
+                cmd: [PHP_BINARY, '-r', 'exit(0);'],
+                dryRun: false,
+                baseDir: sys_get_temp_dir(),
+                pendingReservations: $peerPending,
+                inFlightClaims: $peerInFlight,
+            );
+            $this->assertSame(DispatcherRun::DISPATCH_HANDLED, $outcomePeer, "Staggered peer must see handled in {$mode}");
+            $this->assertSame(0, $peerPool->activeCount());
+            $this->assertSame(0, $peerPool->stats()['completed']);
+        }
+    }
+
+    public function testRedisDisconnectBeforeAndAfterWriteRecoversIdempotentlyWithoutTouchingPeer(): void
+    {
+        $store = $this->makeFakeRedisStore();
+
+        $cmd = $this->makeDispatcherCommand();
+        $redisRef = new \ReflectionProperty(RedisLock::class, 'redis');
+
+        // Case A: Disconnect BEFORE atomic Lua write executes on Redis
+        $lock = new RedisLock('test:', 'node-a', $this->makeFakeRedisConnection($store), requireDistributed: true);
+        $pool = new WorkerPool(4);
+        $queue = [17];
+        $deferred = [];
+        $pending = [];
+        $spawnFailures = [];
+        $inFlight = [];
+        $store->failNext = 'before';
+
+        $cmd->drainDeviceQueue(
+            queue: $queue,
+            deferred: $deferred,
+            pool: $pool,
+            lock: $lock,
+            buildClaimKey: static fn (int $id): string => "{poll:dev:{$id}}:cycle:60",
+            buildExecKey: static fn (int $id): string => "{poll:dev:{$id}}:exec",
+            jobPrefix: 'poll:',
+            timeout: 30.0,
+            dryRun: false,
+            baseDir: sys_get_temp_dir(),
+            buildCmd: static fn (int $id): array => [PHP_BINARY, '-r', 'usleep(20000); exit(0);'],
+            pendingReservations: $pending,
+            spawnFailures: $spawnFailures,
+            inFlightClaims: $inFlight,
+            lockTtl: 75,
+            releaseOnComplete: false,
+        );
+        $this->assertSame([17], $queue);
+        $this->assertArrayHasKey('{poll:dev:17}:cycle:60', $pending);
+        $this->assertSame(0, $pool->activeCount());
+
+        // Simulate reconnect to the same Redis keyspace
+        $redisRef->setValue($lock, $this->makeFakeRedisConnection($store));
+        $cmd->drainDeviceQueue(
+            queue: $queue,
+            deferred: $deferred,
+            pool: $pool,
+            lock: $lock,
+            buildClaimKey: static fn (int $id): string => "{poll:dev:{$id}}:cycle:60",
+            buildExecKey: static fn (int $id): string => "{poll:dev:{$id}}:exec",
+            jobPrefix: 'poll:',
+            timeout: 30.0,
+            dryRun: false,
+            baseDir: sys_get_temp_dir(),
+            buildCmd: static fn (int $id): array => [PHP_BINARY, '-r', 'usleep(20000); exit(0);'],
+            pendingReservations: $pending,
+            spawnFailures: $spawnFailures,
+            inFlightClaims: $inFlight,
+            lockTtl: 75,
+            releaseOnComplete: false,
+        );
+        $this->assertSame([], $queue);
+        $this->assertArrayNotHasKey('{poll:dev:17}:cycle:60', $pending);
+        $this->assertSame(1, $pool->activeCount());
+        $this->waitForPool($pool);
+        $this->assertSame(1, $pool->stats()['completed']);
+
+        // Case B: Disconnect AFTER Redis wrote both claim and exec keys (ambiguous reply)
+        $queue = [18];
+        $store->failNext = 'after';
+        $cmd->drainDeviceQueue(
+            queue: $queue,
+            deferred: $deferred,
+            pool: $pool,
+            lock: $lock,
+            buildClaimKey: static fn (int $id): string => "{poll:dev:{$id}}:cycle:60",
+            buildExecKey: static fn (int $id): string => "{poll:dev:{$id}}:exec",
+            jobPrefix: 'poll:',
+            timeout: 30.0,
+            dryRun: false,
+            baseDir: sys_get_temp_dir(),
+            buildCmd: static fn (int $id): array => [PHP_BINARY, '-r', 'usleep(20000); exit(0);'],
+            pendingReservations: $pending,
+            spawnFailures: $spawnFailures,
+            inFlightClaims: $inFlight,
+            lockTtl: 75,
+            releaseOnComplete: false,
+        );
+        $this->assertSame([18], $queue);
+        $this->assertArrayHasKey('test:{poll:dev:18}:cycle:60', $store->keys);
+        $this->assertArrayHasKey('{poll:dev:18}:cycle:60', $pending);
+        $this->assertSame(0, $pool->activeCount());
+
+        // Reconnect must reconcile our exact reservation tokens and launch ONCE (not treat as busy!)
+        $redisRef->setValue($lock, $this->makeFakeRedisConnection($store));
+        $cmd->drainDeviceQueue(
+            queue: $queue,
+            deferred: $deferred,
+            pool: $pool,
+            lock: $lock,
+            buildClaimKey: static fn (int $id): string => "{poll:dev:{$id}}:cycle:60",
+            buildExecKey: static fn (int $id): string => "{poll:dev:{$id}}:exec",
+            jobPrefix: 'poll:',
+            timeout: 30.0,
+            dryRun: false,
+            baseDir: sys_get_temp_dir(),
+            buildCmd: static fn (int $id): array => [PHP_BINARY, '-r', 'usleep(20000); exit(0);'],
+            pendingReservations: $pending,
+            spawnFailures: $spawnFailures,
+            inFlightClaims: $inFlight,
+            lockTtl: 75,
+            releaseOnComplete: false,
+        );
+        $this->assertSame([], $queue);
+        $this->assertSame(1, $pool->activeCount());
+        $this->waitForPool($pool);
+        $this->assertSame(2, $pool->stats()['completed']);
+
+        // Case C: Disconnect before write + peer acquires while disconnected -> must NOT launch or release peer token
+        $queue = [19];
+        $store->failNext = 'before';
+        $cmd->drainDeviceQueue(
+            queue: $queue,
+            deferred: $deferred,
+            pool: $pool,
+            lock: $lock,
+            buildClaimKey: static fn (int $id): string => "{poll:dev:{$id}}:cycle:60",
+            buildExecKey: static fn (int $id): string => "{poll:dev:{$id}}:exec",
+            jobPrefix: 'poll:',
+            timeout: 30.0,
+            dryRun: false,
+            baseDir: sys_get_temp_dir(),
+            buildCmd: static fn (int $id): array => [PHP_BINARY, '-r', 'exit(0);'],
+            pendingReservations: $pending,
+            spawnFailures: $spawnFailures,
+            inFlightClaims: $inFlight,
+            lockTtl: 75,
+            releaseOnComplete: false,
+        );
+        $store->keys['test:{poll:dev:19}:cycle:60'] = 'node-peer:token999';
+        $redisRef->setValue($lock, $this->makeFakeRedisConnection($store));
+        $cmd->drainDeviceQueue(
+            queue: $queue,
+            deferred: $deferred,
+            pool: $pool,
+            lock: $lock,
+            buildClaimKey: static fn (int $id): string => "{poll:dev:{$id}}:cycle:60",
+            buildExecKey: static fn (int $id): string => "{poll:dev:{$id}}:exec",
+            jobPrefix: 'poll:',
+            timeout: 30.0,
+            dryRun: false,
+            baseDir: sys_get_temp_dir(),
+            buildCmd: static fn (int $id): array => [PHP_BINARY, '-r', 'exit(0);'],
+            pendingReservations: $pending,
+            spawnFailures: $spawnFailures,
+            inFlightClaims: $inFlight,
+            lockTtl: 75,
+            releaseOnComplete: false,
+        );
+        $this->assertSame([], $queue);
+        $this->assertSame(0, $pool->activeCount());
+        $this->assertSame('node-peer:token999', $store->keys['test:{poll:dev:19}:cycle:60']);
+    }
+
+    public function testGracefulDrainLetsFastJobFinishAndReleasesStragglerClaims(): void
+    {
+        $cmd = $this->makeDispatcherCommand();
+        $lock = new RedisLock('test:', 'node-a');
+        $pollerPool = new WorkerPool(4);
+        $discoveryPool = new WorkerPool(2);
+        $servicesPool = new WorkerPool(2);
+        $schedPool = new WorkerPool(2);
+        $queue = [10, 11];
+        $deferred = [];
+        $pending = [];
+        $spawnFailures = [];
+        $inFlight = [];
+
+        $cmd->drainDeviceQueue(
+            queue: $queue,
+            deferred: $deferred,
+            pool: $pollerPool,
+            lock: $lock,
+            buildClaimKey: static fn (int $id): string => "{poll:dev:{$id}}:cycle:120",
+            buildExecKey: static fn (int $id): string => "{poll:dev:{$id}}:exec",
+            jobPrefix: 'poll:',
+            timeout: 30.0,
+            dryRun: false,
+            baseDir: sys_get_temp_dir(),
+            buildCmd: static fn (int $id): array => $id === 10
+                ? [PHP_BINARY, '-r', 'usleep(80000); exit(0);']
+                : [PHP_BINARY, '-r', 'sleep(10);'],
+            pendingReservations: $pending,
+            spawnFailures: $spawnFailures,
+            inFlightClaims: $inFlight,
+            lockTtl: 75,
+            releaseOnComplete: false,
+        );
+        $this->assertSame(2, $pollerPool->activeCount());
+
+        $recorded = new class
+        {
+            /** @var array<string, array<string, mixed>> */
+            public array $byId = [];
+        };
+
+        $interrupted = DispatcherRun::drainPoolsGracefully(
+            pollerPool: $pollerPool,
+            discoveryPool: $discoveryPool,
+            servicesPool: $servicesPool,
+            schedPool: $schedPool,
+            inFlightClaims: $inFlight,
+            recordResult: static function (string $bucket, array $res) use ($recorded): void {
+                $recorded->byId[(string) ($res['id'] ?? '')] = $res;
+            },
+            graceSeconds: 0.4,
+            forceKillWaitSeconds: 1.0,
+        );
+
+        // Device 10 finished naturally before deadline -> NOT interrupted, cycle claim retained
+        $this->assertNotContains('poll:10', $interrupted);
+        $this->assertArrayHasKey('poll:10', $recorded->byId);
+        $this->assertSame(0, $recorded->byId['poll:10']['exit_code']);
+        $this->assertFalse($recorded->byId['poll:10']['timed_out']);
+        $check10 = $lock->acquireClaimAndExecLease('{poll:dev:10}:cycle:120', 75, '{poll:dev:10}:exec', 30);
+        $this->assertSame(RedisLock::STATUS_CLAIM_BUSY, $check10['status']);
+
+        // Device 11 exceeded grace deadline -> terminated and BOTH exec + cycle claim released
+        $this->assertSame(['poll:11'], $interrupted);
+        $check11 = $lock->acquireClaimAndExecLease('{poll:dev:11}:cycle:120', 75, '{poll:dev:11}:exec', 30);
+        $this->assertSame(RedisLock::STATUS_ACQUIRED, $check11['status']);
+    }
+
+    public function testSpawnFailureHasBoundedRetryBudgetAndDoesNotStarveQueue(): void
+    {
+        $cmd = $this->makeDispatcherCommand();
+        $lock = new RedisLock('test:', 'node-a');
+        $pool = new WorkerPool(4);
+        $queue = [99, 100];
+        $deferred = [];
+        $pending = [];
+        $spawnFailures = [];
+        $inFlight = [];
+        $state = new class
+        {
+            public int $permanentFailures = 0;
+        };
+
+        $drain = static function () use ($cmd, &$queue, &$deferred, $pool, $lock, &$pending, &$spawnFailures, &$inFlight, $state): void {
+            $cmd->drainDeviceQueue(
+                queue: $queue,
+                deferred: $deferred,
+                pool: $pool,
+                lock: $lock,
+                buildClaimKey: static fn (int $id): string => "{poll:dev:{$id}}:once",
+                buildExecKey: static fn (int $id): string => "{poll:dev:{$id}}:exec",
+                jobPrefix: 'poll:',
+                timeout: 15.0,
+                dryRun: false,
+                baseDir: sys_get_temp_dir(),
+                buildCmd: static fn (int $id): array => $id === 99
+                    ? ['/nonexistent_dispatcher_binary_xyz_99999']
+                    : [PHP_BINARY, '-r', 'usleep(20000); exit(0);'],
+                pendingReservations: $pending,
+                spawnFailures: $spawnFailures,
+                inFlightClaims: $inFlight,
+                onPermanentSpawnFailure: static function () use ($state): void {
+                    $state->permanentFailures++;
+                },
+            );
+        };
+
+        // Pass 1: device 99 fails spawn (attempt 1/3 -> deferred), device 100 STILL dispatches without starvation!
+        $drain();
+        $this->assertSame([], $queue);
+        $this->assertCount(1, $deferred);
+        $this->assertSame(99, $deferred[0]['device_id']);
+        $this->assertSame(1, $pool->activeCount());
+        $this->assertSame(0, $state->permanentFailures);
+        $this->waitForPool($pool);
+        $this->assertSame(1, $pool->stats()['completed']);
+
+        // Pass 2: attempt 2/3 -> deferred again
+        $queue = [99];
+        $deferred = [];
+        $drain();
+        $this->assertCount(1, $deferred);
+        $this->assertSame(0, $state->permanentFailures);
+
+        // Pass 3: attempt 3/3 -> hits MAX_SPAWN_RETRIES, drops cleanly, invokes permanent failure callback
+        $queue = [99];
+        $deferred = [];
+        $drain();
+        $this->assertSame([], $queue);
+        $this->assertSame([], $deferred);
+        $this->assertSame(1, $state->permanentFailures);
+        // Claims must also be released on failed spawn
+        $this->assertSame(RedisLock::STATUS_ACQUIRED, $lock->acquireStatus('{poll:dev:99}:once', 60));
+    }
+
+    public function testReconcileBucketOnFrequencyChangeBothDirections(): void
+    {
+        // 300s -> 60s at t=60 (last dispatch at t=0): new boundary 60 > 0 -> returns 0 so t=60 runs once
+        $this->assertSame(0, DispatcherRun::reconcileBucketOnFrequencyChange(60, 60, 0.0, 0));
+
+        // 300s -> 60s at t=10 (last dispatch at t=0): new boundary 0 <= 0 -> returns 0 (no duplicate)
+        $this->assertSame(0, DispatcherRun::reconcileBucketOnFrequencyChange(10, 60, 0.0, 0));
+
+        // 60s -> 300s at t=120 (last dispatch at t=60): new boundary 0 <= 60 -> returns 0 (no duplicate)
+        $this->assertSame(0, DispatcherRun::reconcileBucketOnFrequencyChange(120, 300, 60.0, 60));
+
+        // 60s -> 300s at t=300 (last dispatch at t=240): new boundary 300 > 240 -> returns 0 so t=300 runs once
+        $this->assertSame(0, DispatcherRun::reconcileBucketOnFrequencyChange(300, 300, 240.0, 240));
+
+        // Uninitialized bucket stays -1
+        $this->assertSame(-1, DispatcherRun::reconcileBucketOnFrequencyChange(60, 60, -1.0, -1));
+    }
+
+    public function testRedisLockRenewRefreshesImplicitTokenCacheExpiry(): void
+    {
+        $store = $this->makeFakeRedisStore();
+
+        $locks = [
+            new RedisLock('test:', 'node-local'),
+            new RedisLock('test:', 'node-redis', $this->makeFakeRedisConnection($store), requireDistributed: true),
+        ];
+
+        foreach ($locks as $lock) {
+            $store->keys = [];
+            $this->assertTrue($lock->acquire('cluster:master', 2));
+            $this->assertTrue($lock->renew('cluster:master', 120));
+
+            // Prune 30s in the future (well past original 2s TTL, well inside renewed 120s TTL)
+            $lock->pruneExpiredLocalLocks(microtime(true) + 30.0, force: true);
+
+            // Implicit ownership and release must STILL succeed after pruning
+            $this->assertTrue($lock->isHeldByUs('cluster:master'));
+            $this->assertTrue($lock->release('cluster:master'));
+            $this->assertFalse($lock->isHeldByUs('cluster:master'));
+        }
+    }
+
+    public function testClassifyWorkerResultSeparatesDownFromFailed(): void
+    {
+        $this->assertSame('ok', DispatcherRun::classifyWorkerResult('poller', ['exit_code' => 0, 'timed_out' => false, 'missing_ack' => false]));
+        $this->assertSame('down', DispatcherRun::classifyWorkerResult('poller', ['exit_code' => 6, 'timed_out' => false, 'missing_ack' => false]));
+        $this->assertSame('failed', DispatcherRun::classifyWorkerResult('discovery', ['exit_code' => 6, 'timed_out' => false, 'missing_ack' => false]));
+        $this->assertSame('failed', DispatcherRun::classifyWorkerResult('poller', ['exit_code' => 7, 'timed_out' => false, 'missing_ack' => false]));
+        $this->assertSame('failed', DispatcherRun::classifyWorkerResult('poller', ['exit_code' => 0, 'timed_out' => false, 'missing_ack' => true]));
+        $this->assertSame('timed_out', DispatcherRun::classifyWorkerResult('poller', ['exit_code' => 124, 'timed_out' => true, 'missing_ack' => false]));
+    }
+
+    public function testDryRunDrainsEntireQueueUnderMemoryPressureWithoutTouchingLocks(): void
+    {
+        $tmpDir = sys_get_temp_dir() . '/dispatcher_dryrun_' . getmypid();
+        @mkdir($tmpDir, 0755, true);
+        file_put_contents($tmpDir . '/memory.current', '990000000');
+        file_put_contents($tmpDir . '/memory.max', '1000000000');
+
+        try {
+            $gate = new MemoryPressureGate(85.0, $tmpDir . '/memory.current', $tmpDir . '/memory.max', '/nonexistent');
+            $pool = new WorkerPool(2, $gate);
+            $this->assertFalse($pool->hasCapacity());
+
+            $buffer = new BufferedOutput();
+            $cmd = $this->makeDispatcherCommand($buffer);
+            $unavailableLock = new RedisLock('test:', 'node-a', requireDistributed: true);
+            $queue = [10, 20, 30];
+            $deferred = [];
+            $pending = [];
+            $spawnFailures = [];
+            $inFlight = [];
+
+            $cmd->drainDeviceQueue(
+                queue: $queue,
+                deferred: $deferred,
+                pool: $pool,
+                lock: $unavailableLock,
+                buildClaimKey: static fn (int $id): string => "{poll:dev:{$id}}:once",
+                buildExecKey: static fn (int $id): string => "{poll:dev:{$id}}:exec",
+                jobPrefix: 'poll:',
+                timeout: 30.0,
+                dryRun: true,
+                baseDir: sys_get_temp_dir(),
+                buildCmd: static fn (int $id): array => [PHP_BINARY, '-r', 'exit(0);'],
+                pendingReservations: $pending,
+                spawnFailures: $spawnFailures,
+                inFlightClaims: $inFlight,
+            );
+
+            $this->assertSame([], $queue);
+            $out = $buffer->fetch();
+            $this->assertStringContainsString('DRY-RUN poll:10', $out);
+            $this->assertStringContainsString('DRY-RUN poll:20', $out);
+            $this->assertStringContainsString('DRY-RUN poll:30', $out);
+        } finally {
+            @unlink($tmpDir . '/memory.current');
+            @unlink($tmpDir . '/memory.max');
+            @rmdir($tmpDir);
+        }
+    }
+
+    private function makeDispatcherCommand(?BufferedOutput $buffer = null): DispatcherRun
+    {
+        $cmd = (new \ReflectionClass(DispatcherRun::class))->newInstanceWithoutConstructor();
+        $cmd->setOutput(new OutputStyle(new ArrayInput([]), $buffer ?? new BufferedOutput()));
+
+        return $cmd;
+    }
+
+    private function waitForPool(WorkerPool $pool): void
+    {
+        $deadline = microtime(true) + 5.0;
+        while ($pool->activeCount() > 0 && microtime(true) < $deadline) {
+            $pool->poll();
+            usleep(10_000);
+        }
+    }
+
+    private function makeFakeRedisStore(): \stdClass
+    {
+        $store = new \stdClass();
+        $store->keys = [];
+        $store->failNext = null;
+
+        return $store;
+    }
+
+    private function makeFakeRedisConnection(\stdClass $store): Connection
+    {
+        $conn = $this->createStub(Connection::class);
+        $conn->method('__call')->willReturnCallback(
+            fn (string $method, array $args): mixed => $this->handleFakeRedisCall($method, $args, $store)
+        );
+
+        return $conn;
+    }
+
+    /**
+     * @param  array<int, mixed>  $args
+     */
+    private function handleFakeRedisCall(string $method, array $args, \stdClass $store): mixed
+    {
+        $m = strtolower($method);
+        if ($m === 'set') {
+            $key = (string) ($args[0] ?? '');
+            $val = (string) ($args[1] ?? '');
+            if (! isset($store->keys[$key])) {
+                $store->keys[$key] = $val;
+
+                return true;
+            }
+
+            return false;
+        }
+        if ($m === 'get') {
+            $key = (string) ($args[0] ?? '');
+
+            return $store->keys[$key] ?? null;
+        }
+        if ($m === 'eval') {
+            $script = (string) ($args[0] ?? '');
+            $numKeys = (int) ($args[1] ?? 0);
+            if ($numKeys === 2) {
+                if ($store->failNext === 'before') {
+                    $store->failNext = null;
+
+                    throw new \RuntimeException('Simulated Redis disconnect before write');
+                }
+                $claimKey = (string) ($args[2] ?? '');
+                $execKey = (string) ($args[3] ?? '');
+                $cToken = (string) ($args[4] ?? '');
+                $eToken = (string) ($args[6] ?? '');
+
+                $curClaim = $store->keys[$claimKey] ?? null;
+                if ($curClaim !== null && $curClaim !== $cToken) {
+                    $res = 1;
+                } else {
+                    $curExec = $store->keys[$execKey] ?? null;
+                    if ($curExec !== null && $curExec !== $eToken) {
+                        if ($curClaim === $cToken) {
+                            unset($store->keys[$claimKey]);
+                        }
+                        $res = 2;
+                    } else {
+                        if ($curClaim === null) {
+                            $store->keys[$claimKey] = $cToken;
+                        }
+                        $store->keys[$execKey] = $eToken;
+                        $res = 0;
+                    }
+                }
+
+                if ($store->failNext === 'after') {
+                    $store->failNext = null;
+
+                    throw new \RuntimeException('Simulated Redis disconnect after write');
+                }
+
+                return $res;
+            }
+            if ($numKeys === 1) {
+                $key = (string) ($args[2] ?? '');
+                $expected = (string) ($args[3] ?? '');
+                if (str_contains($script, 'EXPIRE')) {
+                    return ($store->keys[$key] ?? null) === $expected ? 1 : 0;
+                }
+                if (str_contains($script, 'DEL')) {
+                    if (($store->keys[$key] ?? null) === $expected) {
+                        unset($store->keys[$key]);
+
+                        return 1;
+                    }
+
+                    return 0;
+                }
+            }
+        }
+
+        return null;
     }
 }

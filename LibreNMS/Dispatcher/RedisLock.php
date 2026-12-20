@@ -17,7 +17,30 @@ final class RedisLock
 
     public const string STATUS_BUSY = 'busy';
 
+    public const string STATUS_CLAIM_BUSY = 'claim_busy';
+
+    public const string STATUS_EXEC_BUSY = 'exec_busy';
+
     public const string STATUS_UNAVAILABLE = 'unavailable';
+
+    private const string LUA_ACQUIRE_PAIR = <<<'LUA'
+local curClaim = redis.call("GET", KEYS[1])
+if curClaim and curClaim ~= ARGV[1] then
+    return 1
+end
+local curExec = redis.call("GET", KEYS[2])
+if curExec and curExec ~= ARGV[3] then
+    if curClaim == ARGV[1] then
+        redis.call("DEL", KEYS[1])
+    end
+    return 2
+end
+if not curClaim then
+    redis.call("SET", KEYS[1], ARGV[1], "EX", tonumber(ARGV[2]))
+end
+redis.call("SET", KEYS[2], ARGV[3], "EX", tonumber(ARGV[4]))
+return 0
+LUA;
 
     private const string LUA_RENEW = <<<'LUA'
 if redis.call("GET", KEYS[1]) == ARGV[1] then
@@ -224,6 +247,122 @@ LUA;
     }
 
     /**
+     * Atomically acquire both an interval claim key and an execution lock key in a single Lua script
+     * (callers should share a `{hash_tag}` across `$claimName` and `$execName` for Redis Cluster).
+     *
+     * Supports idempotent recovery after a mid-flight Redis disconnect by accepting previously attempted
+     * `$claimToken` / `$execToken` reservation tokens and returning them on `STATUS_UNAVAILABLE`.
+     *
+     * @return array{status: string, claim_token: ?string, exec_token: ?string}
+     */
+    public function acquireClaimAndExecLease(
+        string $claimName,
+        int $claimTtlSeconds,
+        string $execName,
+        int $execTtlSeconds,
+        ?string $claimToken = null,
+        ?string $execToken = null,
+    ): array {
+        $claimTtl = max(1, $claimTtlSeconds);
+        $execTtl = max(1, $execTtlSeconds);
+        $claimKey = $this->prefix . $claimName;
+        $execKey = $this->prefix . $execName;
+        $cToken = ($claimToken !== null && $claimToken !== '')
+            ? $claimToken
+            : $this->ownerId() . ':' . bin2hex(random_bytes(8));
+        $eToken = ($execToken !== null && $execToken !== '')
+            ? $execToken
+            : $this->ownerId() . ':' . bin2hex(random_bytes(8));
+        $now = microtime(true);
+        $this->pruneExpiredLocalLocks($now, force: false);
+
+        if ($this->redis instanceof Connection) {
+            try {
+                /** @phpstan-ignore arguments.count, argument.type, argument.type */
+                $res = $this->redis->eval(
+                    self::LUA_ACQUIRE_PAIR,
+                    2,
+                    $claimKey,
+                    $execKey,
+                    $cToken,
+                    (string) $claimTtl,
+                    $eToken,
+                    (string) $execTtl,
+                );
+                if (! is_numeric($res)) {
+                    throw new \RuntimeException('Unexpected Redis EVAL reply while acquiring claim+exec lock pair');
+                }
+                $code = (int) $res;
+                if ($code === 0) {
+                    $this->lastTokens[$claimKey] = $cToken;
+                    $this->lastTokenExpiry[$claimKey] = $now + $claimTtl;
+                    $this->lastTokens[$execKey] = $eToken;
+                    $this->lastTokenExpiry[$execKey] = $now + $execTtl;
+
+                    return ['status' => self::STATUS_ACQUIRED, 'claim_token' => $cToken, 'exec_token' => $eToken];
+                }
+                if ($code === 1) {
+                    return ['status' => self::STATUS_CLAIM_BUSY, 'claim_token' => null, 'exec_token' => null];
+                }
+                if ($code === 2) {
+                    return ['status' => self::STATUS_EXEC_BUSY, 'claim_token' => null, 'exec_token' => null];
+                }
+
+                throw new \RuntimeException("Unexpected Redis EVAL status code {$code}");
+            } catch (\Throwable) {
+                if ($this->preferDistributed) {
+                    $this->redis = null;
+                }
+
+                return ['status' => self::STATUS_UNAVAILABLE, 'claim_token' => $cToken, 'exec_token' => $eToken];
+            }
+        }
+
+        if ($this->preferDistributed) {
+            return ['status' => self::STATUS_UNAVAILABLE, 'claim_token' => $cToken, 'exec_token' => $eToken];
+        }
+
+        $curClaim = $this->localLocks[$claimKey] ?? null;
+        if ($curClaim !== null && $curClaim['expires_at'] <= $now) {
+            unset($this->localLocks[$claimKey]);
+            $curClaim = null;
+        }
+        if ($curClaim !== null && $curClaim['owner'] !== $cToken) {
+            return ['status' => self::STATUS_CLAIM_BUSY, 'claim_token' => null, 'exec_token' => null];
+        }
+
+        $curExec = $this->localLocks[$execKey] ?? null;
+        if ($curExec !== null && $curExec['expires_at'] <= $now) {
+            unset($this->localLocks[$execKey]);
+            $curExec = null;
+        }
+        if ($curExec !== null && $curExec['owner'] !== $eToken) {
+            if ($curClaim !== null && $curClaim['owner'] === $cToken) {
+                unset($this->localLocks[$claimKey]);
+            }
+
+            return ['status' => self::STATUS_EXEC_BUSY, 'claim_token' => null, 'exec_token' => null];
+        }
+
+        if ($curClaim === null) {
+            $this->localLocks[$claimKey] = [
+                'owner' => $cToken,
+                'expires_at' => $now + $claimTtl,
+            ];
+        }
+        $this->localLocks[$execKey] = [
+            'owner' => $eToken,
+            'expires_at' => $now + $execTtl,
+        ];
+        $this->lastTokens[$claimKey] = $cToken;
+        $this->lastTokenExpiry[$claimKey] = $now + $claimTtl;
+        $this->lastTokens[$execKey] = $eToken;
+        $this->lastTokenExpiry[$execKey] = $now + $execTtl;
+
+        return ['status' => self::STATUS_ACQUIRED, 'claim_token' => $cToken, 'exec_token' => $eToken];
+    }
+
+    /**
      * Prune expired local lock and distributed token cache entries on a fixed 60s cadence.
      */
     public function pruneExpiredLocalLocks(?float $now = null, bool $force = true): void
@@ -255,8 +394,12 @@ LUA;
             try {
                 /** @phpstan-ignore arguments.count, argument.type, argument.type */
                 $res = $this->redis->eval(self::LUA_RENEW, 1, $key, $expectedToken, (string) $ttl);
+                $ok = (int) $res === 1;
+                if ($ok && ($this->lastTokens[$key] ?? null) === $expectedToken) {
+                    $this->lastTokenExpiry[$key] = microtime(true) + $ttl;
+                }
 
-                return (int) $res === 1;
+                return $ok;
             } catch (\Throwable) {
                 if ($this->preferDistributed) {
                     $this->redis = null;
@@ -277,6 +420,9 @@ LUA;
         }
 
         $this->localLocks[$key]['expires_at'] = $now + $ttl;
+        if (($this->lastTokens[$key] ?? null) === $expectedToken) {
+            $this->lastTokenExpiry[$key] = $now + $ttl;
+        }
 
         return true;
     }
@@ -316,7 +462,7 @@ LUA;
 
         unset($this->localLocks[$key]);
         if (($this->lastTokens[$key] ?? null) === $expectedToken) {
-            unset($this->lastTokens[$key]);
+            unset($this->lastTokens[$key], $this->lastTokenExpiry[$key]);
         }
 
         return true;

@@ -45,6 +45,14 @@ final class WorkerPool
         return count($this->active);
     }
 
+    /**
+     * @return list<string>
+     */
+    public function activeJobIds(): array
+    {
+        return array_keys($this->active);
+    }
+
     public function hasCapacity(): bool
     {
         if (count($this->active) >= $this->maxWorkers) {
