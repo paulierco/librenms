@@ -5,6 +5,7 @@ namespace LibreNMS\Polling\Method\Methods;
 use App\Models\Device;
 use App\Models\DevicePollingMethod;
 use LibreNMS\Data\Source\Icmp\Fping;
+use LibreNMS\Data\Source\Icmp\FpingResponse;
 use LibreNMS\Enum\AddressFamily;
 use LibreNMS\Exceptions\FpingUnparsableLine;
 use LibreNMS\Polling\FastPingGate;
@@ -77,7 +78,7 @@ final class IcmpPollingMethod extends PollingMethod
 
         $family = $this->resolveAddressFamily($device, $config);
         $cachedStatus = FastPingGate::readFpingResponse($device, addressFamily: $family);
-        $fromFastPing = $cachedStatus !== null;
+        $fromFastPing = $cachedStatus instanceof FpingResponse;
         $status = $cachedStatus ?? app(Fping::class)->ping($device->pollerTarget(), $family);
         $hasDuplicates = $status->duplicates > 0;
 

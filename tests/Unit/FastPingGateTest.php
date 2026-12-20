@@ -313,7 +313,7 @@ final class FastPingGateTest extends TestCase
                     $fpingMock->expects($this->never())->method('ping');
                 } elseif ($case['fping'] === 'local_error') {
                     $fpingMock->expects($this->once())->method('ping')
-                        ->willReturn(FpingResponse::createError(FpingExitCode::Error, '192.0.2.60'));
+                        ->willReturn(FpingResponse::createError(FpingExitCode::SysCallFail, '192.0.2.60'));
                 } elseif ($case['fping'] === 'parser_throws') {
                     $fpingMock->expects($this->once())->method('ping')
                         ->willThrowException(new FpingUnparsableLine('garbled output'));

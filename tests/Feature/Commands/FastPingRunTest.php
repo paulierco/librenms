@@ -258,16 +258,16 @@ final class FastPingRunTest extends DBTestCase
                 /**
                  * @param  list<string>  $args
                  */
-                public function executeRaw(array $args, ?bool &$error = null): string
+                public function executeRaw(array $args, bool &$error = false): string
                 {
                     $error = true;
 
                     return "NOPERM this user has no permissions to run the 'eval' command";
                 }
             };
-            $evalDeniedConn = new class($evalDeniedClient)
+            $evalDeniedConn = new readonly class($evalDeniedClient)
             {
-                public function __construct(private readonly object $client)
+                public function __construct(private object $client)
                 {
                 }
 
@@ -320,16 +320,16 @@ final class FastPingRunTest extends DBTestCase
                 /**
                  * @param  list<string>  $args
                  */
-                public function executeRaw(array $args, ?bool &$error = null): string
+                public function executeRaw(array $args, bool &$error = false): string
                 {
                     $error = true;
 
                     return 'ERR write denied';
                 }
             };
-            $partialPipeConn = new class($rawWriteErrClient)
+            $partialPipeConn = new readonly class($rawWriteErrClient)
             {
-                public function __construct(private readonly object $client)
+                public function __construct(private object $client)
                 {
                 }
 
@@ -346,11 +346,11 @@ final class FastPingRunTest extends DBTestCase
 
             // 3. Non-throwing direct executeRaw write error (e.g. Predis cluster path) and non-pipeline partial failure
             $clusterConn = $this->createStub(ClusterInterface::class);
-            $rawDirectErrClient = new class($clusterConn, $devA->device_id)
+            $rawDirectErrClient = new readonly class($clusterConn, $devA->device_id)
             {
                 public function __construct(
-                    private readonly object $conn,
-                    private readonly int $okDeviceId,
+                    private object $conn,
+                    private int $okDeviceId,
                 ) {
                 }
 
@@ -371,7 +371,7 @@ final class FastPingRunTest extends DBTestCase
                 /**
                  * @param  list<string>  $args
                  */
-                public function executeRaw(array $args, ?bool &$error = null): int|string
+                public function executeRaw(array $args, bool &$error = false): int|string
                 {
                     $key = $args[1] ?? '';
                     if (str_ends_with($key, ":{$this->okDeviceId}:icmp")) {
@@ -382,9 +382,9 @@ final class FastPingRunTest extends DBTestCase
                     return 'ERR write rejected';
                 }
             };
-            $rawDirectConn = new class($rawDirectErrClient)
+            $rawDirectConn = new readonly class($rawDirectErrClient)
             {
-                public function __construct(private readonly object $client)
+                public function __construct(private object $client)
                 {
                 }
 
