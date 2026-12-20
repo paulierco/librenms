@@ -4,21 +4,24 @@ declare(strict_types=1);
 
 namespace LibreNMS\Tests\Unit;
 
+use App\Actions\Device\CheckDeviceAvailability;
 use App\Facades\LibrenmsConfig;
 use App\Models\Device;
 use App\Models\DevicePollingMethod;
+use App\Models\Secret;
 use Illuminate\Database\Eloquent\Collection;
 use LibreNMS\Data\Source\Icmp\FpingResponse;
 use LibreNMS\Data\Source\Snmp\SnmpBackendInterface;
+use LibreNMS\Data\Source\Snmp\SnmpResponse;
 use LibreNMS\Enum\AddressFamily;
 use LibreNMS\Enum\FpingExitCode;
 use LibreNMS\Enum\PollingMethodType;
+use LibreNMS\Enum\SecretType;
 use LibreNMS\Polling\FastPingGate;
 use LibreNMS\Polling\Method\Config\IcmpConfig;
-use LibreNMS\Polling\Method\Config\SnmpConfig;
 use LibreNMS\Polling\Method\Methods\IcmpPollingMethod;
 use LibreNMS\Polling\Method\Methods\SnmpPollingMethod;
-use LibreNMS\Polling\Secrets\Data\SnmpCommunitySecretData;
+use LibreNMS\Polling\PerDeviceMethodResults;
 use LibreNMS\Tests\TestCase;
 
 final class FastPingGateTest extends TestCase
@@ -87,15 +90,14 @@ final class FastPingGateTest extends TestCase
         $this->assertFalse(FastPingGate::shouldSkipSnmpProbe($device, $now));
     }
 
-    public function testFreshRedisDownShortCircuitsIcmpAndSnmpProbes(): void
+    public function testCoordinatorShortCircuitsSnmpAfterConfirmedIcmpDownAndKeepsDiscoveryUnblocked(): void
     {
         LibrenmsConfig::set('fast_ping.enable', true);
         LibrenmsConfig::set('fast_ping.skip_snmp_when_down', true);
         LibrenmsConfig::set('fast_ping.stale_seconds', 45);
 
         $now = time();
-        $device = $this->makeDeviceWithIcmp(52, enabled: true, affectsAvailability: true);
-        FastPingGate::setTestHashReader(fn (): array => [
+        $downHash = [
             'up' => '0',
             'xmt' => '3',
             'rcv' => '0',
@@ -105,21 +107,85 @@ final class FastPingGateTest extends TestCase
             'avg_ms' => '0',
             'max_ms' => '0',
             'ts' => (string) ($now - 5),
-        ]);
+        ];
+        $upHash = [
+            'up' => '1',
+            'xmt' => '3',
+            'rcv' => '3',
+            'loss_pct' => '0',
+            'target' => '192.0.2.52',
+            'min_ms' => '1.2',
+            'avg_ms' => '1.5',
+            'max_ms' => '1.8',
+            'ts' => (string) ($now - 5),
+        ];
 
-        // IcmpPollingMethod::probe uses Redis result directly (no fping process spawned)
-        $icmpResult = new IcmpPollingMethod()->probe($device, new IcmpConfig(ipVersion: 'default'));
+        // 1. Race condition (UP on read #1, DOWN on read #2): coordinator reuses ICMP result, never reads Redis twice, device stays UP
+        $raceReads = new class
+        {
+            public int $calls = 0;
+        };
+        FastPingGate::setTestHashReader(static function () use ($raceReads, $upHash, $downHash): array {
+            $raceReads->calls++;
+
+            return $raceReads->calls === 1 ? $upHash : $downHash;
+        });
+
+        $raceDevice = $this->makeDeviceWithIcmpAndSnmp(52, snmpLastCheck: true);
+        $raceBackend = $this->createMock(SnmpBackendInterface::class);
+        $raceBackend->expects($this->once())
+            ->method('get')
+            ->willReturn(new SnmpResponse(['SNMPv2-MIB::sysObjectID.0' => '.1.3.6.1.4.1.9.1.1']));
+        $this->app->instance(SnmpBackendInterface::class, $raceBackend);
+        $this->app->instance(SnmpPollingMethod::class, new SnmpPollingMethod($raceBackend));
+
+        $raceResults = new PerDeviceMethodResults($raceDevice);
+        $raceUp = app(CheckDeviceAvailability::class)->execute($raceResults, false);
+
+        $this->assertTrue($raceUp);
+        $this->assertTrue($raceDevice->status);
+        $this->assertSame('', $raceDevice->status_reason);
+        $this->assertSame(1, $raceReads->calls);
+        $this->assertSame([], $raceResults->skippedMethods());
+
+        // 2. Stable DOWN: SNMP is skipped without hitting backend, only ICMP explains outage, prior SNMP status is preserved
+        FastPingGate::setTestHashReader(static fn (): array => $downHash);
+
+        foreach ([true, false] as $priorSnmpSuccess) {
+            $downDevice = $this->makeDeviceWithIcmpAndSnmp(52, snmpLastCheck: $priorSnmpSuccess);
+            $neverBackend = $this->createMock(SnmpBackendInterface::class);
+            $neverBackend->expects($this->never())->method('get');
+            $this->app->instance(SnmpBackendInterface::class, $neverBackend);
+            $this->app->instance(SnmpPollingMethod::class, new SnmpPollingMethod($neverBackend));
+
+            $downResults = new PerDeviceMethodResults($downDevice);
+            $isUp = app(CheckDeviceAvailability::class)->execute($downResults, false);
+
+            $this->assertFalse($isUp);
+            $this->assertFalse($downDevice->status);
+            $this->assertSame('icmp', $downDevice->status_reason);
+            $this->assertSame([PollingMethodType::Snmp], $downResults->skippedMethods());
+            $this->assertTrue((bool) $downResults->result(PollingMethodType::Snmp)?->stat('skipped'));
+            $this->assertSame($priorSnmpSuccess, $downDevice->pollingMethod(PollingMethodType::Snmp)?->last_check_successful);
+        }
+
+        // 3. Discovery reaches backend even when Redis reports DOWN (never blames an untried credential)
+        $discoverDevice = $this->makeDeviceWithIcmpAndSnmp(52, snmpLastCheck: true);
+        $snmpMethod = $discoverDevice->pollingMethod(PollingMethodType::Snmp);
+        $this->assertInstanceOf(DevicePollingMethod::class, $snmpMethod);
+
+        $discoverBackend = $this->createMock(SnmpBackendInterface::class);
+        $discoverBackend->expects($this->once())
+            ->method('get')
+            ->willReturn(new SnmpResponse(['SNMPv2-MIB::sysObjectID.0' => '.1.3.6.1.4.1.9.1.1']));
+
+        $discoverResult = new SnmpPollingMethod($discoverBackend)->discover($discoverDevice, $snmpMethod);
+        $this->assertTrue($discoverResult->isSuccess());
+        $this->assertSame([], $discoverResult->reasons());
+
+        // 4. IcmpPollingMethod::probe uses Redis result directly (no fping process spawned)
+        $icmpResult = new IcmpPollingMethod()->probe($discoverDevice, new IcmpConfig(ipVersion: 'default'));
         $this->assertFalse($icmpResult->isSuccess());
-
-        // SnmpPollingMethod::probe short-circuits BEFORE invoking SnmpBackendInterface::get()
-        $mockBackend = $this->createMock(SnmpBackendInterface::class);
-        $mockBackend->expects($this->never())->method('get');
-
-        $snmpConfig = SnmpConfig::make(new SnmpPollingMethod()->defaults($device), new SnmpCommunitySecretData('public'));
-        $snmpResult = new SnmpPollingMethod($mockBackend)->probe($device, $snmpConfig);
-        $this->assertFalse($snmpResult->isSuccess());
-        $this->assertTrue((bool) $snmpResult->stat('skipped'));
-        $this->assertStringContainsString('fast-ping', (string) $snmpResult->errorMessage());
     }
 
     public function testStaleRecordFallsBackAndIcmpDisabledDeviceNeverSkipsSnmp(): void
@@ -284,6 +350,42 @@ final class FastPingGateTest extends TestCase
         $icmp->affects_availability = $affectsAvailability;
 
         $device->setRelation('pollingMethods', new Collection([$icmp]));
+
+        return $device;
+    }
+
+    private function makeDeviceWithIcmpAndSnmp(int $id, bool $snmpLastCheck): Device
+    {
+        $device = new Device;
+        $device->device_id = $id;
+        $device->hostname = "192.0.2.{$id}";
+        $device->status = true;
+        $device->setRelation('attribs', new Collection);
+
+        $icmp = new DevicePollingMethod;
+        $icmp->device_id = $id;
+        $icmp->method_type = PollingMethodType::Icmp;
+        $icmp->enabled = true;
+        $icmp->affects_availability = true;
+        $icmp->last_check_successful = true;
+        $icmp->setRelation('device', $device);
+
+        $secret = new Secret([
+            'secret_type' => SecretType::SnmpCommunity,
+            'description' => 'public-ro',
+            'data' => ['community' => 'public'],
+        ]);
+
+        $snmp = new DevicePollingMethod;
+        $snmp->device_id = $id;
+        $snmp->method_type = PollingMethodType::Snmp;
+        $snmp->enabled = true;
+        $snmp->affects_availability = true;
+        $snmp->last_check_successful = $snmpLastCheck;
+        $snmp->setRelation('device', $device);
+        $snmp->setRelation('secret', $secret);
+
+        $device->setRelation('pollingMethods', new Collection([$icmp, $snmp]));
 
         return $device;
     }

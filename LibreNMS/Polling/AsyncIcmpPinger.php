@@ -62,7 +62,7 @@ final class AsyncIcmpPinger
      * Sweep all IPv4 and IPv6 targets concurrently over non-blocking ICMP/ICMPv6 sockets.
      *
      * @param  list<array{device_id:int, hostname:string, ip:string}>  $targets
-     * @return list<array{device_id:int, hostname:string, ip:string, xmt:int, rcv:int, up:bool, min_ms:float, avg_ms:float, max_ms:float, jitter_ms:float, loss_pct:float}>
+     * @return list<array{device_id:int, hostname:string, ip:string, xmt:int, rcv:int, duplicates:int, up:bool, unknown:bool, min_ms:float, avg_ms:float, max_ms:float, jitter_ms:float, loss_pct:float}>
      */
     public function sweep(
         array $targets,
@@ -326,23 +326,58 @@ final class AsyncIcmpPinger
             socket_close($sock);
         }
 
+        return self::finalizeSweepResults($targets, $sentPerDevice, $rtts, $duplicates, $recvFailed);
+    }
+
+    /**
+     * Finalize per-target sweep outcomes, returning explicit `unknown=true` rows when local send
+     * or receive-path failures make a zero-reply target inconclusive.
+     *
+     * @param  list<array{device_id:int, hostname:string, ip:string}>  $targets
+     * @param  array<int, int>  $sentPerDevice
+     * @param  array<int, array<int, float>>  $rtts
+     * @param  array<int, int>  $duplicates
+     * @param  array{v4: bool, v6: bool}  $recvFailed
+     * @return list<array{device_id:int, hostname:string, ip:string, xmt:int, rcv:int, duplicates:int, up:bool, unknown:bool, min_ms:float, avg_ms:float, max_ms:float, jitter_ms:float, loss_pct:float}>
+     */
+    public static function finalizeSweepResults(
+        array $targets,
+        array $sentPerDevice,
+        array $rtts,
+        array $duplicates,
+        array $recvFailed,
+    ): array {
         $results = [];
         foreach ($targets as $t) {
             $did = $t['device_id'];
             $xmt = $sentPerDevice[$did] ?? 0;
-            // Local socket/send failure (0 packets transmitted) is unknown — never publish false DOWN
-            if ($xmt <= 0) {
-                continue;
-            }
             $byRound = $rtts[$did] ?? [];
             ksort($byRound, SORT_NUMERIC);
             $samples = array_values($byRound);
-            $rcv = min($xmt, count($samples));
+            $rcv = $xmt > 0 ? min($xmt, count($samples)) : 0;
             $isV6 = filter_var($t['ip'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
-            // Receive-path failure makes zero-reply outcomes unknown — never publish false DOWN
-            if ($rcv === 0 && ($isV6 ? $recvFailed['v6'] : $recvFailed['v4'])) {
+            $isUnknown = $xmt <= 0 || ($rcv === 0 && ($isV6 ? $recvFailed['v6'] : $recvFailed['v4']));
+
+            if ($isUnknown) {
+                $results[] = [
+                    'device_id' => $did,
+                    'hostname' => $t['hostname'],
+                    'ip' => $t['ip'],
+                    'xmt' => $xmt,
+                    'rcv' => 0,
+                    'duplicates' => $duplicates[$did] ?? 0,
+                    'up' => false,
+                    'unknown' => true,
+                    'min_ms' => 0.0,
+                    'avg_ms' => 0.0,
+                    'max_ms' => 0.0,
+                    'jitter_ms' => 0.0,
+                    'loss_pct' => 0.0,
+                ];
+
                 continue;
             }
+
             $up = $rcv > 0;
             $lossPct = (($xmt - $rcv) / $xmt) * 100.0;
             $results[] = [
@@ -353,6 +388,7 @@ final class AsyncIcmpPinger
                 'rcv' => $rcv,
                 'duplicates' => $duplicates[$did] ?? 0,
                 'up' => $up,
+                'unknown' => false,
                 'min_ms' => $up ? min($samples) : 0.0,
                 'avg_ms' => $up ? array_sum($samples) / count($samples) : 0.0,
                 'max_ms' => $up ? max($samples) : 0.0,

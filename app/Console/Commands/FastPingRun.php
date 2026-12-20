@@ -26,10 +26,25 @@ class FastPingRun extends LnmsCommand
     private const int DNS_CACHE_MAX_ENTRIES = 50_000;
     private const int REDIS_PIPELINE_CHUNK = 500;
 
+    private const string INVALIDATE_OWNED_LUA = "if redis.call('HGET', KEYS[1], 'writer') == ARGV[1] and tonumber(redis.call('HGET', KEYS[1], 'gen') or '0') < tonumber(ARGV[2]) then return redis.call('DEL', KEYS[1]) end return 0";
+
     /** @var array<string, array{ip: string, expires: float}> */
     private static array $dnsCache = [];
 
     private static int $lastDeferredDnsCount = 0;
+
+    /** @var (callable(list<array{device_id:int, hostname:string, ip:string}>, int, int, int): list<array{device_id:int, hostname:string, ip:string, xmt:int, rcv:int, duplicates:int, up:bool, unknown:bool, min_ms:float, avg_ms:float, max_ms:float, jitter_ms:float, loss_pct:float}>)|null */
+    private static $sweepHook;
+
+    /** @var (callable(list<array{key:string, fields:array<string, string>}>, list<string>, int, string, int): array{published:int, invalidated:int, failed:int})|null */
+    private static $redisSyncHook;
+
+    /** @var (callable(list<int>): list<array{device_id:int, hostname:string, ip:string}>)|null */
+    private static $targetLoaderHook;
+
+    private static ?string $testWriterId;
+
+    private static int $testGeneration = 0;
 
     private bool $running = true;
     private bool $signalReceived = false;
@@ -57,12 +72,15 @@ class FastPingRun extends LnmsCommand
         $interRoundMs = max(0, (int) ($this->option('inter-round-ms') ?? LibrenmsConfig::get('fast_ping.inter_round_delay_ms', 50)));
         $runOnce = (bool) $this->option('once');
         $cliPollerGroup = $this->option('poller-group');
-        try {
-            $pollerGroups = self::resolvePollerGroups($cliPollerGroup);
-        } catch (\InvalidArgumentException $invalidArgumentException) {
-            $this->error($invalidArgumentException->getMessage());
+        $pollerGroups = [];
+        if ($cliPollerGroup !== null) {
+            try {
+                $pollerGroups = self::resolvePollerGroups($cliPollerGroup);
+            } catch (\InvalidArgumentException $invalidArgumentException) {
+                $this->error($invalidArgumentException->getMessage());
 
-            return self::INVALID;
+                return self::INVALID;
+            }
         }
 
         $redisPrefix = trim((string) LibrenmsConfig::get('fast_ping.redis_prefix', 'librenms:fastping'), ':');
@@ -72,6 +90,8 @@ class FastPingRun extends LnmsCommand
         $redisTtl = max(30, (int) LibrenmsConfig::get('fast_ping.stale_seconds', 45));
 
         $pinger = new AsyncIcmpPinger();
+        $writerId = self::$testWriterId ?? bin2hex(random_bytes(8));
+        $generation = self::$testGeneration;
 
         $this->running = true;
         $this->signalReceived = false;
@@ -89,75 +109,116 @@ class FastPingRun extends LnmsCommand
 
         while ($this->running) {
             $t0 = microtime(true);
+            $generation++;
+            if (self::$testWriterId !== null) {
+                self::$testGeneration = $generation;
+            }
+
             // Refresh DB-derived poller group assignments each cycle unless overridden on CLI
             if ($cliPollerGroup === null) {
                 try {
                     $pollerGroups = self::resolvePollerGroups(null);
-                } catch (\InvalidArgumentException $invalidArgumentException) {
-                    $this->warn('Invalid stored poller group assignment (skipping sweep): ' . $invalidArgumentException->getMessage());
+                } catch (\InvalidArgumentException|\RuntimeException $exception) {
+                    $this->error('Failed to resolve poller group assignment (skipping sweep): ' . $exception->getMessage());
                     if ($runOnce) {
                         return self::FAILURE;
                     }
-                    usleep(1_000_000);
+                    $this->sleepUntilNextCycle($t0 + $interval);
                     continue;
                 }
             }
+
             try {
-                $targets = self::loadPingTargets($pollerGroups);
+                $targets = self::$targetLoaderHook !== null
+                    ? (self::$targetLoaderHook)($pollerGroups)
+                    : self::loadPingTargets($pollerGroups);
                 if (self::$lastDeferredDnsCount > 0) {
                     $this->warn(sprintf('Deferred %d DNS target(s) due to per-sweep lookup budget', self::$lastDeferredDnsCount));
                 }
             } catch (\Throwable $throwable) {
-                $this->warn('Failed to load ping targets: ' . $throwable->getMessage());
-                $targets = [];
+                $this->error('Failed to load ping targets: ' . $throwable->getMessage());
+                if ($runOnce) {
+                    return self::FAILURE;
+                }
+                $this->sleepUntilNextCycle($t0 + $interval);
+                continue;
             }
 
-            if ($targets !== []) {
-                $results = $pinger->sweep($targets, $count, $timeoutMs, $interRoundMs);
+            $publishFailed = false;
+            if ($targets === []) {
+                $elapsed = microtime(true) - $t0;
+                $this->line(sprintf('Swept 0 devices (measured=0, up=0, published=0, unknown=0) in %.3fs', $elapsed));
+            } else {
+                $results = self::$sweepHook !== null
+                    ? (self::$sweepHook)($targets, $count, $timeoutMs, $interRoundMs)
+                    : $pinger->sweep($targets, $count, $timeoutMs, $interRoundMs);
+                $measuredCount = 0;
                 $upCount = 0;
+                $unknownCount = 0;
                 $nowTs = time();
                 /** @var list<array{key: string, fields: array<string, string>}> $redisUpdates */
                 $redisUpdates = [];
+                /** @var list<string> $redisInvalidations */
+                $redisInvalidations = [];
 
                 foreach ($results as $r) {
+                    $key = "{$redisPrefix}:device:{$r['device_id']}:icmp";
+                    if ($r['unknown']) {
+                        $unknownCount++;
+                        $redisInvalidations[] = $key;
+                        continue;
+                    }
+
+                    $measuredCount++;
                     if ($r['up']) {
                         $upCount++;
                     }
                     $lossStr = ($r['up'] && $r['loss_pct'] >= 99.5) ? '99' : (string) (int) round($r['loss_pct']);
                     $redisUpdates[] = [
-                        'key' => "{$redisPrefix}:device:{$r['device_id']}:icmp",
+                        'key' => $key,
                         'fields' => [
                             'up' => $r['up'] ? '1' : '0',
                             'ts' => (string) $nowTs,
                             'xmt' => (string) $r['xmt'],
                             'rcv' => (string) $r['rcv'],
-                            'duplicates' => (string) ($r['duplicates'] ?? 0),
+                            'duplicates' => (string) $r['duplicates'],
                             'loss_pct' => $lossStr,
                             'min_ms' => sprintf('%.3f', $r['min_ms']),
                             'avg_ms' => sprintf('%.3f', $r['avg_ms']),
                             'max_ms' => sprintf('%.3f', $r['max_ms']),
                             'jitter_ms' => sprintf('%.3f', $r['jitter_ms']),
                             'target' => $r['ip'],
+                            'writer' => $writerId,
+                            'gen' => (string) $generation,
                         ],
                     ];
                 }
 
-                $this->publishToRedis($redisUpdates, $redisTtl);
+                $outcome = self::$redisSyncHook !== null
+                    ? (self::$redisSyncHook)($redisUpdates, $redisInvalidations, $redisTtl, $writerId, $generation)
+                    : $this->syncSweepToRedis($redisUpdates, $redisInvalidations, $redisTtl, $writerId, $generation);
+                $publishFailed = $outcome['failed'] > 0;
 
                 $elapsed = microtime(true) - $t0;
-                $this->line(sprintf('Swept %d devices (%d up) in %.3fs', count($results), $upCount, $elapsed));
+                $this->line(sprintf(
+                    'Swept %d devices (measured=%d, up=%d, published=%d, unknown=%d) in %.3fs',
+                    count($results),
+                    $measuredCount,
+                    $upCount,
+                    $outcome['published'],
+                    $unknownCount,
+                    $elapsed
+                ));
             }
 
-            if ($runOnce || ! $this->running) {
+            if ($runOnce) {
+                return $publishFailed ? self::FAILURE : self::SUCCESS;
+            }
+            if (! $this->running) {
                 break;
             }
 
-            $sleepUntil = $t0 + $interval;
-            // @phpstan-ignore booleanAnd.leftAlwaysTrue (mutated asynchronously by POSIX signal handler)
-            while ($this->running && microtime(true) < $sleepUntil) {
-                $remUs = (int) min(100_000, max(10_000, ($sleepUntil - microtime(true)) * 1_000_000));
-                usleep($remUs);
-            }
+            $this->sleepUntilNextCycle($t0 + $interval);
         }
 
         if ($this->signalReceived) {
@@ -165,6 +226,75 @@ class FastPingRun extends LnmsCommand
         }
 
         return self::SUCCESS;
+    }
+
+    private function sleepUntilNextCycle(float $sleepUntil): void
+    {
+        while ($this->running && microtime(true) < $sleepUntil) {
+            $remUs = (int) min(100_000, max(10_000, ($sleepUntil - microtime(true)) * 1_000_000));
+            usleep($remUs);
+        }
+    }
+
+    /**
+     * Test hooks for exercising fast-ping:run deterministically without raw ICMP sockets or live Redis.
+     *
+     * @param  (callable(list<array{device_id:int, hostname:string, ip:string}>, int, int, int): list<array{device_id:int, hostname:string, ip:string, xmt:int, rcv:int, duplicates:int, up:bool, unknown:bool, min_ms:float, avg_ms:float, max_ms:float, jitter_ms:float, loss_pct:float}>)|null  $sweepHook
+     * @param  (callable(list<array{key:string, fields:array<string, string>}>, list<string>, int, string, int): array{published:int, invalidated:int, failed:int})|null  $redisSyncHook
+     * @param  (callable(list<int>): list<array{device_id:int, hostname:string, ip:string}>)|null  $targetLoaderHook
+     */
+    public static function setTestHooks(
+        ?callable $sweepHook = null,
+        ?callable $redisSyncHook = null,
+        ?callable $targetLoaderHook = null,
+        ?string $writerId = null,
+        int $startGeneration = 0,
+    ): void {
+        self::$sweepHook = $sweepHook;
+        self::$redisSyncHook = $redisSyncHook;
+        self::$targetLoaderHook = $targetLoaderHook;
+        self::$testWriterId = $writerId;
+        self::$testGeneration = $startGeneration;
+    }
+
+    public static function resetTestHooks(): void
+    {
+        self::$sweepHook = null;
+        self::$redisSyncHook = null;
+        self::$targetLoaderHook = null;
+        self::$testWriterId = null;
+        self::$testGeneration = 0;
+    }
+
+    /**
+     * Apply sweep updates and writer/generation-guarded invalidations against an in-memory Redis store.
+     * Mirrors the exact Lua guard executed on live Redis.
+     *
+     * @param  array<string, array<string, string>>  $store
+     * @param  list<array{key:string, fields:array<string, string>}>  $updates
+     * @param  list<string>  $invalidations
+     * @return array{published:int, invalidated:int, failed:int}
+     */
+    public static function applyRedisSyncToArray(array &$store, array $updates, array $invalidations, string $writerId, int $generation): array
+    {
+        foreach ($updates as $item) {
+            $store[$item['key']] = $item['fields'];
+        }
+
+        $invalidated = 0;
+        foreach ($invalidations as $key) {
+            $existing = $store[$key] ?? null;
+            if ($existing !== null && ($existing['writer'] ?? null) === $writerId && (int) ($existing['gen'] ?? '0') < $generation) {
+                unset($store[$key]);
+                $invalidated++;
+            }
+        }
+
+        return [
+            'published' => count($updates),
+            'invalidated' => $invalidated,
+            'failed' => 0,
+        ];
     }
 
     public static function resetDnsState(): void
@@ -496,23 +626,35 @@ class FastPingRun extends LnmsCommand
     }
 
     /**
+     * Resolve poller group IDs from an explicit CLI override, this node's PollerCluster record,
+     * or the global distributed_poller_group config when intentionally unset.
+     *
      * @return list<int>
      */
-    private static function resolvePollerGroups(mixed $option): array
+    public static function resolvePollerGroups(mixed $option): array
     {
-        if (is_string($option) && trim($option) !== '') {
-            return self::parsePollerGroups($option);
+        if ($option !== null) {
+            $cliRaw = trim((string) $option);
+            if ($cliRaw === '') {
+                throw new \InvalidArgumentException('Invalid --poller-group value: expected one or more non-negative integer group IDs');
+            }
+
+            return self::parsePollerGroups($cliRaw);
         }
 
         $nodeId = trim((string) config('librenms.node_id', ''));
         if ($nodeId !== '') {
             try {
                 $cluster = PollerCluster::query()->where('node_id', $nodeId)->first();
-                if ($cluster !== null && is_string($cluster->poller_groups) && trim($cluster->poller_groups) !== '') {
-                    return self::parsePollerGroups($cluster->poller_groups);
+            } catch (\Throwable $throwable) {
+                throw new \RuntimeException('Failed to read poller_cluster assignment: ' . $throwable->getMessage(), 0, $throwable);
+            }
+
+            if ($cluster !== null && $cluster->poller_groups !== null) {
+                $storedRaw = trim((string) $cluster->poller_groups);
+                if ($storedRaw !== '') {
+                    return self::parsePollerGroups($storedRaw);
                 }
-            } catch (\Throwable) {
-                // Fall back to config
             }
         }
 
@@ -520,80 +662,154 @@ class FastPingRun extends LnmsCommand
     }
 
     /**
+     * Publish measured sweep results and conditionally invalidate stale entries owned by this writer.
+     *
      * @param  list<array{key: string, fields: array<string, string>}>  $updates
+     * @param  list<string>  $invalidations
+     * @return array{published: int, invalidated: int, failed: int}
      */
-    private function publishToRedis(array $updates, int $redisTtl): void
+    private function syncSweepToRedis(array $updates, array $invalidations, int $redisTtl, string $writerId, int $generation): array
     {
-        if ($updates === []) {
-            return;
+        if ($updates === [] && $invalidations === []) {
+            return ['published' => 0, 'invalidated' => 0, 'failed' => 0];
         }
+
+        $published = 0;
+        $invalidated = 0;
+        $failed = 0;
 
         try {
             $redis = Redis::connection();
             $rawClient = method_exists($redis, 'client') ? $redis->client() : null;
+        } catch (\Throwable $throwable) {
+            $this->error('Redis connection failed: ' . $throwable->getMessage());
 
-            foreach (array_chunk($updates, self::REDIS_PIPELINE_CHUNK) as $chunk) {
-                if (is_object($rawClient) && method_exists($rawClient, 'pipeline') && method_exists($rawClient, 'executeRaw')) {
-                    $isPredisCluster = method_exists($rawClient, 'getConnection')
-                        && interface_exists(\Predis\Connection\Cluster\ClusterInterface::class)
-                        && $rawClient->getConnection() instanceof \Predis\Connection\Cluster\ClusterInterface;
-                    if (! $isPredisCluster && class_exists(\Predis\Command\RawCommand::class)) {
-                        // Predis pipelined RawCommand (bypasses Laravel REDIS_PREFIX; Pipeline has no executeRaw())
-                        $rawClient->pipeline(static function ($pipe) use ($chunk, $redisTtl): void {
-                            foreach ($chunk as $item) {
-                                $hsetArgs = [$item['key']];
-                                foreach ($item['fields'] as $f => $v) {
-                                    $hsetArgs[] = $f;
-                                    $hsetArgs[] = $v;
-                                }
-                                $pipe->executeCommand(new \Predis\Command\RawCommand('HSET', $hsetArgs));
-                                $pipe->executeCommand(new \Predis\Command\RawCommand('EXPIRE', [$item['key'], (string) $redisTtl]));
-                            }
-                        });
-                    } else {
-                        foreach ($chunk as $item) {
-                            $hsetArgs = ['HSET', $item['key']];
-                            foreach ($item['fields'] as $f => $v) {
-                                $hsetArgs[] = $f;
-                                $hsetArgs[] = $v;
-                            }
-                            $rawClient->executeRaw($hsetArgs);
-                            $rawClient->executeRaw(['EXPIRE', $item['key'], (string) $redisTtl]);
-                        }
-                    }
-                } elseif ($rawClient instanceof \Redis) {
-                    // PhpRedis pipelined write with OPT_PREFIX temporarily cleared
-                    $origPrefix = $rawClient->getOption(\Redis::OPT_PREFIX);
-                    try {
-                        $rawClient->setOption(\Redis::OPT_PREFIX, '');
-                        $pipe = $rawClient->multi(\Redis::PIPELINE);
-                        foreach ($chunk as $item) {
-                            $pipe->hMset($item['key'], $item['fields']);
-                            $pipe->expire($item['key'], $redisTtl);
-                        }
-                        $pipe->exec();
-                    } finally {
-                        $rawClient->setOption(\Redis::OPT_PREFIX, is_string($origPrefix) ? $origPrefix : '');
-                    }
-                } elseif (is_object($rawClient) && is_a($rawClient, 'RedisCluster')) {
+            return [
+                'published' => 0,
+                'invalidated' => 0,
+                'failed' => count($updates) + count($invalidations),
+            ];
+        }
+
+        foreach (array_chunk($updates, self::REDIS_PIPELINE_CHUNK) as $chunk) {
+            try {
+                $this->writeRedisChunk($redis, $rawClient, $chunk, $redisTtl);
+                $published += count($chunk);
+            } catch (\Throwable $throwable) {
+                $failed += count($chunk);
+                $this->error('Redis publish chunk failed: ' . $throwable->getMessage());
+            }
+        }
+
+        foreach ($invalidations as $key) {
+            try {
+                if ($this->invalidateOwnedKey($redis, $rawClient, $key, $writerId, $generation)) {
+                    $invalidated++;
+                }
+            } catch (\Throwable $throwable) {
+                $failed++;
+                $this->error('Redis invalidation failed: ' . $throwable->getMessage());
+            }
+        }
+
+        return [
+            'published' => $published,
+            'invalidated' => $invalidated,
+            'failed' => $failed,
+        ];
+    }
+
+    /**
+     * @param  list<array{key: string, fields: array<string, string>}>  $chunk
+     */
+    private function writeRedisChunk(object $redis, mixed $rawClient, array $chunk, int $redisTtl): void
+    {
+        if (is_object($rawClient) && method_exists($rawClient, 'pipeline') && method_exists($rawClient, 'executeRaw')) {
+            $isPredisCluster = method_exists($rawClient, 'getConnection')
+                && interface_exists(\Predis\Connection\Cluster\ClusterInterface::class)
+                && $rawClient->getConnection() instanceof \Predis\Connection\Cluster\ClusterInterface;
+            if (! $isPredisCluster && class_exists(\Predis\Command\RawCommand::class)) {
+                // Predis pipelined RawCommand (bypasses Laravel REDIS_PREFIX; Pipeline has no executeRaw())
+                $rawClient->pipeline(static function ($pipe) use ($chunk, $redisTtl): void {
                     foreach ($chunk as $item) {
-                        $args = [$item['key'], 'HSET', $item['key']];
+                        $hsetArgs = [$item['key']];
                         foreach ($item['fields'] as $f => $v) {
-                            $args[] = $f;
-                            $args[] = $v;
+                            $hsetArgs[] = $f;
+                            $hsetArgs[] = $v;
                         }
-                        $rawClient->rawcommand(...$args);
-                        $rawClient->rawcommand($item['key'], 'EXPIRE', $item['key'], (string) $redisTtl);
+                        $pipe->executeCommand(new \Predis\Command\RawCommand('HSET', $hsetArgs));
+                        $pipe->executeCommand(new \Predis\Command\RawCommand('EXPIRE', [$item['key'], (string) $redisTtl]));
                     }
-                } else {
-                    foreach ($chunk as $item) {
-                        $redis->hMset($item['key'], $item['fields']);
-                        $redis->expire($item['key'], $redisTtl);
+                });
+            } else {
+                foreach ($chunk as $item) {
+                    $hsetArgs = ['HSET', $item['key']];
+                    foreach ($item['fields'] as $f => $v) {
+                        $hsetArgs[] = $f;
+                        $hsetArgs[] = $v;
                     }
+                    $rawClient->executeRaw($hsetArgs);
+                    $rawClient->executeRaw(['EXPIRE', $item['key'], (string) $redisTtl]);
                 }
             }
-        } catch (\Throwable $throwable) {
-            $this->warn('Redis publish failed: ' . $throwable->getMessage());
+        } elseif ($rawClient instanceof \Redis) {
+            // PhpRedis pipelined write with OPT_PREFIX temporarily cleared
+            $origPrefix = $rawClient->getOption(\Redis::OPT_PREFIX);
+            try {
+                $rawClient->setOption(\Redis::OPT_PREFIX, '');
+                $pipe = $rawClient->multi(\Redis::PIPELINE);
+                foreach ($chunk as $item) {
+                    $pipe->hMset($item['key'], $item['fields']);
+                    $pipe->expire($item['key'], $redisTtl);
+                }
+                $execResult = $pipe->exec();
+                if ($execResult === false) {
+                    throw new \RuntimeException('PhpRedis pipeline exec() returned false');
+                }
+            } finally {
+                $rawClient->setOption(\Redis::OPT_PREFIX, is_string($origPrefix) ? $origPrefix : '');
+            }
+        } elseif (is_object($rawClient) && is_a($rawClient, 'RedisCluster')) {
+            foreach ($chunk as $item) {
+                $args = [$item['key'], 'HSET', $item['key']];
+                foreach ($item['fields'] as $f => $v) {
+                    $args[] = $f;
+                    $args[] = $v;
+                }
+                $rawClient->rawcommand(...$args);
+                $rawClient->rawcommand($item['key'], 'EXPIRE', $item['key'], (string) $redisTtl);
+            }
+        } else {
+            foreach ($chunk as $item) {
+                $redis->hMset($item['key'], $item['fields']);
+                $redis->expire($item['key'], $redisTtl);
+            }
         }
+    }
+
+    private function invalidateOwnedKey(object $redis, mixed $rawClient, string $key, string $writerId, int $generation): bool
+    {
+        $genStr = (string) $generation;
+
+        if (is_object($rawClient) && method_exists($rawClient, 'executeRaw')) {
+            return (int) $rawClient->executeRaw(['EVAL', self::INVALIDATE_OWNED_LUA, '1', $key, $writerId, $genStr]) > 0;
+        }
+
+        if ($rawClient instanceof \Redis) {
+            $origPrefix = $rawClient->getOption(\Redis::OPT_PREFIX);
+            try {
+                $rawClient->setOption(\Redis::OPT_PREFIX, '');
+
+                return (int) $rawClient->eval(self::INVALIDATE_OWNED_LUA, [$key, $writerId, $genStr], 1) > 0;
+            } finally {
+                $rawClient->setOption(\Redis::OPT_PREFIX, is_string($origPrefix) ? $origPrefix : '');
+            }
+        }
+
+        if (is_object($rawClient) && is_a($rawClient, 'RedisCluster')) {
+            return (int) $rawClient->rawcommand($key, 'EVAL', self::INVALIDATE_OWNED_LUA, '1', $key, $writerId, $genStr) > 0;
+        }
+
+        return (int) $redis->eval(self::INVALIDATE_OWNED_LUA, 1, $key, $writerId, $genStr) > 0;
     }
 }

@@ -136,6 +136,24 @@ final class PerDeviceMethodResults
     }
 
     /**
+     * Methods skipped during this poll cycle (for example SNMP skipped after a confirmed ICMP outage).
+     *
+     * @return list<PollingMethodType>
+     */
+    public function skippedMethods(): array
+    {
+        $skipped = [];
+
+        foreach ($this->results as $type => $result) {
+            if ($result->stat('skipped')) {
+                $skipped[] = PollingMethodType::from($type);
+            }
+        }
+
+        return $skipped;
+    }
+
+    /**
      * Store the last check of each method checked so far.
      */
     public function saveCheckedMethods(): void
@@ -144,7 +162,11 @@ final class PerDeviceMethodResults
             return;
         }
 
-        foreach (array_keys($this->results) as $type) {
+        foreach ($this->results as $type => $result) {
+            if ($result->stat('skipped')) {
+                continue;
+            }
+
             $this->device->pollingMethod(PollingMethodType::from($type))?->save();
         }
     }
@@ -168,6 +190,10 @@ final class PerDeviceMethodResults
 
     private function check(DevicePollingMethod $deviceMethod): ProbeResult
     {
+        if ($this->shouldSkipSnmp($deviceMethod)) {
+            return new ProbeResult(false, ['skipped' => true, 'skip_reason' => 'fast_ping_down'], 'Skipped SNMP probe: ICMP availability check failed');
+        }
+
         $method = app(PollingMethodRegistry::class)->get($deviceMethod->method_type);
 
         try {
@@ -181,6 +207,22 @@ final class PerDeviceMethodResults
         $deviceMethod->last_check_message = $result->isSuccess() ? null : (implode("\n", $result->reasons()) ?: null);
 
         return $result;
+    }
+
+    private function shouldSkipSnmp(DevicePollingMethod $deviceMethod): bool
+    {
+        if ($deviceMethod->method_type !== PollingMethodType::Snmp || ! FastPingGate::shouldSkipSnmpWhenIcmpDown()) {
+            return false;
+        }
+
+        $icmpMethod = $this->device->pollingMethod(PollingMethodType::Icmp);
+        if (! $icmpMethod instanceof DevicePollingMethod || ! $icmpMethod->enabled || ! $icmpMethod->affects_availability) {
+            return false;
+        }
+
+        $icmpResult = $this->result(PollingMethodType::Icmp);
+
+        return $icmpResult instanceof ProbeResult && ! $icmpResult->isSuccess();
     }
 
     /**

@@ -32,6 +32,11 @@ final class FastPingGate
         return (bool) LibrenmsConfig::get('fast_ping.enable', false);
     }
 
+    public static function shouldSkipSnmpWhenIcmpDown(): bool
+    {
+        return self::isEnabled() && (bool) LibrenmsConfig::get('fast_ping.skip_snmp_when_down', true);
+    }
+
     /**
      * Return a fresh `FpingResponse` constructed from the fast-ping Redis hash, or `null`
      * to fall back to standard `fping`.
@@ -118,7 +123,7 @@ final class FastPingGate
      */
     public static function shouldSkipSnmpProbe(Device $device, ?int $now = null): bool
     {
-        if (! self::isEnabled() || ! LibrenmsConfig::get('fast_ping.skip_snmp_when_down', true) || $device->device_id <= 0) {
+        if (! self::shouldSkipSnmpWhenIcmpDown() || $device->device_id <= 0) {
             return false;
         }
 
