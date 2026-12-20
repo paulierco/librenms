@@ -321,7 +321,7 @@ final class AsyncSnmpPoller
                         $base = $prec < 0 ? 100.0 : 0.0;
                         // Match stock Processor model / Modules\Processors precision (fractional, unclamped >100%)
                         $usage = round($base + ($rawNum / $prec), 2);
-                        $devProcUpdates[] = ['device_id' => $did, 'id' => $pr['processor_id'], 'usage' => $usage];
+                        $devProcUpdates[] = ['device_id' => $did, 'id' => $pr['processor_id'], 'usage' => $usage, 'sample_ts' => $devTs];
                         if ($rrdEnabled) {
                             $safeType = self::safeRrdName((string) $pr['type']);
                             $safeIdx = self::safeRrdName((string) $pr['index']);
@@ -413,7 +413,7 @@ final class AsyncSnmpPoller
                     $perc = $rawPerc !== null
                         ? (int) round($rawPerc)
                         : (int) round(max(0.0, min(100.0, ($used / $total) * 100.0)));
-                    $devMemUpdates[] = ['device_id' => $did, 'id' => $mp['mempool_id'], 'perc' => $perc, 'used' => $used, 'total' => $total, 'free' => $free];
+                    $devMemUpdates[] = ['device_id' => $did, 'id' => $mp['mempool_id'], 'perc' => $perc, 'used' => $used, 'total' => $total, 'free' => $free, 'sample_ts' => $devTs];
                     if ($rrdEnabled) {
                         $mpClass = (string) ($mp['class'] ?? '');
                         $safeType = self::safeRrdName((string) $mp['type']);
@@ -471,7 +471,7 @@ final class AsyncSnmpPoller
                         }
                         $devSensorsOk++;
                         $valFmt = sprintf('%.17g', $val);
-                        $devSensorUpdates[] = ['device_id' => $did, 'id' => $sn['sensor_id'], 'val' => $val];
+                        $devSensorUpdates[] = ['device_id' => $did, 'id' => $sn['sensor_id'], 'val' => $val, 'sample_ts' => $devTs];
                         $sensorDescr = (string) ($sn['sensor_descr'] ?? '');
                         if ($rrdEnabled) {
                             $safeClass = self::safeRrdName((string) $sn['class']);
@@ -530,6 +530,7 @@ final class AsyncSnmpPoller
                     }
                     $devStorageOk++;
                     $computed['device_id'] = $did;
+                    $computed['sample_ts'] = $devTs;
                     $devStUpdates[] = $computed;
                     if ($rrdEnabled) {
                         $safeType = self::safeRrdName((string) ($sr['type'] ?? ''));
@@ -584,6 +585,7 @@ final class AsyncSnmpPoller
                     $tsdbLine = $computed['tsdb_line'];
                     unset($computed['tsdb_line']);
                     $computed['device_id'] = $did;
+                    $computed['sample_ts'] = $devTs;
                     $devBgpUpdates[] = $computed;
                     if ($rrdEnabled) {
                         $safePeer = self::safeRrdName((string) $peer['bgpPeerIdentifier']);

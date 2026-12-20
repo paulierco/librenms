@@ -541,15 +541,37 @@ final class FastPollerRunner
             // 2. Checkpoint before SQL writes: renew lease and reject older generations/samples/moved devices inside each SQL transaction
             if (! $leaseGuard->lost && $writeBack && $hasTimeSeriesSink && $rrdOk && $tsdbOk && $verifyLease()) {
                 try {
-                    $filterMod = static function (array $rows, string $mod) use ($rrdFailedModules): array {
-                        if ($rrdFailedModules === []) {
-                            return $rows;
+                    /** @var array<int, int> $deviceTsById */
+                    $deviceTsById = [];
+                    foreach ($redisStates as $st) {
+                        $stDid = (int) ($st['device_id'] ?? 0);
+                        $stTs = (int) ($st['ts'] ?? 0);
+                        if ($stDid > 0 && $stTs > 0) {
+                            $deviceTsById[$stDid] = max($deviceTsById[$stDid] ?? 0, $stTs);
+                        }
+                    }
+                    foreach ($res['port_counters'] ?? [] as $pcRow) {
+                        $pcDid = (int) ($pcRow['device_id'] ?? 0);
+                        $pcTs = (int) ($pcRow['ts'] ?? 0);
+                        if ($pcDid > 0 && $pcTs > 0) {
+                            $deviceTsById[$pcDid] = max($deviceTsById[$pcDid] ?? 0, $pcTs);
+                        }
+                    }
+
+                    $filterMod = static function (array $rows, string $mod) use ($rrdFailedModules, $deviceTsById): array {
+                        $out = [];
+                        foreach ($rows as $r) {
+                            $rDid = (int) ($r['device_id'] ?? 0);
+                            if ($rDid > 0 && isset($rrdFailedModules["{$rDid}:{$mod}"])) {
+                                continue;
+                            }
+                            if (! isset($r['sample_ts']) && $rDid > 0 && isset($deviceTsById[$rDid])) {
+                                $r['sample_ts'] = $deviceTsById[$rDid];
+                            }
+                            $out[] = $r;
                         }
 
-                        return array_values(array_filter(
-                            $rows,
-                            static fn (array $r): bool => ! isset($r['device_id']) || ! isset($rrdFailedModules[$r['device_id'] . ':' . $mod])
-                        ));
+                        return $out;
                     };
 
                     $recordSqlRejection = static function (int $did, string $mod, string $reason = 'fence') use (&$sqlRejectedModules): void {

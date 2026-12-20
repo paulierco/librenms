@@ -1114,6 +1114,129 @@ final class FastPollerReviewRegressionTest extends DBTestCase
         $this->assertSame('stale_poll_time', $delayedAfterStd['rejected_modules']["{$devB->device_id}:ports"] ?? null);
         $this->assertSame(7000, (int) DB::table('ports')->where('port_id', $portB->port_id)->value('ifInOctets_rate'));
         $this->assertSame(7500, (int) DB::table('ports')->where('port_id', $portB->port_id)->value('ifOutOctets_rate'));
+
+        // Same-cycle consistency: when a fast device finishes at devTs=100 (writing both processors via flush_db
+        // and port rates via flush_rates) while the cycle ends later at cycleTs=108, flush_db MUST stamp the device's
+        // fence with devTs=100 so flush_rates immediately afterward in the same cycle is accepted (sql_rejected=0).
+        $sameCycleDev = Device::factory()->create(['os' => 'generic', 'disabled' => 0, 'poller_group' => 911, 'overwrite_ip' => '198.51.100.47']);
+        $sameCyclePort = Port::factory()->create([
+            'device_id' => $sameCycleDev->device_id,
+            'ifIndex' => 1,
+            'ifName' => 'Gi1/0/1',
+            'poll_time' => 1_750_000_050,
+            'ifSpeed' => 1_000_000_000,
+            'ifInOctets_rate' => 0,
+            'ifOutOctets_rate' => 0,
+            'deleted' => 0,
+            'disabled' => 0,
+        ]);
+        $sameCycleProcId = DB::table('processors')->insertGetId([
+            'device_id' => $sameCycleDev->device_id,
+            'processor_oid' => '.1.3.6.1.2.1.25.3.3.1.2.1',
+            'processor_index' => '1',
+            'processor_type' => 'hr',
+            'processor_usage' => 10,
+            'processor_descr' => 'CPU 0',
+            'processor_precision' => 1,
+        ]);
+
+        $sim = new class
+        {
+            public int $nowMs = 1_750_000_000_000;
+            /** @var array<string, string> */
+            public array $store = [];
+        };
+        Sinks::setTestLeaseHandler(
+            static fn (Config $c, array $groups, string $token, int $ttl, bool $renew): array => Sinks::evaluateGroupLeaseInMemory($sim->store, $groups, $token, $ttl * 1000, $sim->nowMs, $renew),
+            static function (Config $c, array $groups, string $token) use ($sim): void {
+                Sinks::releaseGroupLeaseInMemory($sim->store, $token);
+            },
+        );
+        $rateCfg = Config::fromToml(
+            "[general]\npoller_groups = [911]\nrequire_lease = true\n"
+            . "[polling]\nsnmp_interval_secs = 60\n"
+            . "[database]\nwrite_back_enabled = true\nrate_flush_interval_secs = 0\n"
+            . "[redis]\nenabled = true\n"
+            . "[rrdcached]\nenabled = true\n"
+        );
+        $state = [
+            'lease_token' => 'sameCycleRateWorker',
+            'prev_port_counters' => [
+                $sameCyclePort->port_id => [
+                    'device_id' => $sameCycleDev->device_id,
+                    'port_id' => $sameCyclePort->port_id,
+                    'ts' => 1_750_000_040,
+                    'ifSpeed' => 1_000_000_000,
+                    'in_oct' => '100000',
+                    'out_oct' => '200000',
+                    'in_oct_bits' => 64,
+                    'out_oct_bits' => 64,
+                    'in_pkt' => '1000',
+                    'out_pkt' => '2000',
+                    'in_pkt_bits' => 64,
+                    'out_pkt_bits' => 64,
+                    'in_err' => '0',
+                    'out_err' => '0',
+                ],
+            ],
+        ];
+        $devSampleTs = 1_750_000_100;
+        $cycleEndTs = 1_750_000_108;
+        $cycleRes = FastPollerRunner::executeCycle($rateCfg, $state, [
+            'allocate_fence' => $db->allocateDurableFenceEpoch(...),
+            'verify_fences' => $db->verifyDeviceFences(...),
+            'load_inventory' => static fn (): array => [
+                $sameCycleDev->device_id => [
+                    'device_id' => $sameCycleDev->device_id,
+                    'ports' => [['port_id' => $sameCyclePort->port_id, 'ifSpeed' => 1_000_000_000]],
+                    'sensors' => [],
+                ],
+            ],
+            'poll_all' => static fn (): array => [
+                'ok_devices' => 1, 'partial_devices' => 0, 'err_devices' => 0, 'attempted_devices' => 1, 'skipped_devices' => 0, 'succeeded_modules' => 2,
+                'ports_polled' => 1, 'processors_polled' => 1, 'mempools_polled' => 0, 'snmp_packets' => 2, 'snmp_retries' => 0,
+                'port_updates' => [],
+                'port_counters' => [[
+                    'device_id' => $sameCycleDev->device_id,
+                    'port_id' => $sameCyclePort->port_id,
+                    'ts' => $devSampleTs,
+                    'ifSpeed' => 1_000_000_000,
+                    'oper_status' => 'up',
+                    'in_oct' => '700000',
+                    'out_oct' => '1400000',
+                    'in_oct_bits' => 64,
+                    'out_oct_bits' => 64,
+                    'in_pkt' => '7000',
+                    'out_pkt' => '14000',
+                    'in_pkt_bits' => 64,
+                    'out_pkt_bits' => 64,
+                    'in_err' => '0',
+                    'out_err' => '0',
+                ]],
+                'proc_updates' => [['device_id' => $sameCycleDev->device_id, 'id' => $sameCycleProcId, 'usage' => 42]],
+                'mem_updates' => [],
+                'rrd_items' => [
+                    ['line' => "UPDATE d/p.rrd {$devSampleTs}:700000:1400000:U:U:U:U:U:U:U:U:U:U:U:U:U", 'device_id' => $sameCycleDev->device_id, 'module' => 'ports'],
+                    ['line' => "UPDATE d/cpu.rrd {$devSampleTs}:42", 'device_id' => $sameCycleDev->device_id, 'module' => 'processors'],
+                ],
+                'tsdb_lines' => [],
+                'redis_states' => [['device_id' => $sameCycleDev->device_id, 'ts' => $devSampleTs, 'ports_ok' => true, 'procs_ok' => true]],
+                'ts' => $cycleEndTs,
+            ],
+            'write_rrd' => static fn (): array => ['written' => 2, 'failed_modules' => [], 'unattributed_errors' => 0],
+            'flush_db' => $db->flushBatchedUpdates(...),
+            'flush_rates' => $db->flushPortRateUpdates(...),
+            'write_redis' => static fn (Config $c, array $states): int => count(array_filter($states, static fn (array $s): bool => ($s['ports_ok'] ?? false) === true && ($s['procs_ok'] ?? false) === true)),
+        ]);
+
+        $this->assertTrue($cycleRes['ok']);
+        $this->assertSame(0, $cycleRes['sql_rejected']);
+        $this->assertSame(2, $cycleRes['db_written']);
+        $this->assertSame(1, $cycleRes['redis_written']);
+        $this->assertSame(42, (int) DB::table('processors')->where('processor_id', $sameCycleProcId)->value('processor_usage'));
+        $this->assertSame(10000, (int) DB::table('ports')->where('port_id', $sameCyclePort->port_id)->value('ifInOctets_rate'));
+        $this->assertSame(20000, (int) DB::table('ports')->where('port_id', $sameCyclePort->port_id)->value('ifOutOctets_rate'));
+        $this->assertSame("{$cycleRes['fence_epoch']}:{$devSampleTs}:911", DB::table('devices_attribs')->where('device_id', $sameCycleDev->device_id)->where('attrib_type', 'fast_poller_fence')->value('attrib_value'));
     }
 
     public function testFailedAttribsSnmpV3DeviceSendsZeroDatagramsAndZeroRetries(): void

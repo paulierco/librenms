@@ -1507,11 +1507,11 @@ final class Db
      * `"{device_id}:{module}" => reason` pairs (`ownership`, `fence`, `stale_poll_time`).
      *
      * @param  array<int, array{device_id?:int, port_id:int, ifName?:string, oper:string, prev_oper?:string, admin:string, prev_admin?:string, speed:int, prev_speed?:int, alias:string, sample_ts?:int}>  $portUpdates
-     * @param  array<int, array{device_id?:int, id:int, usage:int|float}>  $procUpdates
-     * @param  array<int, array{device_id?:int, id:int, perc:int, used:int, total:int, free:int}>  $memUpdates
-     * @param  array<int, array{device_id?:int, id:int, val:float}>  $sensorUpdates
-     * @param  array<int, array{device_id?:int, storage_id:int, storage_size:int, storage_used:int, storage_free:int, storage_perc:int}>  $storageUpdates
-     * @param  array<int, array{device_id?:int, bgpPeer_id:int, bgpPeerState:string, bgpPeerAdminStatus:string, bgpPeerInUpdates:int, bgpPeerOutUpdates:int, bgpPeerInTotalMessages:int, bgpPeerOutTotalMessages:int, bgpPeerFsmEstablishedTime:int}>  $bgpUpdates
+     * @param  array<int, array{device_id?:int, id:int, usage:int|float, sample_ts?:int}>  $procUpdates
+     * @param  array<int, array{device_id?:int, id:int, perc:int, used:int, total:int, free:int, sample_ts?:int}>  $memUpdates
+     * @param  array<int, array{device_id?:int, id:int, val:float, sample_ts?:int}>  $sensorUpdates
+     * @param  array<int, array{device_id?:int, storage_id:int, storage_size:int, storage_used:int, storage_free:int, storage_perc:int, sample_ts?:int}>  $storageUpdates
+     * @param  array<int, array{device_id?:int, bgpPeer_id:int, bgpPeerState:string, bgpPeerAdminStatus:string, bgpPeerInUpdates:int, bgpPeerOutUpdates:int, bgpPeerInTotalMessages:int, bgpPeerOutTotalMessages:int, bgpPeerFsmEstablishedTime:int, sample_ts?:int}>  $bgpUpdates
      * @param  (callable(): bool)|null  $verifyLease
      * @param  list<int>|null  $leasedGroups
      * @return array{written:int, rejected_modules:array<string, string>}
@@ -1563,11 +1563,11 @@ final class Db
      * and notifies `$onRejected(int $deviceId, string $module, string $reason)` for every rejected device/module pair.
      *
      * @param  array<int, array{device_id?:int, port_id:int, ifName?:string, oper:string, prev_oper?:string, admin:string, prev_admin?:string, speed:int, prev_speed?:int, alias:string, sample_ts?:int}>  $portUpdates
-     * @param  array<int, array{device_id?:int, id:int, usage:int|float}>  $procUpdates
-     * @param  array<int, array{device_id?:int, id:int, perc:int, used:int, total:int, free:int}>  $memUpdates
-     * @param  array<int, array{device_id?:int, id:int, val:float}>  $sensorUpdates
-     * @param  array<int, array{device_id?:int, storage_id:int, storage_size:int, storage_used:int, storage_free:int, storage_perc:int}>  $storageUpdates
-     * @param  array<int, array{device_id?:int, bgpPeer_id:int, bgpPeerState:string, bgpPeerAdminStatus:string, bgpPeerInUpdates:int, bgpPeerOutUpdates:int, bgpPeerInTotalMessages:int, bgpPeerOutTotalMessages:int, bgpPeerFsmEstablishedTime:int}>  $bgpUpdates
+     * @param  array<int, array{device_id?:int, id:int, usage:int|float, sample_ts?:int}>  $procUpdates
+     * @param  array<int, array{device_id?:int, id:int, perc:int, used:int, total:int, free:int, sample_ts?:int}>  $memUpdates
+     * @param  array<int, array{device_id?:int, id:int, val:float, sample_ts?:int}>  $sensorUpdates
+     * @param  array<int, array{device_id?:int, storage_id:int, storage_size:int, storage_used:int, storage_free:int, storage_perc:int, sample_ts?:int}>  $storageUpdates
+     * @param  array<int, array{device_id?:int, bgpPeer_id:int, bgpPeerState:string, bgpPeerAdminStatus:string, bgpPeerInUpdates:int, bgpPeerOutUpdates:int, bgpPeerInTotalMessages:int, bgpPeerOutTotalMessages:int, bgpPeerFsmEstablishedTime:int, sample_ts?:int}>  $bgpUpdates
      * @param  (callable(): bool)|null  $verifyLease
      * @param  list<int>|null  $leasedGroups
      * @param  (callable(int, string, string): void)|null  $onRejected
@@ -1731,16 +1731,19 @@ final class Db
             if ($fenceEpoch <= 0 && $sampleTs <= 0 && $leasedGroups === null) {
                 return $chunk;
             }
-            $dids = [];
+            /** @var array<int, int> $deviceSampleTs */
+            $deviceSampleTs = [];
             foreach ($chunk as $row) {
                 if (isset($row['device_id']) && (int) $row['device_id'] > 0) {
-                    $dids[] = (int) $row['device_id'];
+                    $rDid = (int) $row['device_id'];
+                    $rowTs = (int) ($row['sample_ts'] ?? $sampleTs);
+                    $deviceSampleTs[$rDid] = max($deviceSampleTs[$rDid] ?? 0, $rowTs);
                 }
             }
-            if ($dids === []) {
+            if ($deviceSampleTs === []) {
                 return $chunk;
             }
-            $fenceRes = $this->filterAndAdvanceFence($dids, $fenceEpoch, $sampleTs, $leasedGroups);
+            $fenceRes = $this->filterAndAdvanceFence(array_keys($deviceSampleTs), $fenceEpoch, $deviceSampleTs, $leasedGroups);
             $allowed = $fenceRes['accepted'];
             foreach ($fenceRes['rejected'] as $rDid => $reason) {
                 $txRejected["{$rDid}:{$module}"] = $reason;
@@ -1947,14 +1950,24 @@ final class Db
                     );
                     $lockStmt->execute($ids);
                     $curById = [];
-                    $involvedDevices = [];
                     while ($row = $lockStmt->fetch()) {
                         $curById[(int) $row['bgpPeer_id']] = $row;
-                        $involvedDevices[] = (int) $row['device_id'];
+                    }
+
+                    /** @var array<int, int> $deviceSampleTs */
+                    $deviceSampleTs = [];
+                    foreach ($chunk as $u) {
+                        $cur = $curById[(int) $u['bgpPeer_id']] ?? null;
+                        if ($cur === null) {
+                            continue;
+                        }
+                        $did = (int) $cur['device_id'];
+                        $rowTs = (int) ($u['sample_ts'] ?? $sampleTs);
+                        $deviceSampleTs[$did] = max($deviceSampleTs[$did] ?? 0, $rowTs);
                     }
 
                     $txRejected = [];
-                    $fenceRes = $this->filterAndAdvanceFence($involvedDevices, $fenceEpoch, $sampleTs, $leasedGroups);
+                    $fenceRes = $this->filterAndAdvanceFence(array_keys($deviceSampleTs), $fenceEpoch, $deviceSampleTs, $leasedGroups);
                     $allowedDevices = $fenceRes['accepted'];
                     foreach ($fenceRes['rejected'] as $rDid => $reason) {
                         $txRejected["{$rDid}:bgp-peers"] = $reason;
