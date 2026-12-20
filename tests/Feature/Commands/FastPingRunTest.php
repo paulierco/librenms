@@ -71,9 +71,7 @@ final class FastPingRunTest extends DBTestCase
                     ],
                     $targets
                 ),
-                redisSyncHook: static function (array $updates, array $invalidations, int $ttl, string $writer, int $gen) use ($storeBox): array {
-                    return FastPingRun::applyRedisSyncToArray($storeBox->items, $updates, $invalidations, $writer, $gen);
-                },
+                redisSyncHook: static fn (array $updates, array $invalidations, int $ttl, string $writer, int $gen): array => FastPingRun::applyRedisSyncToArray($storeBox->items, $updates, $invalidations, $writer, $gen),
                 writerId: 'writer-group-test',
             );
 
