@@ -94,8 +94,15 @@ final class FastPollerRunner
         return 0;
     }
 
+    /**
+     * @phpstan-impure
+     */
     private static function isRunning(): bool
     {
+        if (function_exists('pcntl_signal_dispatch')) {
+            pcntl_signal_dispatch();
+        }
+
         return self::$running;
     }
 
