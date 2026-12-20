@@ -91,8 +91,8 @@ class Stp implements Module, ReportsRefreshCompletion
 
         try {
             $instances = $os->pollStpInstances($instances);
-        } catch (DataSourceUnavailable $e) {
-            Log::warning("stp: {$e->getMessage()}");
+        } catch (DataSourceUnavailable $dataSourceUnavailable) {
+            Log::warning("stp: {$dataSourceUnavailable->getMessage()}");
 
             return;
         }

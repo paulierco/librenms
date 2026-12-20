@@ -54,8 +54,8 @@ class FdbTable implements Module, ReportsRefreshCompletion
         try {
             $rows = $os->discoverFdbTable()
                 ->filter(fn (PortsFdb $fdb): bool => strlen((string) $fdb->mac_address) === 12);
-        } catch (DataSourceUnavailable $e) {
-            Log::warning("fdb-table: {$e->getMessage()}");
+        } catch (DataSourceUnavailable $dataSourceUnavailable) {
+            Log::warning("fdb-table: {$dataSourceUnavailable->getMessage()}");
 
             return;
         }

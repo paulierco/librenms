@@ -74,7 +74,8 @@ final class PollDeviceTest extends DBTestCase
         /** @var array<string, array<string, string>> $store */
         $store = [];
         $now = 1000.0;
-        $phase = 'timeout';
+        $state = new \stdClass;
+        $state->phase = 'timeout';
 
         try {
             LibrenmsConfig::set('rrd.enable', false);
@@ -137,7 +138,7 @@ final class PollDeviceTest extends DBTestCase
 
             $backend = $this->createStub(SnmpBackendInterface::class);
             $backend->method('get')->willReturnCallback(
-                static function (string $target, array $oids, SnmpConfig $config, SnmpQueryOptions $options) use (&$phase): SnmpResponse {
+                static function (string $target, array $oids, SnmpConfig $config, SnmpQueryOptions $options) use ($state): SnmpResponse {
                     if ($oids === ['SNMPv2-MIB::sysObjectID.0']) {
                         return new SnmpResponse(['SNMPv2-MIB::sysObjectID.0' => '.1.3.6.1.4.1.9.1.1']);
                     }
@@ -151,7 +152,7 @@ final class PollDeviceTest extends DBTestCase
                         ]);
                     }
                     if (in_array('BRIDGE-MIB::dot1dStpDesignatedRoot.0', $oids, true)) {
-                        if ($phase === 'timeout') {
+                        if ($state->phase === 'timeout') {
                             if ($options->context === '10') {
                                 // VLAN 10 answers with a different root, but VLAN 20 times out -> staging must preserve both
                                 return new SnmpResponse([
@@ -183,19 +184,19 @@ final class PollDeviceTest extends DBTestCase
                 }
             );
             $backend->method('walk')->willReturnCallback(
-                static function (string $target, string $oid) use (&$phase): SnmpResponse {
-                    if ($phase === 'timeout') {
+                static function (string $target, string $oid) use ($state): SnmpResponse {
+                    if ($state->phase === 'timeout') {
                         if ($oid === 'Q-BRIDGE-MIB::dot1qTpFdbPort' || $oid === 'BRIDGE-MIB::dot1dTpFdbPort') {
                             return new SnmpResponse([], 'Timeout: No Response from 192.0.2.10', 1);
                         }
-                    } elseif ($phase === 'bridge_timeout') {
+                    } elseif ($state->phase === 'bridge_timeout') {
                         if ($oid === 'Q-BRIDGE-MIB::dot1qTpFdbPort') {
                             return new SnmpResponse([]);
                         }
                         if ($oid === 'BRIDGE-MIB::dot1dTpFdbPort') {
                             return new SnmpResponse([], 'Timeout: No Response from 192.0.2.10', 1);
                         }
-                    } elseif ($phase === 'healthy') {
+                    } elseif ($state->phase === 'healthy') {
                         if ($oid === 'Q-BRIDGE-MIB::dot1qTpFdbPort') {
                             return new SnmpResponse([
                                 'Q-BRIDGE-MIB::dot1qTpFdbPort[10][0:11:22:33:aa:1]' => '2',
@@ -237,14 +238,14 @@ final class PollDeviceTest extends DBTestCase
             $this->assertSame($port1->port_id, $device->portsFdb()->where('mac_address', '00112233aa01')->value('port_id'));
 
             // Also verify unsupported Q-BRIDGE + timed-out BRIDGE fallback stays incomplete
-            $phase = 'bridge_timeout';
+            $state->phase = 'bridge_timeout';
             $now = 1150.0;
             DeviceCache::flush();
             new PollDevice($device->device_id, ModuleList::fromUserOverrides([]))->handle();
             $this->assertArrayNotHasKey("librenms:module_throttle:device:{$device->device_id}:fdb-table", $store);
 
             // Run 2 (t=1300, +300s later): healthy STP + moved MAC in FDB -> retries immediately and sees the move
-            $phase = 'healthy';
+            $state->phase = 'healthy';
             $now = 1300.0;
             DeviceCache::flush();
             new PollDevice($device->device_id, ModuleList::fromUserOverrides([]))->handle();
