@@ -36,11 +36,15 @@ readonly class CheckDeviceAvailability
             $methodResults->result($deviceMethod->method_type); // checks the method
         }
 
+        $skipped = $methodResults->skippedMethods();
+
         if ($commit) {
-            $availabilityMethods->each->save();
+            $availabilityMethods
+                ->reject(fn (DevicePollingMethod $deviceMethod): bool => in_array($deviceMethod->method_type, $skipped, true))
+                ->each->save();
         }
 
-        $this->setDeviceAvailability->execute($device, $commit);
+        $this->setDeviceAvailability->execute($device, $commit, $skipped);
 
         return $device->status;
     }

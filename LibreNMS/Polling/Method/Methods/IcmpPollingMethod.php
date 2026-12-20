@@ -5,8 +5,10 @@ namespace LibreNMS\Polling\Method\Methods;
 use App\Models\Device;
 use App\Models\DevicePollingMethod;
 use LibreNMS\Data\Source\Icmp\Fping;
+use LibreNMS\Data\Source\Icmp\FpingResponse;
 use LibreNMS\Enum\AddressFamily;
 use LibreNMS\Exceptions\FpingUnparsableLine;
+use LibreNMS\Polling\FastPingGate;
 use LibreNMS\Polling\Method\Config\IcmpConfig;
 use LibreNMS\Polling\Method\Config\PollingMethodConfig;
 use LibreNMS\Polling\Method\Definitions\IcmpDefinition;
@@ -74,16 +76,24 @@ final class IcmpPollingMethod extends PollingMethod
     {
         assert($config instanceof IcmpConfig);
 
-        $status = app(Fping::class)->ping($device->pollerTarget(), $this->resolveAddressFamily($device, $config));
+        $family = $this->resolveAddressFamily($device, $config);
+        $cachedStatus = FastPingGate::readFpingResponse($device, addressFamily: $family);
+        $fromFastPing = $cachedStatus instanceof FpingResponse;
+        $status = $cachedStatus ?? app(Fping::class)->ping($device->pollerTarget(), $family);
         $hasDuplicates = $status->duplicates > 0;
 
         if ($hasDuplicates) {
             $status->ignoreFailure();
         }
 
-        return new ProbeResult($status->isAlive(), [
+        $stats = [
             'duplicates' => $hasDuplicates,
             'fping_status' => $status,
-        ], $status->isAlive() ? null : (string) $status);
+        ];
+        if ($fromFastPing && ! $status->isAlive()) {
+            $stats['fast_ping_down'] = true;
+        }
+
+        return new ProbeResult($status->isAlive(), $stats, $status->isAlive() ? null : (string) $status);
     }
 }
