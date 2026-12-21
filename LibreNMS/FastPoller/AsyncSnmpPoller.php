@@ -1744,6 +1744,21 @@ final class AsyncSnmpPoller
             $inOctSel = self::selectPortCounter($cols, self::OID_IF_HC_IN_OCTETS, self::OID_IF_IN_OCTETS, $hcInOctAllowed, $narrowInOctAllowed, $narrowCountersChecked);
             $outOctSel = self::selectPortCounter($cols, self::OID_IF_HC_OUT_OCTETS, self::OID_IF_OUT_OCTETS, $hcOutOctAllowed, $narrowOutOctAllowed, $narrowCountersChecked);
             if ($inOctSel['value'] === null || $outOctSel['value'] === null || $inOctSel['suspect_zero'] || $outOctSel['suspect_zero']) {
+                // On real chassis switches (e.g. Cisco Catalyst C9300-C9600/4506E, Ciena SAOS, Nokia ISAM, F5OS),
+                // virtual/Null0/stack interfaces expose ifAdminStatus/ifOperStatus with no octet counters at all.
+                // Once narrow 32-bit fallback GETs have been checked, exclude genuinely counterless interfaces
+                // from expectedPorts so the remaining real ports still benefit from FastPoller (while keeping
+                // completePorts > 0 required so broken devices still fall back to core PHP).
+                $genuinelyCounterless = $narrowCountersChecked
+                    && ! $inOctSel['suspect_zero']
+                    && ! $outOctSel['suspect_zero']
+                    && ! isset($cols[self::OID_IF_HC_IN_OCTETS])
+                    && ! isset($cols[self::OID_IF_IN_OCTETS])
+                    && ! isset($cols[self::OID_IF_HC_OUT_OCTETS])
+                    && ! isset($cols[self::OID_IF_OUT_OCTETS]);
+                if ($genuinelyCounterless) {
+                    $expectedPorts--;
+                }
                 continue;
             }
 
@@ -1925,7 +1940,7 @@ final class AsyncSnmpPoller
             }
         }
 
-        $portsOk = ! $needsPhpTune && $completePorts === $expectedPorts && $missingPortRrds === 0;
+        $portsOk = ! $needsPhpTune && $completePorts > 0 && $completePorts === $expectedPorts && $missingPortRrds === 0;
 
         return [
             'ports_ok' => $portsOk,
