@@ -7,6 +7,8 @@ namespace LibreNMS\Tests\Unit;
 use LibreNMS\Data\Source\Snmp\NetSnmpOptions;
 use LibreNMS\Data\Source\Snmp\PhpSnmp;
 use LibreNMS\Data\Source\Snmp\SnmpQueryOptions;
+use LibreNMS\Data\Source\Snmp\SnmpResponse;
+use LibreNMS\Enum\SnmpQuickPrint;
 use LibreNMS\Polling\Method\Config\SnmpConfig;
 use LibreNMS\Polling\Method\Methods\SnmpPollingMethod;
 use LibreNMS\Polling\Secrets\Data\SnmpCommunitySecretData;
@@ -182,6 +184,32 @@ final class PhpSnmpTest extends TestCase
                 (new NetSnmpOptions)->buildAuth($config),
             );
         }
+    }
+
+    public function testOutputMatchesNetSnmpCommands(): void
+    {
+        if (! class_exists(\SNMP::class)) {
+            $this->assertBackendUnavailable();
+
+            return;
+        }
+
+        $snmp = $this->createStub(\SNMP::class);
+        $snmp->method('get')->willReturn([
+            'SNMPv2-MIB::sysName.0' => '"switch \\"1\\" lab"',
+            'ENTITY-MIB::entPhysicalVendorType.1' => 'Wrong Type (should be OBJECT IDENTIFIER): ""',
+        ]);
+        $config = SnmpConfig::make($this->backendDefaults(), new SnmpCommunitySecretData(community: 'public'));
+        $method = new \ReflectionMethod(PhpSnmp::class, 'runCommand');
+        $get = fn (SnmpQueryOptions $options): SnmpResponse => $method->invoke(new PhpSnmp, 'get', $snmp, $config, $options, []);
+
+        $this->assertSame([
+            'SNMPv2-MIB::sysName.0' => 'switch "1" lab',
+            'ENTITY-MIB::entPhysicalVendorType.1' => '',
+        ], $get(SnmpQueryOptions::quickPrint())->values());
+
+        $this->assertSame("\"switch \\\"1\\\" lab\"\n\"\"\n", $get(new SnmpQueryOptions(valueOnly: true))->raw());
+        $this->assertStringStartsWith('SNMPv2-MIB::sysName.0 "switch', $get(new SnmpQueryOptions(quickPrint: SnmpQuickPrint::NoEquals))->raw());
     }
 
     public function testUnsupportedV3AlgorithmsFallBack(): void
