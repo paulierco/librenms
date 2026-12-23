@@ -35,12 +35,18 @@ use LibreNMS\Util\Rewrite;
 
 class PhpSnmp implements SnmpBackendInterface
 {
+    /** @var array{bool, string[], string[]}|null What the MIB tree of this process was loaded with */
+    private static ?array $loadedMibs = null;
+
+    /** @var string[] MIBs Net-SNMP added to the tree since then, because an OID named them */
+    private static array $addedMibs = [];
+
     /**
      * @param  string[]  $oids
      */
     public function get(string $target, array $oids, SnmpConfig $config, SnmpQueryOptions $options): SnmpResponse
     {
-        $snmp = $this->buildSnmp($target, $config, $options);
+        $snmp = $this->buildSnmp($target, $config, $options, $oids);
 
         return $snmp instanceof \SNMP ? $this->runCommand('get', $snmp, $config, $oids) : new NetSnmp()->get($target, $oids, $config, $options);
     }
@@ -48,7 +54,7 @@ class PhpSnmp implements SnmpBackendInterface
     public function walk(string $target, string $oid, SnmpConfig $config, SnmpQueryOptions $options): SnmpResponse
     {
         // php-snmp always walks v2c/v3 with GETBULK, net-snmp can walk without it
-        $snmp = $config->bulk && $options->allowBulk ? $this->buildSnmp($target, $config, $options) : null;
+        $snmp = $config->bulk && $options->allowBulk ? $this->buildSnmp($target, $config, $options, [$oid]) : null;
 
         return $snmp instanceof \SNMP ? $this->runCommand('walk', $snmp, $config, [$oid]) : new NetSnmp()->walk($target, $oid, $config, $options);
     }
@@ -58,15 +64,17 @@ class PhpSnmp implements SnmpBackendInterface
      */
     public function next(string $target, array $oids, SnmpConfig $config, SnmpQueryOptions $options): SnmpResponse
     {
-        $snmp = $this->buildSnmp($target, $config, $options);
+        $snmp = $this->buildSnmp($target, $config, $options, $oids);
 
         return $snmp instanceof \SNMP ? $this->runCommand('getnext', $snmp, $config, $oids) : new NetSnmp()->next($target, $oids, $config, $options);
     }
 
     /**
      * Build a SNMP object from arguments
+     *
+     * @param  string[]  $oids  the OIDs to query with it
      */
-    public function buildSnmp(string $target, SnmpConfig $config, SnmpQueryOptions $options): ?\SNMP
+    public function buildSnmp(string $target, SnmpConfig $config, SnmpQueryOptions $options, array $oids = []): ?\SNMP
     {
         if (! $this->worksFor($config, $options)) {
             return null;
@@ -83,7 +91,7 @@ class PhpSnmp implements SnmpBackendInterface
         $snmp->max_oids = max($config->maxOid, 1);
         $this->setSecurityOptions($snmp, $config, $options->context);
         $this->setOptions($snmp, $options);
-        $this->initMibs($options);
+        $this->initMibs($options, $oids);
 
         return $snmp;
     }
@@ -214,17 +222,34 @@ class PhpSnmp implements SnmpBackendInterface
         };
     }
 
-    private function initMibs(SnmpQueryOptions $options): void
+    /**
+     * @param  string[]  $oids
+     */
+    private function initMibs(SnmpQueryOptions $options, array $oids): void
     {
+        $mibDirs = $options->mibDirs ?: [LibrenmsConfig::get('mib_dir')];
+
+        $wanted = [$options->allowUnderscores, $mibDirs, $options->mibs];
+        $named = array_map(fn (string $oid): string => strstr($oid, '::', true) ?: '', $oids);
+        $named = array_unique(array_diff($named, ['', ...$options->mibs]));
+
+        // Parsing MIBs is slow, keep the tree while a new one would hold the same MIBs.
+        // An added MIB that this query does not name can change the names in its output.
+        if ($wanted === self::$loadedMibs && array_diff(self::$addedMibs, $named) === []) {
+            self::$addedMibs = $named;
+
+            return;
+        }
+
         // Set the MIB allow underscore options
         snmp_set_mib_option(\Snmp\Mib::AllowUnderscores, $options->allowUnderscores); /** @phpstan-ignore function.notFound, class.notFound */
 
         // Reset the loaded MIB tree with the configured mib dirs
-        snmp_init_mib(implode(':', $options->mibDirs ?: [LibrenmsConfig::get('mib_dir')])); /** @phpstan-ignore function.notFound */
+        snmp_init_mib(implode(':', $mibDirs)); /** @phpstan-ignore function.notFound */
 
         // Load all explicit MIBs
         foreach ($options->mibs as $mib) {
-            foreach (($options->mibDirs ?: [LibrenmsConfig::get('mib_dir')]) as $dir) {
+            foreach ($mibDirs as $dir) {
                 $mibfile = "$dir/$mib";
                 if (file_exists($mibfile)) {
                     snmp_read_mib($mibfile);
@@ -233,6 +258,9 @@ class PhpSnmp implements SnmpBackendInterface
                 }
             }
         }
+
+        self::$loadedMibs = $wanted;
+        self::$addedMibs = $named;
     }
 
     /**
