@@ -183,26 +183,22 @@ trait BridgeMib
     {
         foreach ($stpPorts->groupBy('vlan') as $vlan => $vlan_ports) {
             $vlan_ports = $vlan_ports->keyBy('port_index');
-            $oids = $vlan_ports->keys()->sort()->reduce(function ($carry, $base_port) {
-                $carry[] = 'BRIDGE-MIB::dot1dStpPortState.' . $base_port;
-                $carry[] = 'BRIDGE-MIB::dot1dStpPortEnable.' . $base_port;
-                $carry[] = 'BRIDGE-MIB::dot1dStpPortDesignatedRoot.' . $base_port;
-                $carry[] = 'BRIDGE-MIB::dot1dStpPortDesignatedBridge.' . $base_port;
 
-                return $carry;
-            }, []);
+            SnmpQuery::context($vlan == 1 ? '' : (string) $vlan, 'vlan-')->enumStrings()->walk('BRIDGE-MIB::dot1dStpPortTable')->mapTable(function ($data, $base_port) use ($vlan_ports): void {
+                $port = $vlan_ports->get($base_port);
+                if ($port === null) {
+                    return; // not discovered
+                }
 
-            SnmpQuery::context("$vlan", 'vlan-')->enumStrings()->get($oids)
-                ->mapTable(function ($data, $base_port) use ($vlan, $vlan_ports) {
-                    $port = $vlan_ports->get($base_port);
-                    $port->vlan = $vlan;
-                    $port->state = $data['BRIDGE-MIB::dot1dStpPortState'] ?? 'unknown';
-                    $port->enable = $data['BRIDGE-MIB::dot1dStpPortEnable'] ?? 'unknown';
-                    $port->designatedRoot = Mac::parseBridge($data['BRIDGE-MIB::dot1dStpPortDesignatedRoot'] ?? '')->hex();
-                    $port->designatedBridge = Mac::parseBridge($data['BRIDGE-MIB::dot1dStpPortDesignatedBridge'] ?? '')->hex();
-
-                    return $port;
-                });
+                $port->state = $data['BRIDGE-MIB::dot1dStpPortState'] ?? $port->state;
+                $port->enable = $data['BRIDGE-MIB::dot1dStpPortEnable'] ?? $port->enable;
+                if (isset($data['BRIDGE-MIB::dot1dStpPortDesignatedRoot'])) {
+                    $port->designatedRoot = Mac::parseBridge($data['BRIDGE-MIB::dot1dStpPortDesignatedRoot'])->hex();
+                }
+                if (isset($data['BRIDGE-MIB::dot1dStpPortDesignatedBridge'])) {
+                    $port->designatedBridge = Mac::parseBridge($data['BRIDGE-MIB::dot1dStpPortDesignatedBridge'])->hex();
+                }
+            });
         }
 
         return $stpPorts;
