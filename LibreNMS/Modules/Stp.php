@@ -82,7 +82,7 @@ class Stp implements Module
         $this->syncModels($device, 'stpInstances', $instances);
         ModuleModelObserver::done();
 
-        $ports = $device->stpPorts;
+        $ports = $os->pollStpPorts($device->stpPorts);
         ModuleModelObserver::observe(PortStp::class, 'Ports');
         $this->syncModels($device, 'stpPorts', $ports);
         ModuleModelObserver::done();
