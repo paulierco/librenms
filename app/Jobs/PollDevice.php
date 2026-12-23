@@ -23,6 +23,7 @@ use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\Jobs\SyncJob;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use LibreNMS\Enum\PollingMethodType;
 use LibreNMS\Enum\ProcessType;
@@ -43,6 +44,9 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
     use InteractsWithQueue;
     use Queueable;
     use SerializesModels;
+
+    /** Modules that collect inventory and topology, see poller_slow_modules_interval */
+    private const array SLOW_MODULES = ['arp-table', 'entity-state', 'fdb-table', 'packages', 'stp', 'vlans'];
 
     private ?Device $device = null;
     public int $tries = 4; // 1 + backoff() steps
@@ -193,6 +197,11 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
                 $instance = Module::fromName($module);
                 $should_poll = $module_status->isEnabled() && $instance->shouldPoll($this->os);
 
+                if ($should_poll && $module_status->manual === null && $this->polledRecently($module)) {
+                    Log::info("#### Skipping poller module $module, polled recently ####\n");
+                    $should_poll = false;
+                }
+
                 if ($should_poll) {
                     PollingModule::dispatch($this->device, $module);
                     Log::info("#### Load poller module $module ####\n");
@@ -203,6 +212,7 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
                     }
 
                     $instance->poll($this->os, $datastore);
+                    $this->rememberPolled($module);
                 }
             } catch (Throwable $e) {
                 // Re-throw exception if we're in running tests
@@ -224,6 +234,35 @@ class PollDevice implements ShouldQueue, ShouldBeUnique
                 ModulePolled::dispatch($this->device, $module);
             }
         }
+    }
+
+    private function polledRecently(string $module): bool
+    {
+        if ($this->slowModuleInterval($module) <= 0) {
+            return false;
+        }
+
+        $last_polled = Cache::get("poller-module-polled:$this->device_id:$module");
+        if ($last_polled === null) {
+            return false;
+        }
+
+        // poll again right away if the device rebooted in the meantime
+        return ! $this->device->uptime || $this->device->uptime >= now()->timestamp - $last_polled;
+    }
+
+    private function rememberPolled(string $module): void
+    {
+        $interval = $this->slowModuleInterval($module);
+        if ($interval > 0 && $this->device->status) {
+            // polls do not start exactly on time, end half a poll early to not skip one more
+            Cache::put("poller-module-polled:$this->device_id:$module", now()->timestamp, $interval - intdiv(DispatchPollingWork::pollFrequency(), 2));
+        }
+    }
+
+    private function slowModuleInterval(string $module): int
+    {
+        return in_array($module, self::SLOW_MODULES, true) ? (int) LibrenmsConfig::get('poller_slow_modules_interval') : 0;
     }
 
     private function initRrdDirectory(): void

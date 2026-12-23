@@ -5997,6 +5997,17 @@
             "type": "boolean",
             "default": false
         },
+        "poller_slow_modules_interval": {
+            "order": 0,
+            "group": "poller",
+            "section": "poller_modules",
+            "default": 0,
+            "type": "integer",
+            "units": "seconds",
+            "validate": {
+                "value": "integer|min:0"
+            }
+        },
         "poller_modules.unix-agent": {
             "order": 420,
             "group": "poller",

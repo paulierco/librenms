@@ -162,6 +162,23 @@ Existing ports and historical data are preserved.
 
 To revert to version 1, set `ports.version` back to `1`.
 
+## Poll inventory modules less often
+
+The ARP table, entity state, FDB table, packages, STP and VLANs modules
+collect data that changes slowly. By default, the enabled ones run at
+every poll. To run them about once every 30 minutes:
+
+!!! setting "poller/poller_modules"
+    ```bash
+    lnms config:set poller_slow_modules_interval 1800
+    ```
+
+The modules run again at the next poll after a device reboot. A manual
+poll with `lnms device:poll -m` always runs them.
+
+Changes in this data, and alerts that use it, can be late by up to the
+interval. The poller module graphs have gaps for the skipped polls.
+
 ## Per port polling
 
 By default, the ports polling module walks ifXEntry and some items from
