@@ -1743,26 +1743,21 @@ final class AsyncSnmpPoller
 
             $inOctSel = self::selectPortCounter($cols, self::OID_IF_HC_IN_OCTETS, self::OID_IF_IN_OCTETS, $hcInOctAllowed, $narrowInOctAllowed, $narrowCountersChecked);
             $outOctSel = self::selectPortCounter($cols, self::OID_IF_HC_OUT_OCTETS, self::OID_IF_OUT_OCTETS, $hcOutOctAllowed, $narrowOutOctAllowed, $narrowCountersChecked);
-            if ($inOctSel['value'] === null || $outOctSel['value'] === null || $inOctSel['suspect_zero'] || $outOctSel['suspect_zero']) {
-                // On real chassis switches (e.g. Cisco Catalyst C9300-C9600/4506E, Ciena SAOS, Nokia ISAM, F5OS),
-                // virtual/Null0/stack interfaces expose ifAdminStatus/ifOperStatus with no octet counters at all.
-                // Once narrow 32-bit fallback GETs have been checked, exclude genuinely counterless interfaces
-                // from expectedPorts so the remaining real ports still benefit from FastPoller (while keeping
-                // completePorts > 0 required so broken devices still fall back to core PHP).
-                $genuinelyCounterless = $narrowCountersChecked
-                    && ! $inOctSel['suspect_zero']
-                    && ! $outOctSel['suspect_zero']
-                    && ! isset($cols[self::OID_IF_HC_IN_OCTETS])
-                    && ! isset($cols[self::OID_IF_IN_OCTETS])
-                    && ! isset($cols[self::OID_IF_HC_OUT_OCTETS])
-                    && ! isset($cols[self::OID_IF_OUT_OCTETS]);
-                if ($genuinelyCounterless) {
-                    $expectedPorts--;
-                }
+            // Virtual, Null0 and stack interfaces report a status but no octet counters at all.
+            // Once the 32-bit counters were checked too, record their status and speed like Ports v2 does.
+            $counterless = $narrowCountersChecked
+                && ! isset($cols[self::OID_IF_HC_IN_OCTETS])
+                && ! isset($cols[self::OID_IF_IN_OCTETS])
+                && ! isset($cols[self::OID_IF_HC_OUT_OCTETS])
+                && ! isset($cols[self::OID_IF_OUT_OCTETS]);
+            if ($counterless) {
+                $expectedPorts--; // completePorts only counts ports with counters
+            } elseif ($inOctSel['value'] === null || $outOctSel['value'] === null || $inOctSel['suspect_zero'] || $outOctSel['suspect_zero']) {
                 continue;
+            } else {
+                $completePorts++;
             }
 
-            $completePorts++;
             $inOct = $inOctSel['value'];
             $outOct = $outOctSel['value'];
             $inPktSel = self::selectPortCounter($cols, self::OID_IF_HC_IN_UCAST_PKTS, self::OID_IF_IN_UCAST_PKTS, $colAllowed('ifHCInUcastPkts'), ! isset($excludedSet['ifInUcastPkts']), $narrowCountersChecked);
@@ -1819,7 +1814,7 @@ final class AsyncSnmpPoller
             $alias = self::sanitizeUtf8($alias, 255);
 
             // Defer speed upgrades to PHP whenever RRD storage is active (with or without rrdcached) so PortRrd::tune() runs
-            if ($rrdActive && $hs > (int) $inv['ifSpeed']) {
+            if (! $counterless && $rrdActive && $hs > (int) $inv['ifSpeed']) {
                 $needsPhpTune = true;
                 break;
             }
@@ -1856,6 +1851,9 @@ final class AsyncSnmpPoller
                     'alias' => $alias,
                     'sample_ts' => $devTs,
                 ];
+            }
+            if ($counterless) {
+                continue;
             }
             $devPortCounters[] = [
                 'device_id' => $deviceId,

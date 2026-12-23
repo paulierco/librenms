@@ -1954,4 +1954,62 @@ PHP;
         $this->assertFalse($res['needs_php_tune']);
         $this->assertSame(1, $res['complete_ports']);
     }
+
+    public function testFormatPortSamplesRecordsStatusOfPortsWithoutCounters(): void
+    {
+        $port = [
+            'ifAlias' => '',
+            'ifOperStatus' => 'up',
+            'ifOperStatus_prev' => 'up',
+            'ifAdminStatus' => 'up',
+            'ifAdminStatus_prev' => 'up',
+            'ifSpeed' => 1_000_000_000,
+            'ifSpeed_prev' => 1_000_000_000,
+        ];
+        $samples = fn (bool $narrowCountersChecked): array => AsyncSnmpPoller::formatPortSamples(
+            deviceId: 42,
+            hostname: 'switch.example',
+            portsInventory: [
+                1 => ['port_id' => 101, 'ifName' => 'Stack1', 'ifDescr' => 'Stack1'] + $port,
+                2 => ['port_id' => 102, 'ifName' => 'Gi1/0/1', 'ifDescr' => 'Gi1/0/1'] + $port,
+            ],
+            portData: [
+                1 => [
+                    '.1.3.6.1.2.1.2.2.1.7' => 1,
+                    '.1.3.6.1.2.1.2.2.1.8' => 2,
+                    '.1.3.6.1.2.1.31.1.1.1.15' => 10000,
+                ],
+                2 => [
+                    '.1.3.6.1.2.1.2.2.1.7' => 1,
+                    '.1.3.6.1.2.1.2.2.1.8' => 1,
+                    '.1.3.6.1.2.1.31.1.1.1.15' => 1000,
+                    '.1.3.6.1.2.1.31.1.1.1.6' => '123456',
+                    '.1.3.6.1.2.1.31.1.1.1.10' => '654321',
+                ],
+            ],
+            devTs: 1_750_000_000,
+            rrdEnabled: true,
+            rrdActive: true,
+            rrdDir: sys_get_temp_dir(),
+            rrdOnlyExisting: false,
+            tsdbEnabled: true,
+            metaOnly: true,
+            narrowCountersChecked: $narrowCountersChecked,
+        );
+
+        $res = $samples(true);
+        $this->assertTrue($res['ports_ok']);
+        $this->assertSame([101], array_column($res['port_updates'], 'port_id'));
+        $this->assertSame('down', $res['port_updates'][0]['oper']);
+        $this->assertSame(10_000_000_000, $res['port_updates'][0]['speed']);
+
+        // no counters are recorded for it
+        $this->assertSame(1, $res['complete_ports']);
+        $this->assertSame([102], array_column($res['port_counters'], 'port_id'));
+        $this->assertCount(1, $res['rrd_lines']);
+        $this->assertCount(1, $res['tsdb_lines']);
+
+        // PHP polls the device when the 32-bit counters were not checked yet
+        $this->assertFalse($samples(false)['ports_ok']);
+    }
 }
