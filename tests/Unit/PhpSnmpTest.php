@@ -77,6 +77,35 @@ final class PhpSnmpTest extends TestCase
         $this->assertFalse($method->invoke($backend, $config, new SnmpQueryOptions(applyDisplayHints: false)));
     }
 
+    public function testMibsAreOnlyReloadedWhenTheyChange(): void
+    {
+        if (! class_exists(\SNMP::class) || ! function_exists('snmp_init_mib')) {
+            $this->assertBackendUnavailable();
+
+            return;
+        }
+
+        // nothing answers on this port, names that are not in the MIB tree are reported before the query is sent
+        $config = SnmpConfig::make(['port' => 1, 'timeout' => 0.01, 'retries' => 0] + $this->backendDefaults(), new SnmpCommunitySecretData(community: 'public'));
+        $knowsIfName = fn (SnmpQueryOptions $options, string ...$oids): bool => ! str_contains(
+            (new PhpSnmp)->get('127.0.0.1', ['IF-MIB::ifName.1', ...$oids], $config, $options)->stderr,
+            'Unknown Object Identifier',
+        );
+
+        $this->assertTrue($knowsIfName(new SnmpQueryOptions));
+
+        // an emptied MIB tree shows that the same MIBs are not loaded again
+        snmp_init_mib('/nonexistent');
+        $this->assertFalse($knowsIfName(new SnmpQueryOptions));
+        $this->assertTrue($knowsIfName(new SnmpQueryOptions(allowUnderscores: true)));
+
+        // a MIB that an OID added must not be left for the next queries
+        $this->assertTrue($knowsIfName(new SnmpQueryOptions, 'HOST-RESOURCES-MIB::hrSystemUptime.0'));
+        snmp_init_mib('/nonexistent');
+        $this->assertFalse($knowsIfName(new SnmpQueryOptions, 'HOST-RESOURCES-MIB::hrSystemUptime.0'));
+        $this->assertTrue($knowsIfName(new SnmpQueryOptions));
+    }
+
     public function testCommunityAndUsername(): void
     {
         $method = new \ReflectionMethod(PhpSnmp::class, 'communityOrUsername');
