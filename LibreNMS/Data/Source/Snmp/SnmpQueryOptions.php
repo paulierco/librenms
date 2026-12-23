@@ -33,13 +33,15 @@ use LibreNMS\Enum\SnmpStringOutput;
 
 class SnmpQueryOptions
 {
+    public const array DEFAULT_MIBS = ['SNMPv2-TC', 'SNMPv2-MIB', 'IF-MIB', 'IP-MIB', 'TCP-MIB', 'UDP-MIB', 'NET-SNMP-VACM-MIB'];
+
     /**
      * @param  string[]  $mibs
      * @param  string[]  $mibDirs
      */
     public function __construct(
         public string $context = '',
-        public array $mibs = ['SNMPv2-TC', 'SNMPv2-MIB', 'IF-MIB', 'IP-MIB', 'TCP-MIB', 'UDP-MIB', 'NET-SNMP-VACM-MIB'],
+        public array $mibs = self::DEFAULT_MIBS,
         public array $mibDirs = [],
 
         // Query behavior
