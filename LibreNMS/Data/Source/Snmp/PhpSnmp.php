@@ -42,7 +42,7 @@ class PhpSnmp implements SnmpBackendInterface
     {
         $snmp = $this->buildSnmp($target, $config, $options);
 
-        return $snmp instanceof \SNMP ? $this->runCommand('get', $snmp, $config, $oids) : new NetSnmp()->get($target, $oids, $config, $options);
+        return $snmp instanceof \SNMP ? $this->runCommand('get', $snmp, $config, $options, $oids) : new NetSnmp()->get($target, $oids, $config, $options);
     }
 
     public function walk(string $target, string $oid, SnmpConfig $config, SnmpQueryOptions $options): SnmpResponse
@@ -50,7 +50,7 @@ class PhpSnmp implements SnmpBackendInterface
         // php-snmp always walks v2c/v3 with GETBULK, net-snmp can walk without it
         $snmp = $config->bulk && $options->allowBulk ? $this->buildSnmp($target, $config, $options) : null;
 
-        return $snmp instanceof \SNMP ? $this->runCommand('walk', $snmp, $config, [$oid]) : new NetSnmp()->walk($target, $oid, $config, $options);
+        return $snmp instanceof \SNMP ? $this->runCommand('walk', $snmp, $config, $options, [$oid]) : new NetSnmp()->walk($target, $oid, $config, $options);
     }
 
     /**
@@ -60,7 +60,7 @@ class PhpSnmp implements SnmpBackendInterface
     {
         $snmp = $this->buildSnmp($target, $config, $options);
 
-        return $snmp instanceof \SNMP ? $this->runCommand('getnext', $snmp, $config, $oids) : new NetSnmp()->next($target, $oids, $config, $options);
+        return $snmp instanceof \SNMP ? $this->runCommand('getnext', $snmp, $config, $options, $oids) : new NetSnmp()->next($target, $oids, $config, $options);
     }
 
     /**
@@ -226,7 +226,7 @@ class PhpSnmp implements SnmpBackendInterface
         foreach ($options->mibs as $mib) {
             foreach (($options->mibDirs ?: [LibrenmsConfig::get('mib_dir')]) as $dir) {
                 $mibfile = "$dir/$mib";
-                if (file_exists($mibfile)) {
+                if (is_file($mibfile)) {
                     snmp_read_mib($mibfile);
 
                     break;
@@ -240,7 +240,7 @@ class PhpSnmp implements SnmpBackendInterface
      *
      * @param  string[]  $oids
      */
-    private function runCommand(string $cmd, \SNMP $snmp, SnmpConfig $config, array $oids): SnmpResponse
+    private function runCommand(string $cmd, \SNMP $snmp, SnmpConfig $config, SnmpQueryOptions $options, array $oids): SnmpResponse
     {
         // PHP-SNMP generates some errors - set the error handler to capture them
         $missing = [];
@@ -269,12 +269,16 @@ class PhpSnmp implements SnmpBackendInterface
         if ($res === false) {
             $res = [];
         }
-        foreach ($missing as $k => $v) {
-            $res[$k] = $v;
+
+        // Net-SNMP formats the values, build the output of its commands to parse them the same way
+        $separator = $options->quickPrint == SnmpQuickPrint::NoEquals ? ' ' : ' = ';
+        $output = '';
+        foreach (array_replace($res, $missing) as $oid => $value) {
+            $output .= $options->valueOnly ? "$value\n" : "$oid$separator$value\n";
         }
 
-        return new SnmpResponse(
-            $res,
+        return new RawSnmpResponse(
+            $output,
             $errors,
             $errors ? 1 : 0,
             ["php-snmp-$cmd", ...$oids],
