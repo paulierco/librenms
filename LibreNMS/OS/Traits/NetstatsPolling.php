@@ -42,7 +42,8 @@ trait NetstatsPolling
 
     public function pollSnmpNetstats(array $oids): array
     {
-        return SnmpQuery::get($oids)->values();
+        // the group holds little else, one walk replaces three gets
+        return SnmpQuery::walk('SNMPv2-MIB::snmp')->values();
     }
 
     public function pollIpForwardNetstats(array $oids): array
