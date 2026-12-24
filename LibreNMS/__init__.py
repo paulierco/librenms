@@ -9,6 +9,7 @@ import tempfile
 import threading
 import timeit
 from collections import deque
+from enum import Enum
 from logging.handlers import RotatingFileHandler
 from queue import Queue
 from time import time
@@ -241,7 +242,8 @@ def get_poller_details_json():
 
 
 def normalize_wait(seconds):
-    return ceil(seconds - (time() % seconds))
+    wait = seconds - (time() % seconds)
+    return wait if seconds < 1 else ceil(wait)
 
 
 def reset_signals():
@@ -442,10 +444,17 @@ class RecurringTimer:
         while not self._event.is_set():
             self._event.wait(normalize_wait(self.duration))
             if not self._event.is_set():
-                self.target()
+                try:
+                    self.target()
+                except Exception:
+                    logger.exception(
+                        "Recurring timer %s callback failed",
+                        self._thread_name
+                        or getattr(self.target, "__name__", self.target),
+                    )
 
     def start(self):
-        self._timer_thread = threading.Thread(target=self._loop)
+        self._timer_thread = threading.Thread(target=self._loop, daemon=True)
         if self._thread_name:
             self._timer_thread.name = self._thread_name
         self._event.clear()
@@ -453,6 +462,45 @@ class RecurringTimer:
 
     def stop(self):
         self._event.set()
+        thread = self._timer_thread
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=1.0)
+
+
+class LockResult(Enum):
+    """Three-state outcome for Lock.lock().
+
+    Evaluates truthy only for ACQUIRED so callers treating lock() as a boolean
+    remain backwards-compatible while workers can distinguish backend errors
+    from genuine lock contention.
+    """
+
+    ACQUIRED = "acquired"
+    HELD = "held"
+    ERROR = "error"
+
+    def __bool__(self):
+        return self is LockResult.ACQUIRED
+
+
+class RenewalResult(Enum):
+    """Three-state outcome for Lock.renew_lock().
+
+    Evaluates truthy only for RENEWED so callers treating renew_lock() as a
+    boolean remain backwards-compatible while LockRenewer can distinguish
+    transient backend errors (retryable) from genuine ownership loss (stop).
+    """
+
+    RENEWED = "renewed"
+    OWNERSHIP_LOST = "ownership_lost"
+    ERROR = "error"
+
+    def __bool__(self):
+        return self is RenewalResult.RENEWED
 
 
 class Lock:
@@ -477,9 +525,10 @@ class Lock:
             or time() > self._locks[name][1]  # owner has permission  # lock has expired
         ):
             self._locks[name] = (owner, expiration + time())
-            return self._locks[name][0] == owner
+            if self._locks[name][0] == owner:
+                return LockResult.ACQUIRED
 
-        return False
+        return LockResult.HELD
 
     def unlock(self, name, owner):
         """
@@ -492,11 +541,25 @@ class Lock:
             return True
         return False
 
+    def renew_lock(self, name, owner, expiration):
+        """
+        Extend the named lock ONLY if it is currently active and owned by owner.
+        Never recreates an expired or deleted lock.
+        """
+        lock = self._locks.get(name)
+        if lock and lock[0] == owner and lock[1] > time():
+            self._locks[name] = (owner, expiration + time())
+            return RenewalResult.RENEWED
+        return RenewalResult.OWNERSHIP_LOST
+
     def check_lock(self, name):
         lock = self._locks.get(name, None)
         if lock:
             return lock[1] > time()
         return False
+
+    def check_locks(self, names):
+        return {name: self.check_lock(name) for name in names}
 
     def print_locks(self):
         logger.debug(self._locks)
@@ -529,11 +592,54 @@ class ThreadingLock(Lock):
         with self._lock:
             return Lock.unlock(self, name, owner)
 
+    def renew_lock(self, name, owner, expiration):
+        with self._lock:
+            return Lock.renew_lock(self, name, owner, expiration)
+
     def check_lock(self, name):
         return Lock.check_lock(self, name)
 
+    def check_locks(self, names):
+        with self._lock:
+            return Lock.check_locks(self, names)
+
     def print_locks(self):
         Lock.print_locks(self)
+
+
+_REDIS_LOCK_RELOCK_SCRIPT = """
+local cur = redis.call('GET', KEYS[1])
+if not cur or cur == ARGV[1] then
+    redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2]))
+    return 1
+end
+return 0
+"""
+
+_REDIS_LOCK_RENEW_SCRIPT = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
+end
+return 0
+"""
+
+_REDIS_LOCK_UNLOCK_SCRIPT = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+_REDIS_QUEUE_CLEANUP_SCRIPT = """
+local t = redis.call('TYPE', KEYS[1])
+if type(t) == 'table' then
+    t = t['ok']
+end
+if t ~= 'none' and t ~= 'zset' then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
 
 
 class RedisLock(Lock):
@@ -568,6 +674,7 @@ class RedisLock(Lock):
                     "socket_timeout",
                     "retry",
                     "retry_on_error",
+                    "ssl",
                 ]
             }
             self._redis = Sentinel(
@@ -577,6 +684,14 @@ class RedisLock(Lock):
             kwargs = {k: v for k, v in redis_kwargs.items() if "sentinel" not in k}
             self._redis = redis.Redis(**kwargs)
         self._redis.ping()
+        try:
+            self._redis.eval("return 1", 0)
+        except redis.exceptions.ResponseError as e:
+            logger.critical(
+                "Redis EVAL permission is required for atomic distributed locks: %s",
+                repr(e),
+            )
+            raise
         self._namespace = namespace
         socket_timeout = redis_kwargs.get("socket_timeout")
         logger.debug(
@@ -603,8 +718,13 @@ class RedisLock(Lock):
                 expiration = 1
 
             key = self.__key(name)
-            non_existing = not (allow_owner_relock and self._redis.get(key) == owner)
-            return self._redis.set(key, owner, ex=int(expiration), nx=non_existing)
+            if allow_owner_relock:
+                acquired = self._redis.eval(
+                    _REDIS_LOCK_RELOCK_SCRIPT, 1, key, owner, int(expiration)
+                )
+                return LockResult.ACQUIRED if acquired else LockResult.HELD
+            acquired = self._redis.set(key, owner, ex=int(expiration), nx=True)
+            return LockResult.ACQUIRED if acquired else LockResult.HELD
         except (
             redis.exceptions.ResponseError,
             redis.exceptions.TimeoutError,
@@ -618,6 +738,7 @@ class RedisLock(Lock):
                 allow_owner_relock,
                 repr(e),
             )
+            return LockResult.ERROR
 
     def unlock(self, name, owner):
         """
@@ -629,10 +750,12 @@ class RedisLock(Lock):
 
         try:
             key = self.__key(name)
-            if self._redis.get(key) == owner:
-                self._redis.delete(key)
-                return True
-        except (redis.exceptions.TimeoutError, redis.exceptions.ConnectionError) as e:
+            return bool(self._redis.eval(_REDIS_LOCK_UNLOCK_SCRIPT, 1, key, owner))
+        except (
+            redis.exceptions.ResponseError,
+            redis.exceptions.TimeoutError,
+            redis.exceptions.ConnectionError,
+        ) as e:
             logger.critical(
                 "Unable to release lock because of a redis timeout/connection error, local state: name: %s, owner: %s. %s",
                 name,
@@ -641,18 +764,82 @@ class RedisLock(Lock):
             )
         return False
 
+    def renew_lock(self, name, owner, expiration=1):
+        """
+        Atomically extend the TTL of an existing lock held by owner.
+        Refuses to recreate expired or missing locks.
+        """
+        import redis  # pylint: disable=import-error
+
+        try:
+            if int(expiration) < 1:
+                expiration = 1
+
+            key = self.__key(name)
+            if self._redis.eval(
+                _REDIS_LOCK_RENEW_SCRIPT, 1, key, owner, int(expiration)
+            ):
+                return RenewalResult.RENEWED
+            return RenewalResult.OWNERSHIP_LOST
+        except (
+            redis.exceptions.ResponseError,
+            redis.exceptions.TimeoutError,
+            redis.exceptions.ConnectionError,
+        ) as e:
+            logger.critical(
+                "Unable to renew lock because of a redis timeout/connection error, local state: name: %s, owner: %s, expiration: %s. %s",
+                name,
+                owner,
+                expiration,
+                repr(e),
+            )
+        return RenewalResult.ERROR
+
     def check_lock(self, name):
         import redis  # pylint: disable=import-error
 
         try:
             return self._redis.get(self.__key(name)) is not None
-        except (redis.exceptions.TimeoutError, redis.exceptions.ConnectionError) as e:
+        except (
+            redis.exceptions.TimeoutError,
+            redis.exceptions.ConnectionError,
+            redis.exceptions.ResponseError,
+        ) as e:
             logger.critical(
-                "Unable check the status of lock %s because of a redis timeout/connection error: %s",
+                "Unable check the status of lock %s because of a redis error: %s",
                 name,
                 repr(e),
             )
             return True
+
+    def check_locks(self, names, batch_size=250):
+        import redis  # pylint: disable=import-error
+
+        names = list(names)
+        if not names:
+            return {}
+
+        results = {}
+        for i in range(0, len(names), batch_size):
+            chunk = names[i : i + batch_size]
+            keys = [self.__key(name) for name in chunk]
+            try:
+                values = self._redis.mget(keys)
+                for name, value in zip(chunk, values):
+                    results[name] = value is not None
+            except (
+                redis.exceptions.TimeoutError,
+                redis.exceptions.ConnectionError,
+                redis.exceptions.ResponseError,
+            ) as e:
+                logger.critical(
+                    "Unable to check status of %d locks because of a redis error: %s",
+                    len(chunk),
+                    repr(e),
+                )
+                for name in chunk:
+                    results[name] = True
+        return results
 
     def print_locks(self):
         keys = self._redis.keys(self.__key("*"))
@@ -696,6 +883,7 @@ class RedisUniqueQueue(object):
                     "socket_timeout",
                     "retry",
                     "retry_on_error",
+                    "ssl",
                 ]
             }
             self._redis = Sentinel(
@@ -706,24 +894,35 @@ class RedisUniqueQueue(object):
             self._redis = redis.Redis(**kwargs)
         self._redis.ping()
         self.key = "{}:{}".format(namespace, name)
+        socket_timeout = redis_kwargs.get("socket_timeout")
         logger.debug(
-            "Created redis queue with socket_timeout of {}s".format(
-                redis_kwargs["socket_timeout"]
-            )
+            "Created redis queue with socket_timeout of %ss",
+            socket_timeout if socket_timeout is not None else "default",
         )
 
-        # clean up from previous implementations
-        if self._redis.type(self.key) != "zset":
-            self._redis.delete(self.key)
+        # Atomically clean up legacy non-zset keys without deleting missing/concurrently created queues
+        try:
+            self._redis.eval(_REDIS_QUEUE_CLEANUP_SCRIPT, 1, self.key)
+        except redis.exceptions.ResponseError as e:
+            logger.critical(
+                "Redis EVAL permission is required for distributed queue initialization (%s): %s",
+                self.key,
+                repr(e),
+            )
+            raise
 
     def qsize(self):
         import redis  # pylint: disable=import-error
 
         try:
-            return self._redis.zcount(self.key, "-inf", "+inf")
-        except (redis.exceptions.TimeoutError, redis.exceptions.ConnectionError) as e:
+            return self._redis.zcard(self.key)
+        except (
+            redis.exceptions.TimeoutError,
+            redis.exceptions.ConnectionError,
+            redis.exceptions.ResponseError,
+        ) as e:
             logger.critical(
-                "Failed to retrieve the size of the queue because of a redis timeout/connection error: %s",
+                "Failed to retrieve the size of the queue because of a redis error: %s",
                 repr(e),
             )
             return 0
@@ -736,12 +935,50 @@ class RedisUniqueQueue(object):
 
         try:
             self._redis.zadd(self.key, {item: time()}, nx=True)
-        except (redis.exceptions.TimeoutError, redis.exceptions.ConnectionError) as e:
+            return True
+        except (
+            redis.exceptions.TimeoutError,
+            redis.exceptions.ConnectionError,
+            redis.exceptions.ResponseError,
+        ) as e:
             logger.critical(
-                "Failed to put item %s in queue because of a redis timeout/connection error: %s",
+                "Failed to put item %s in queue because of a redis error: %s",
                 str(item),
                 repr(e),
             )
+            return False
+
+    def put_many(self, items, batch_size=250, base_time=None, start_offset=0):
+        import redis  # pylint: disable=import-error
+
+        items = list(items)
+        if not items:
+            return True
+
+        if base_time is None:
+            base_time = time()
+        ok = True
+        for i in range(0, len(items), batch_size):
+            chunk = items[i : i + batch_size]
+            # Preserve global input priority order across all chunks under BZPOPMIN
+            mapping = {}
+            for offset, item in enumerate(chunk):
+                mapping.setdefault(item, base_time + (start_offset + i + offset) * 1e-6)
+            try:
+                self._redis.zadd(self.key, mapping, nx=True)
+            except (
+                redis.exceptions.TimeoutError,
+                redis.exceptions.ConnectionError,
+                redis.exceptions.ResponseError,
+            ) as e:
+                ok = False
+                logger.critical(
+                    "Failed to put %d items in queue %s because of a redis error: %s",
+                    len(mapping),
+                    self.key,
+                    repr(e),
+                )
+        return ok
 
     def get(self, block=True, timeout=None):
         import redis  # pylint: disable=import-error
@@ -768,9 +1005,13 @@ class RedisUniqueQueue(object):
             )
             raise
 
-        if item:
-            item = item[1]
-        return item
+        if not item:
+            return None
+        if block:
+            # bzpopmin returns (key, member, score)
+            return item[1]
+        # zpopmin returns [(member, score)]
+        return item[0][0]
 
     def get_nowait(self):
         return self.get(False)
@@ -791,6 +1032,10 @@ class UniqueQueue(Queue):
         self.setqueue.remove(item)
         return item
 
+    def put_many(self, items, **_kwargs):
+        for item in items:
+            self.put(item)
+
 
 class PerformanceCounter(object):
     """
@@ -801,16 +1046,36 @@ class PerformanceCounter(object):
     def __init__(self):
         self._count = 0
         self._jobs = 0
+        self._skipped = 0
+        self._outcomes = {}
         self._lock = threading.Lock()
 
-    def add(self, n):
+    def add(self, n, outcome=None):
         """
         Add n to the counter and increment the number of jobs by 1
         :param n: Number to increment by
+        :param outcome: Optional outcome label (e.g. 'success', 'unreachable', 'failed')
         """
         with self._lock:
             self._count += n
             self._jobs += 1
+            if outcome is not None:
+                self._outcomes[outcome] = self._outcomes.get(outcome, 0) + 1
+
+    def add_skip(self):
+        """Record a dequeued job that was skipped because its lock was already held."""
+        with self._lock:
+            self._skipped += 1
+
+    def add_lock_error(self):
+        """Record a dequeued job skipped because lock acquisition hit a backend error."""
+        with self._lock:
+            self._outcomes["lock_error"] = self._outcomes.get("lock_error", 0) + 1
+
+    def outcomes(self):
+        """Return a snapshot of per-outcome job counts since the last reset."""
+        with self._lock:
+            return dict(self._outcomes)
 
     def split(self, precise=False):
         """
@@ -818,7 +1083,22 @@ class PerformanceCounter(object):
         :param precise: Whether floating point precision is desired
         :return: ((INT or FLOAT), INT)
         """
-        return (self._count if precise else int(self._count)), self._jobs
+        with self._lock:
+            return (self._count if precise else int(self._count)), self._jobs
+
+    def reset_with_outcomes(self, precise=False):
+        """Atomically snapshot and zero runtime, job count, outcomes, and locked skips."""
+        with self._lock:
+            c = self._count
+            j = self._jobs
+            outcomes = dict(self._outcomes)
+            skipped = self._skipped
+            self._count = 0
+            self._jobs = 0
+            self._skipped = 0
+            self._outcomes.clear()
+
+            return (c if precise else int(c)), j, outcomes, skipped
 
     def reset(self, precise=False):
         """
@@ -826,13 +1106,8 @@ class PerformanceCounter(object):
         :param precise: Whether floating point precision is desired
         :return: ((INT or FLOAT), INT)
         """
-        with self._lock:
-            c = self._count
-            j = self._jobs
-            self._count = 0
-            self._jobs = 0
-
-            return (c if precise else int(c)), j
+        c, j, _, _ = self.reset_with_outcomes(precise=precise)
+        return c, j
 
 
 class TimeitContext(object):
