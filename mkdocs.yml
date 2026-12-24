@@ -194,6 +194,7 @@ nav:
       - Customizing the Web UI: Extensions/Customizing-the-Web-UI.md
       - Dispatcher Service: Extensions/Dispatcher-Service.md
       - Environment Variables: Support/Environment-Variables.md
+      - Fast Poller Sidecar (Python): Extensions/Fast-Poller-Python.md
       - Fast Ping Checking: Extensions/Fast-Ping-Check.md
       - Galera Database Cluster: Extensions/Galera-Cluster.md
       - High Availability: Support/High-Availability.md
