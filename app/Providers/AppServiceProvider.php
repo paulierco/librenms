@@ -48,6 +48,7 @@ use LibreNMS\Data\Source\Snmp\SnmpQueryInterface;
 use LibreNMS\Data\Source\Snmp\SnmpTranslatorInterface;
 use LibreNMS\Enum\SensorType;
 use LibreNMS\Interfaces\Geocoder;
+use LibreNMS\Polling\SnmpAdaptiveProfiler;
 use LibreNMS\RRD\Backend\PhpRrd;
 use LibreNMS\RRD\Backend\RrdBackendInterface;
 use LibreNMS\RRD\Backend\Rrdtool;
@@ -81,6 +82,7 @@ class AppServiceProvider extends ServiceProvider
         $this->app->scoped('device-cache', fn (): DeviceCache => new DeviceCache());
         $this->app->scoped('port-cache', fn (): PortCache => new PortCache());
         $this->app->scoped(Binaries::class);
+        $this->app->scoped(SnmpAdaptiveProfiler::class);
         $this->app->scoped('sensor-discovery', fn (Application $app): DiscoverySensor => new DiscoverySensor($app->make('device-cache')->getPrimary()));
 
         $this->app->singleton('git', fn (): Git => new Git());

@@ -186,6 +186,7 @@ nav:
     - Syslog: Extensions/Syslog.md
     - Advanced Setup:
       - 1 Minute Polling: Support/1-Minute-Polling.md
+      - Adaptive SNMP Profiling: Extensions/Adaptive-SNMP.md
       - Authentication Options: Extensions/Authentication.md
       - Authorization: Extensions/Authorization.md
       - Auto-discovery Setup: Extensions/Auto-Discovery.md
