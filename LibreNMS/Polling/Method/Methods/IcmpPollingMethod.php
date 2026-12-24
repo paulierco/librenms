@@ -7,6 +7,7 @@ use App\Models\DevicePollingMethod;
 use LibreNMS\Data\Source\Icmp\Fping;
 use LibreNMS\Enum\AddressFamily;
 use LibreNMS\Exceptions\FpingUnparsableLine;
+use LibreNMS\Polling\FastPingGate;
 use LibreNMS\Polling\Method\Config\IcmpConfig;
 use LibreNMS\Polling\Method\Config\PollingMethodConfig;
 use LibreNMS\Polling\Method\Definitions\IcmpDefinition;
@@ -74,7 +75,9 @@ final class IcmpPollingMethod extends PollingMethod
     {
         assert($config instanceof IcmpConfig);
 
-        $status = app(Fping::class)->ping($device->pollerTarget(), $this->resolveAddressFamily($device, $config));
+        $addressFamily = $this->resolveAddressFamily($device, $config);
+        $status = FastPingGate::readFpingResponse($device, addressFamily: $addressFamily)
+            ?? app(Fping::class)->ping($device->pollerTarget(), $addressFamily);
         $hasDuplicates = $status->duplicates > 0;
 
         if ($hasDuplicates) {

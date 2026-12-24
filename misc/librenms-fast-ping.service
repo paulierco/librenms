@@ -1,0 +1,30 @@
+[Unit]
+Description=LibreNMS High-Frequency Async Rust ICMP Ping Daemon
+After=network-online.target mariadb.service redis-server.service rrdcached.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=librenms
+Group=librenms
+ExecStart=/usr/local/bin/librenms-fast-ping run --config /etc/librenms-fast-ping/config.toml
+Restart=always
+RestartSec=3
+
+# Allow native raw ICMPv4/ICMPv6 sockets without running as root
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+
+LimitNOFILE=65536
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=-/run/rrdcached -/var/run/rrdcached -/run/rrdcached.sock -/var/run/rrdcached.sock
+
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target
