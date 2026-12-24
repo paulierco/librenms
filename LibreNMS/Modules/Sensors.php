@@ -48,6 +48,7 @@ use LibreNMS\OS;
 use LibreNMS\Polling\Method\PollingMethodRegistry;
 use LibreNMS\RRD\RrdDefinition;
 use LibreNMS\Traits\RequiresPollingMethod;
+use LibreNMS\Util\FastPoller;
 use LibreNMS\Util\Number;
 use LibreNMS\Util\ProgressList;
 use LibreNMS\Util\UserFuncHelper;
@@ -140,6 +141,12 @@ class Sensors implements Module, RemovesMethodData, SupportsSubmodules
      */
     public function poll(OS $os, WriteInterface $datastore): void
     {
+        if (FastPoller::shouldSkipPhpSensors($os->getDeviceId())) {
+            Log::info('Skipping PHP sensors polling: freshly handled by fast-poller');
+
+            return;
+        }
+
         $sensors = $this->methodSensors($os->getDevice())->with('translations')->get();
         $values = [];
         $unread = [];
