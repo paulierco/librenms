@@ -32,10 +32,12 @@ class NetSnmpOptions
             $command = 'snmpbulkwalk';
         }
 
+        $needsMibs = $this->needsMibs($oids, $options);
+
         $cmd = [
             resolve(Binaries::class)->path($command),
-            '-M', implode(':', $options->mibDirs ?: [LibrenmsConfig::get('mib_dir')]),
-            '-m', implode(':', $options->mibs),
+            '-M', $needsMibs ? implode(':', $options->mibDirs ?: [LibrenmsConfig::get('mib_dir')]) : '',
+            '-m', $needsMibs ? implode(':', $options->mibs) : '',
             ...$this->buildAuth($config, $options->context),
             ...$this->buildOutputFlags($options),
         ];
@@ -63,6 +65,19 @@ class NetSnmpOptions
         }
 
         return [...$cmd, "$transport:$target:$config->port", ...$oids];
+    }
+
+    /**
+     * The default MIBs only define enterprise objects of Net-SNMP (8072) and nothing in HOST-RESOURCES-MIB (25)
+     * or ENTITY-SENSOR-MIB (99), so parsing them can not change the output of a numeric query there.
+     *
+     * @param  string[]  $oids
+     */
+    private function needsMibs(array $oids, SnmpQueryOptions $options): bool
+    {
+        return $options->oidFormat !== SnmpOidOutput::Numeric
+            || $options->mibs !== SnmpQueryOptions::DEFAULT_MIBS
+            || ! array_all($oids, fn (string $oid): bool => (bool) preg_match('/^\.1\.3\.6\.1\.(4\.1(?!\.8072(\.|$))|2\.1\.25|2\.1\.99)(\.\d+)+$/', $oid));
     }
 
     /**

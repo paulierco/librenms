@@ -22,6 +22,7 @@ use LibreNMS\Polling\Method\Methods\SnmpPollingMethod;
 use LibreNMS\Polling\Secrets\Data\SnmpCommunitySecretData;
 use LibreNMS\Polling\Secrets\Data\SnmpV3SecretData;
 use LibreNMS\Tests\TestCase;
+use PHPUnit\Framework\Attributes\DataProvider;
 
 final class NetSnmpTest extends TestCase
 {
@@ -87,6 +88,39 @@ final class NetSnmpTest extends TestCase
         $this->assertContains('-OQXUte', $cli);
         $this->assertContains('udp:192.168.1.1:161', $cli);
         $this->assertContains('sysDescr.0', $cli);
+    }
+
+    /**
+     * @param  string[]  $oids
+     */
+    #[DataProvider('mibLoadingQueries')]
+    public function testMibsAreOnlyLoadedWhenNeeded(bool $loaded, array $oids, SnmpQueryOptions $options): void
+    {
+        $config = SnmpConfig::make((new SnmpPollingMethod)->defaults(), new SnmpCommunitySecretData(community: 'public'));
+
+        $cli = $this->optionsParser->buildCli('snmpget', '192.0.2.1', $oids, $config, $options);
+
+        $this->assertSame($loaded, $cli[array_search('-M', $cli, true) + 1] !== '');
+        $this->assertSame($loaded, $cli[array_search('-m', $cli, true) + 1] !== '');
+    }
+
+    /**
+     * @return array<string, array{bool, string[], SnmpQueryOptions}>
+     */
+    public static function mibLoadingQueries(): array
+    {
+        $numeric = SnmpOidOutput::Numeric;
+        $vendor = '.1.3.6.1.4.1.9.9.109.1.1.1.1.8.1';
+
+        return [
+            'vendor, host resources and entity sensors' => [false, [$vendor, '.1.3.6.1.2.1.25.3.3.1.2.1', '.1.3.6.1.2.1.99.1.1.1.4.1'], new SnmpQueryOptions(oidFormat: $numeric)],
+            'default MIBs define sysDescr' => [true, [$vendor, '.1.3.6.1.2.1.1.1.0'], new SnmpQueryOptions(oidFormat: $numeric)],
+            'default MIBs define Net-SNMP objects' => [true, [$vendor, '.1.3.6.1.4.1.8072.1.9.1.1.3.1'], new SnmpQueryOptions(oidFormat: $numeric)],
+            'the Net-SNMP tree itself' => [true, ['.1.3.6.1.4.1.8072'], new SnmpQueryOptions(oidFormat: $numeric)],
+            'textual oid' => [true, [$vendor, 'HOST-RESOURCES-MIB::hrProcessorLoad.1'], new SnmpQueryOptions(oidFormat: $numeric)],
+            'textual output' => [true, [$vendor], new SnmpQueryOptions()],
+            'requested MIB' => [true, [$vendor], new SnmpQueryOptions(mibs: ['CISCO-PROCESS-MIB'], oidFormat: $numeric)],
+        ];
     }
 
     public function testBuildCliNetSnmpLibraryDefaults(): void
