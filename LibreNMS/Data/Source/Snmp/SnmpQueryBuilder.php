@@ -40,12 +40,16 @@ use Log;
 
 class SnmpQueryBuilder implements SnmpQueryInterface
 {
+    /** a device can have no data for a moment, for example after a reboot */
+    private const int MISSING_SECONDS = 3600;
+
     private Device $device;
     private string $context = '';
     private string $v3ContextPrefix = '';
     private SnmpQueryOptions $options;
     private bool $abort = false;
     private bool $cache = false;
+    private bool $rememberMissing = false;
     private readonly SnmpBackendInterface $backend;
     private readonly SnmpTranslatorInterface $translateBackend;
 
@@ -96,6 +100,17 @@ class SnmpQueryBuilder implements SnmpQueryInterface
     public function cache(): SnmpQueryInterface
     {
         $this->cache = true;
+
+        return $this;
+    }
+
+    /**
+     * When the device answers that it has no data for this query, do not ask again for an hour or until the next discovery.
+     * Debug output always asks.
+     */
+    public function rememberMissing(): SnmpQueryInterface
+    {
+        $this->rememberMissing = true;
 
         return $this;
     }
@@ -245,7 +260,7 @@ class SnmpQueryBuilder implements SnmpQueryInterface
      */
     public function get($oid): SnmpResponse
     {
-        return $this->executeChunked('snmpget', 'getting', $oid, fn ($target, $chunk, $config, $options): SnmpResponse => $this->backend->get($target, $chunk, $config, $options));
+        return $this->unlessMissing('snmpget', $oid, fn (): SnmpResponse => $this->executeChunked('snmpget', 'getting', $oid, fn ($target, $chunk, $config, $options): SnmpResponse => $this->backend->get($target, $chunk, $config, $options)));
     }
 
     /**
@@ -255,6 +270,14 @@ class SnmpQueryBuilder implements SnmpQueryInterface
      * @param  string[]|string  $oid
      */
     public function walk($oid): SnmpResponse
+    {
+        return $this->unlessMissing('snmpwalk', $oid, fn (): SnmpResponse => $this->executeWalk($oid));
+    }
+
+    /**
+     * @param  string[]|string  $oid
+     */
+    private function executeWalk(array|string $oid): SnmpResponse
     {
         $config = $this->prepareQuery();
         $target = $this->device->pollerTarget();
@@ -298,6 +321,36 @@ class SnmpQueryBuilder implements SnmpQueryInterface
         $this->prepareMibDirs();
 
         return $this->translateBackend->translate($oid, $this->options);
+    }
+
+    /**
+     * @param  string[]|string  $oid
+     * @param  \Closure(): SnmpResponse  $query
+     */
+    private function unlessMissing(string $command, array|string $oid, \Closure $query): SnmpResponse
+    {
+        if (! $this->rememberMissing) {
+            return $query();
+        }
+
+        $key = 'snmp-missing:' . md5(implode('|', [
+            $this->device->device_id,
+            $this->device->last_discovered,
+            $command,
+            $this->context,
+            ...$this->parseOid($oid),
+        ]));
+
+        if (! Debug::isEnabled() && Cache::has($key)) {
+            return new SnmpResponse;
+        }
+
+        $response = $query();
+        if ($response->exitCode === 0 && ! $response->hasConnectionError() && $response->values() === []) {
+            Cache::put($key, true, self::MISSING_SECONDS);
+        }
+
+        return $response;
     }
 
     /**

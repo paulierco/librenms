@@ -49,6 +49,11 @@ interface SnmpQueryInterface
     public function cache(): SnmpQueryInterface;
 
     /**
+     * When the device answers that it has no data for this query, do not ask again for an hour or until the next discovery.
+     */
+    public function rememberMissing(): SnmpQueryInterface;
+
+    /**
      * Set a context for the snmp query
      * This is most commonly used to fetch alternate sets of data, such as different VRFs
      */
