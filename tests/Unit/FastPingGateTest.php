@@ -1,0 +1,203 @@
+<?php
+
+declare(strict_types=1);
+
+namespace LibreNMS\Tests\Unit;
+
+use App\Facades\LibrenmsConfig;
+use App\Models\Device;
+use App\Models\DevicePollingMethod;
+use Illuminate\Database\Eloquent\Collection;
+use LibreNMS\Data\Source\Icmp\FpingResponse;
+use LibreNMS\Data\Source\Snmp\SnmpBackendInterface;
+use LibreNMS\Enum\AddressFamily;
+use LibreNMS\Enum\FpingExitCode;
+use LibreNMS\Enum\PollingMethodType;
+use LibreNMS\Polling\FastPingGate;
+use LibreNMS\Polling\Method\Config\IcmpConfig;
+use LibreNMS\Polling\Method\Config\SnmpConfig;
+use LibreNMS\Polling\Method\Methods\IcmpPollingMethod;
+use LibreNMS\Polling\Method\Methods\SnmpPollingMethod;
+use LibreNMS\Polling\Secrets\Data\SnmpCommunitySecretData;
+use LibreNMS\Tests\TestCase;
+
+final class FastPingGateTest extends TestCase
+{
+    protected function tearDown(): void
+    {
+        FastPingGate::setTestHashReader(null);
+        parent::tearDown();
+    }
+
+    public function testDisabledByDefaultReturnsNullAndNeverSkipsSnmp(): void
+    {
+        LibrenmsConfig::set('fast_ping.enable', false);
+        LibrenmsConfig::set('fast_ping.skip_snmp_when_down', true);
+
+        $device = $this->makeDeviceWithIcmp(50, enabled: true, affectsAvailability: true);
+        FastPingGate::setTestHashReader(fn (): array => [
+            'up' => '0',
+            'xmt' => '3',
+            'rcv' => '0',
+            'loss_pct' => '100',
+            'ts' => (string) time(),
+        ]);
+
+        $this->assertNull(FastPingGate::readFpingResponse($device));
+        $this->assertFalse(FastPingGate::shouldSkipSnmpProbe($device));
+    }
+
+    public function testFreshRedisUpRecordProducesFpingResponseWithoutFpingFork(): void
+    {
+        LibrenmsConfig::set('fast_ping.enable', true);
+        LibrenmsConfig::set('fast_ping.stale_seconds', 45);
+        LibrenmsConfig::set('fast_ping.redis_prefix', 'librenms:fastping');
+
+        $now = 1_750_000_000;
+        $device = $this->makeDeviceWithIcmp(51, enabled: true, affectsAvailability: true);
+        $seenKey = null;
+
+        FastPingGate::setTestHashReader(function (string $key) use (&$seenKey, $now): array {
+            $seenKey = $key;
+
+            return [
+                'up' => '1',
+                'xmt' => '3',
+                'rcv' => '3',
+                'loss_pct' => '0',
+                'min_ms' => '1.1',
+                'avg_ms' => '1.5',
+                'max_ms' => '2.2',
+                'ts' => (string) ($now - 10),
+            ];
+        });
+
+        $resp = FastPingGate::readFpingResponse($device, $now);
+        $this->assertSame('librenms:fastping:device:51:icmp', $seenKey);
+        $this->assertInstanceOf(FpingResponse::class, $resp);
+        $this->assertTrue($resp->isAlive());
+        $this->assertSame(FpingExitCode::Success, $resp->exit_code);
+        $this->assertSame(3, $resp->transmitted);
+        $this->assertSame(3, $resp->received);
+        $this->assertSame(0, $resp->loss);
+        $this->assertSame(1.5, $resp->avg_latency);
+        $this->assertFalse(FastPingGate::shouldSkipSnmpProbe($device, $now));
+    }
+
+    public function testFreshRedisDownShortCircuitsIcmpAndSnmpProbes(): void
+    {
+        LibrenmsConfig::set('fast_ping.enable', true);
+        LibrenmsConfig::set('fast_ping.skip_snmp_when_down', true);
+        LibrenmsConfig::set('fast_ping.stale_seconds', 45);
+
+        $now = time();
+        $device = $this->makeDeviceWithIcmp(52, enabled: true, affectsAvailability: true);
+        FastPingGate::setTestHashReader(fn (): array => [
+            'up' => '0',
+            'xmt' => '3',
+            'rcv' => '0',
+            'loss_pct' => '100',
+            'min_ms' => '0',
+            'avg_ms' => '0',
+            'max_ms' => '0',
+            'ts' => (string) ($now - 5),
+        ]);
+
+        // IcmpPollingMethod::probe uses Redis result directly (no fping process spawned)
+        $icmpResult = new IcmpPollingMethod()->probe($device, new IcmpConfig(ipVersion: 'default'));
+        $this->assertFalse($icmpResult->isSuccess());
+
+        // SnmpPollingMethod::probe short-circuits BEFORE invoking SnmpBackendInterface::get()
+        $mockBackend = $this->createMock(SnmpBackendInterface::class);
+        $mockBackend->expects($this->never())->method('get');
+
+        $snmpConfig = SnmpConfig::make(new SnmpPollingMethod()->defaults($device), new SnmpCommunitySecretData('public'));
+        $snmpResult = new SnmpPollingMethod($mockBackend)->probe($device, $snmpConfig);
+        $this->assertFalse($snmpResult->isSuccess());
+        $this->assertStringContainsString('fast-ping', (string) $snmpResult->errorMessage());
+    }
+
+    public function testStaleRecordFallsBackAndIcmpDisabledDeviceNeverSkipsSnmp(): void
+    {
+        LibrenmsConfig::set('fast_ping.enable', true);
+        LibrenmsConfig::set('fast_ping.skip_snmp_when_down', true);
+        LibrenmsConfig::set('fast_ping.stale_seconds', 45);
+
+        $now = 1_750_000_000;
+        $icmpEnabled = $this->makeDeviceWithIcmp(53, enabled: true, affectsAvailability: true);
+        $icmpDisabled = $this->makeDeviceWithIcmp(54, enabled: false, affectsAvailability: true);
+
+        // Stale timestamp (90s > 45s) -> falls back to null / never skips SNMP
+        FastPingGate::setTestHashReader(fn (): array => [
+            'up' => '0',
+            'xmt' => '3',
+            'rcv' => '0',
+            'loss_pct' => '100',
+            'ts' => (string) ($now - 90),
+        ]);
+        $this->assertNull(FastPingGate::readFpingResponse($icmpEnabled, $now));
+        $this->assertFalse(FastPingGate::shouldSkipSnmpProbe($icmpEnabled, $now));
+
+        // Fresh down record, but ICMP polling is disabled on this firewall -> must NOT skip SNMP
+        FastPingGate::setTestHashReader(fn (): array => [
+            'up' => '0',
+            'xmt' => '3',
+            'rcv' => '0',
+            'loss_pct' => '100',
+            'ts' => (string) ($now - 5),
+        ]);
+        $this->assertFalse(FastPingGate::shouldSkipSnmpProbe($icmpDisabled, $now));
+    }
+
+    public function testHighLossLiveHostStaysAliveAndAddressFamilyOrReIpFallsBack(): void
+    {
+        LibrenmsConfig::set('fast_ping.enable', true);
+        LibrenmsConfig::set('fast_ping.stale_seconds', 45);
+
+        $now = 1_750_000_000;
+        $device = $this->makeDeviceWithIcmp(55, enabled: true, affectsAvailability: true);
+        $device->hostname = '192.0.2.55';
+
+        // 1/201 replies rounds to 100% loss, yet up=1 must never mark a live device dead
+        FastPingGate::setTestHashReader(fn (): array => [
+            'up' => '1',
+            'xmt' => '201',
+            'rcv' => '1',
+            'loss_pct' => '100',
+            'target' => '192.0.2.55',
+            'min_ms' => '5.0',
+            'avg_ms' => '5.0',
+            'max_ms' => '5.0',
+            'ts' => (string) ($now - 3),
+        ]);
+
+        $resp = FastPingGate::readFpingResponse($device, $now, AddressFamily::IPv4);
+        $this->assertInstanceOf(FpingResponse::class, $resp);
+        $this->assertTrue($resp->isAlive());
+        $this->assertSame(99, $resp->loss);
+
+        // Requesting IPv6 against an IPv4 cached target must fall back to fping (null)
+        $this->assertNull(FastPingGate::readFpingResponse($device, $now, AddressFamily::IPv6));
+
+        // Device re-IP'd in DB while daemon cache still holds old IP -> must fall back to fping (null)
+        $device->hostname = '192.0.2.99';
+        $this->assertNull(FastPingGate::readFpingResponse($device, $now, AddressFamily::IPv4));
+    }
+
+    private function makeDeviceWithIcmp(int $id, bool $enabled, bool $affectsAvailability): Device
+    {
+        $device = new Device;
+        $device->device_id = $id;
+        $device->hostname = "host{$id}.lab";
+
+        $icmp = new DevicePollingMethod;
+        $icmp->device_id = $id;
+        $icmp->method_type = PollingMethodType::Icmp;
+        $icmp->enabled = $enabled;
+        $icmp->affects_availability = $affectsAvailability;
+
+        $device->setRelation('pollingMethods', new Collection([$icmp]));
+
+        return $device;
+    }
+}

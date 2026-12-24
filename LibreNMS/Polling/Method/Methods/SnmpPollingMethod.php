@@ -11,6 +11,7 @@ use LibreNMS\Data\Source\Snmp\SnmpQueryOptions;
 use LibreNMS\Enum\PollingMethodType;
 use LibreNMS\Enum\SecretType;
 use LibreNMS\Modules\Core;
+use LibreNMS\Polling\FastPingGate;
 use LibreNMS\Polling\Method\Config\PollingMethodConfig;
 use LibreNMS\Polling\Method\Config\SnmpConfig;
 use LibreNMS\Polling\Method\Definitions\SnmpDefinition;
@@ -93,6 +94,10 @@ final class SnmpPollingMethod extends PollingMethod
     public function probe(Device $device, PollingMethodConfig $config): ProbeResult
     {
         assert($config instanceof SnmpConfig);
+
+        if (FastPingGate::shouldSkipSnmpProbe($device)) {
+            return ProbeResult::failure([], 'Skipped SNMP probe: device marked unreachable by fast-ping daemon');
+        }
 
         $backend = $this->backend ?? resolve(SnmpBackendInterface::class);
 
