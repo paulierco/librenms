@@ -12,6 +12,7 @@ use App\Console\Commands\MaintenanceSubmitStats;
 use App\Facades\LibrenmsConfig;
 use App\Horizon\Supervisors;
 use App\Jobs\DispatchPollingWork;
+use App\Jobs\DispatchScheduledTasks;
 use App\Models\Eventlog;
 use App\Queue\WorkerNode;
 use Illuminate\Support\Facades\Artisan;
@@ -47,6 +48,10 @@ if (WorkerNode::inUse()) {
         ->everyTenSeconds() // DispatchPollingWork::INTERVAL
         ->onOneServer()
         ->job(new DispatchPollingWork);
+    Schedule::when(WorkerNode::inUse(...))
+        ->everyTenSeconds()
+        ->onOneServer()
+        ->job(new DispatchScheduledTasks);
 }
 
 // metrics for the horizon dashboard

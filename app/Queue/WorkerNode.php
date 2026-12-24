@@ -15,8 +15,10 @@ class WorkerNode
 {
     /** poller_version of queue worker nodes, the dispatcher service uses librenms-service */
     public const VERSION = 'librenms-worker';
-    /** schedule_type.poller and schedule_type.discovery value to run them on the queue workers */
+    /** schedule_type value to run a task on the queue workers */
     public const SCHEDULE_TYPE = 'worker';
+    /** schedule_type settings */
+    private const array TASKS = ['poller', 'discovery', 'alerting', 'billing', 'ping', 'services'];
 
     /**
      * This node's settings, unsaved with only global settings if it has not checked in yet
@@ -30,11 +32,11 @@ class WorkerNode
     }
 
     /**
-     * Polling or discovery, or the given task, is scheduled to run on the queue workers
+     * Any task, or the given task, is scheduled to run on the queue workers
      */
     public static function inUse(?string $task = null): bool
     {
-        return array_any($task === null ? ['poller', 'discovery'] : [$task], fn ($type): bool => LibrenmsConfig::get("schedule_type.$type") == self::SCHEDULE_TYPE);
+        return array_any($task === null ? self::TASKS : [$task], fn ($type): bool => LibrenmsConfig::get("schedule_type.$type") == self::SCHEDULE_TYPE);
     }
 
     /**

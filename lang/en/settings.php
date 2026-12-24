@@ -2211,15 +2211,17 @@ return [
                     'legacy' => 'Legacy (Unrestricted)',
                     'cron' => 'Cron (alerts.php)',
                     'dispatcher' => 'Dispatcher Service',
+                    'worker' => 'Queue Workers (experimental)',
                 ],
             ],
             'billing' => [
                 'description' => 'Billing',
-                'help' => 'Billing task schedule method. Legacy uses cron if the crontab entry exists. Legacy uses the dispatcher service if the legacy config option service_billing_enabled is true.',
+                'help' => 'Billing task schedule method. Legacy uses cron if the crontab entry exists. Legacy uses the dispatcher service if the legacy config option service_billing_enabled is true. Do not use queue workers with distributed_billing.',
                 'options' => [
                     'legacy' => 'Legacy (Unrestricted)',
                     'cron' => 'Cron (poll-billing.php and billing-calculate.php)',
                     'dispatcher' => 'Dispatcher Service',
+                    'worker' => 'Queue Workers (experimental)',
                 ],
             ],
             'discovery' => [
@@ -2240,6 +2242,7 @@ return [
                     'disabled' => 'Disabled (pings only during polling)',
                     'cron' => 'Cron (ping.php)',
                     'dispatcher' => 'Dispatcher Service',
+                    'worker' => 'Queue Workers (experimental)',
                 ],
             ],
             'poller' => [
@@ -2259,6 +2262,7 @@ return [
                     'legacy' => 'Legacy (Unrestricted)',
                     'cron' => 'Cron (check-services.php)',
                     'dispatcher' => 'Dispatcher Service',
+                    'worker' => 'Queue Workers (experimental)',
                 ],
             ],
         ],
