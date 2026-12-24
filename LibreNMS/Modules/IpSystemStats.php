@@ -74,7 +74,7 @@ class IpSystemStats implements Module
      */
     public function poll(OS $os, DataStorageInterface $datastore): void
     {
-        $data = SnmpQuery::walk('IP-MIB::ipSystemStatsTable')
+        $data = SnmpQuery::rememberMissing()->walk('IP-MIB::ipSystemStatsTable')
             ->table(1);
 
         if (empty($data)) {
