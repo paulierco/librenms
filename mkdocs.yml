@@ -195,6 +195,7 @@ nav:
       - Dispatcher Service: Extensions/Dispatcher-Service.md
       - Environment Variables: Support/Environment-Variables.md
       - Fast Ping Checking: Extensions/Fast-Ping-Check.md
+      - Fast Ping Daemon (Python): Extensions/Fast-Ping-Daemon-Python.md
       - Galera Database Cluster: Extensions/Galera-Cluster.md
       - High Availability: Support/High-Availability.md
       - IRC Bot Extensions: Extensions/IRC-Bot-Extensions.md

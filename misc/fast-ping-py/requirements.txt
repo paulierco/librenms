@@ -1,0 +1,5 @@
+# Already included in LibreNMS root requirements.txt (Python 3.11+ required for stdlib tomllib):
+PyMySQL!=1.0.0
+redis>=4.2
+# Optional performance boost (auto-detected if installed):
+# uvloop>=0.19
