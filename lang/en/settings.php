@@ -1931,6 +1931,10 @@ return [
                 'description' => 'Transceivers',
             ],
         ],
+        'poller_slow_modules_interval' => [
+            'description' => 'Slow Modules Interval',
+            'help' => 'Time between polls of the ARP table, entity state, FDB table, packages, STP and VLANs modules, rounded to the nearest poll. They are polled again right away after a reboot. 0 runs them at every poll.',
+        ],
         'ports' => [
             'default_group' => [
                 'description' => 'Default Port Group',
