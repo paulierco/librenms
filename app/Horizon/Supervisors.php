@@ -4,6 +4,7 @@ namespace App\Horizon;
 
 use App\Facades\LibrenmsConfig;
 use App\Models\PollerCluster;
+use App\Queue\NodeStats;
 use App\Queue\WorkerNode;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Log;
@@ -136,5 +137,6 @@ class Supervisors
             ];
         }
         $node->save();
+        app(NodeStats::class)->save($node);
     }
 }

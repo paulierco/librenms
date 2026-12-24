@@ -3,9 +3,11 @@
 namespace App\Providers;
 
 use App\Queue\JobPayload;
+use App\Queue\NodeStats;
 use App\Queue\RetryTracker;
 use App\Queue\WorkedQueues;
 use Illuminate\Contracts\Queue\Job;
+use Illuminate\Queue\Events\JobAttempted;
 use Illuminate\Queue\Events\JobProcessing;
 use Illuminate\Queue\Events\JobReleasedAfterException;
 use Illuminate\Queue\Events\Looping;
@@ -38,6 +40,9 @@ class QueueServiceProvider extends ServiceProvider
                 $this->app->make(WorkedQueues::class)->jobStarted($job);
                 $this->app->make(RetryTracker::class)->jobStarted($job);
             });
+        });
+        Event::listen(JobAttempted::class, function (JobAttempted $event): void {
+            $this->worker($event->job, fn (Job $job) => $this->app->make(NodeStats::class)->jobAttempted($job, (float) $event->duration, $event->successful()));
         });
         Event::listen(JobReleasedAfterException::class, function (JobReleasedAfterException $event): void {
             $this->worker($event->job, fn (Job $job) => $this->app->make(RetryTracker::class)->jobReleased($job, (int) $event->backoff));

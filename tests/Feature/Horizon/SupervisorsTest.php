@@ -115,7 +115,7 @@ final class SupervisorsTest extends TestCase
         $this->assertSame((string) LibrenmsConfig::get('distributed_poller_group'), $node->poller_groups);
         $this->assertEquals(now(), $node->last_report);
         $this->assertSame(PHP_VERSION, $node->poller_details['php_version'] ?? null);
-        $this->assertCount(0, $node->stats, 'queue worker nodes share their queues, there are no per node stats');
+        $this->assertEqualsCanonicalizing(['poller', 'discovery'], $node->stats->pluck('poller_type')->all());
     }
 
     public function testMastersAreNamedForTheNode(): void
