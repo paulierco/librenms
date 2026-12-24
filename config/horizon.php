@@ -134,6 +134,7 @@ return [
 
     'silenced' => [
         App\Jobs\DispatchPollingWork::class, // runs every 10 seconds
+        App\Jobs\DispatchScheduledTasks::class, // runs every 10 seconds
     ],
 
     'silenced_tags' => [

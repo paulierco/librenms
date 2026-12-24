@@ -6886,7 +6886,8 @@
             "options": {
                 "legacy": "legacy",
                 "cron": "cron",
-                "dispatcher": "dispatcher"
+                "dispatcher": "dispatcher",
+                "worker": "worker"
             }
         },
         "schedule_type.billing": {
@@ -6898,7 +6899,8 @@
             "options": {
                 "legacy": "legacy",
                 "cron": "cron",
-                "dispatcher": "dispatcher"
+                "dispatcher": "dispatcher",
+                "worker": "worker"
             }
         },
         "schedule_type.discovery": {
@@ -6924,7 +6926,8 @@
                 "legacy": "legacy",
                 "disabled": "disabled",
                 "cron": "cron",
-                "dispatcher": "dispatcher"
+                "dispatcher": "dispatcher",
+                "worker": "worker"
             }
         },
         "schedule_type.poller": {
@@ -6949,7 +6952,8 @@
             "options": {
                 "legacy": "legacy",
                 "cron": "cron",
-                "dispatcher": "dispatcher"
+                "dispatcher": "dispatcher",
+                "worker": "worker"
             }
         },
         "sensors.guess_limits": {
